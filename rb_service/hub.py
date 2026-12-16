@@ -1,0 +1,109 @@
+"""Hugging Face Hub API client: cursor listing by lastModified and repo HEAD lookup."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Iterator
+
+API = "https://huggingface.co/api"
+USER_AGENT = "repobeagle-service/0.1"
+_NEXT_LINK = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+
+
+class HubError(RuntimeError):
+    pass
+
+
+def token_from_env(token: str | None = None) -> str | None:
+    return token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+
+
+def parse_next_link(link_header: str | None) -> str | None:
+    if not link_header:
+        return None
+    m = _NEXT_LINK.search(link_header)
+    return m.group(1) if m else None
+
+
+def _get(url: str, token: str | None = None, timeout: int = 60, retries: int = 6):
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read(), resp.headers
+        except urllib.error.HTTPError as ex:
+            if ex.code == 404:
+                raise HubError(f"404 for {url}") from ex
+            if ex.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
+                raise HubError(f"HTTP {ex.code} for {url}: {str(ex)[:160]}") from ex
+            retry_after = ex.headers.get("Retry-After") if ex.headers else None
+            pause = (
+                int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (attempt + 1)
+            )
+            time.sleep(min(120, pause))
+        except Exception as ex:
+            if attempt == retries - 1:
+                raise HubError(f"request failed for {url}: {str(ex)[:160]}") from ex
+            time.sleep(min(60, 2 ** (attempt + 1)))
+    raise HubError(f"request failed for {url}")
+
+
+def list_models_page(
+    url: str | None = None,
+    *,
+    limit: int = 1000,
+    token: str | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One page of models sorted by lastModified (newest first)."""
+    if url is None:
+        url = (
+            f"{API}/models?limit={int(limit)}&sort=lastModified&direction=-1"
+            "&expand[]=sha&expand[]=lastModified"
+        )
+    body, headers = _get(url, token=token)
+    data = json.loads(body.decode("utf-8"))
+    if not isinstance(data, list):
+        raise HubError("Hub listing did not return a list")
+    return data, parse_next_link(headers.get("Link"))
+
+
+def get_model(repo: str, token: str | None = None) -> dict[str, Any]:
+    body, _ = _get(f"{API}/models/{urllib.parse.quote(repo, safe='/')}", token=token)
+    data = json.loads(body.decode("utf-8"))
+    if not isinstance(data, dict) or not data.get("sha"):
+        raise HubError(f"no sha for {repo}")
+    return data
+
+
+def iter_updated(
+    *,
+    token: str | None = None,
+    limit: int = 1000,
+    max_pages: int | None = None,
+    stop_before: str | None = None,
+) -> Iterator[dict[str, Any]]:
+    """Yield model records newest-first until `stop_before` (ISO UTC) or page cap."""
+    url: str | None = None
+    pages = 0
+    while True:
+        items, next_url = list_models_page(url, limit=limit, token=token)
+        pages += 1
+        if not items:
+            return
+        for item in items:
+            modified = str(item.get("lastModified") or "")
+            if stop_before and modified and modified <= stop_before:
+                return
+            yield item
+        if not next_url or (max_pages and pages >= max_pages):
+            return
+        url = next_url
