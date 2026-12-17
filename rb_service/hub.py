@@ -9,7 +9,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Iterator
+from collections.abc import Iterator
+from typing import Any
 
 API = "https://huggingface.co/api"
 USER_AGENT = "repobeagle-service/0.1"
@@ -21,7 +22,9 @@ class HubError(RuntimeError):
 
 
 def token_from_env(token: str | None = None) -> str | None:
-    return token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    return (
+        token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    )
 
 
 def parse_next_link(link_header: str | None) -> str | None:
@@ -32,13 +35,22 @@ def parse_next_link(link_header: str | None) -> str | None:
 
 
 def _get(url: str, token: str | None = None, timeout: int = 60, retries: int = 6):
+    if not url.startswith(API + "/models?") and not url.startswith(API + "/models/"):
+        raise HubError("unexpected Hub URL")
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # Authenticated requests and persisted cursors stay on the Hub origin.
+            class NoRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, *args, **kwargs):
+                    return None
+
+            with urllib.request.build_opener(NoRedirect()).open(
+                req, timeout=timeout
+            ) as resp:
                 return resp.read(), resp.headers
         except urllib.error.HTTPError as ex:
             if ex.code == 404:
@@ -47,7 +59,9 @@ def _get(url: str, token: str | None = None, timeout: int = 60, retries: int = 6
                 raise HubError(f"HTTP {ex.code} for {url}: {str(ex)[:160]}") from ex
             retry_after = ex.headers.get("Retry-After") if ex.headers else None
             pause = (
-                int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (attempt + 1)
+                int(retry_after)
+                if retry_after and retry_after.isdigit()
+                else 2 ** (attempt + 1)
             )
             time.sleep(min(120, pause))
         except Exception as ex:

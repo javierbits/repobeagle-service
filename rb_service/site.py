@@ -15,7 +15,7 @@ from __future__ import annotations
 import html
 import json
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -118,7 +118,10 @@ def _scan_record(row: dict[str, Any]) -> dict[str, Any]:
     owner, name = repo.split("/", 1)
     sha = row["sha"]
     ruleset_version = row.get("ruleset_version") or "unknown"
-    safe_ruleset = "".join(c if c.isalnum() or c in "._-" else "_" for c in ruleset_version)
+    safe_ruleset = "".join(
+        c if c.isalnum() or c in "._-" else "_" for c in ruleset_version
+    )
+    safe_ruleset = row.get("report_digest") or safe_ruleset
     report_path = row.get("report_path") or ""
     report_html = ""
     if report_path:
@@ -157,14 +160,17 @@ def _change_text(previous: str | None, current: str | None) -> tuple[str, str]:
     return f"{previous} → {current}", "good"
 
 
-def _render_report_html(report: dict[str, Any], repo: str, sha: str, raw_rel: str) -> str:
+def _render_report_html(
+    report: dict[str, Any], repo: str, sha: str, raw_rel: str
+) -> str:
     meta = report.get("meta") if isinstance(report.get("meta"), dict) else {}
     verdict = str(report.get("verdict") or "?")
     counts = report.get("counts") or {}
     findings = [
         f
         for f in (report.get("findings") or [])
-        if isinstance(f, dict) and f.get("severity") in ("critical", "high", "medium", "low", "info")
+        if isinstance(f, dict)
+        and f.get("severity") in ("critical", "high", "medium", "low", "info")
     ]
     findings.sort(
         key=lambda f: (
@@ -177,12 +183,18 @@ def _render_report_html(report: dict[str, Any], repo: str, sha: str, raw_rel: st
     )
     rows = []
     for f in findings:
-        loc = f"{f.get('file')}:{f.get('line')}" if f.get("line") else str(f.get("file") or "?")
+        loc = (
+            f"{f.get('file')}:{f.get('line')}"
+            if f.get("line")
+            else str(f.get("file") or "?")
+        )
         extra = ""
         if f.get("meaning"):
             extra += f"<div class='muted'>{html.escape(str(f['meaning']))}</div>"
         if f.get("remediation"):
-            extra += f"<div class='muted'>fix: {html.escape(str(f['remediation']))}</div>"
+            extra += (
+                f"<div class='muted'>fix: {html.escape(str(f['remediation']))}</div>"
+            )
         rows.append(
             "<tr>"
             f"<td data-label='severity'>{html.escape(str(f.get('severity') or ''))}</td>"
@@ -246,14 +258,18 @@ def _index_html(
             f'<td data-label="repository"><a href="repo.html?repo={html.escape(repo)}">'
             f"{html.escape(repo)}</a></td>"
             f'<td data-label="verdict">{_verdict_pill(str(rec["verdict"]))}'
-            + (f'<div class="change {change_class}">{html.escape(change)}</div>' if change else "")
+            + (
+                f'<div class="change {change_class}">{html.escape(change)}</div>'
+                if change
+                else ""
+            )
             + "</td>"
             f'<td class="num" data-label="critical">{counts.get("critical", 0)}</td>'
             f'<td class="num" data-label="high">{counts.get("high", 0)}</td>'
             f'<td class="num" data-label="medium">{counts.get("medium", 0)}</td>'
             f'<td class="num" data-label="low">{counts.get("low", 0)}</td>'
             f'<td data-label="commit"><code>{html.escape(rec["short_sha"])}</code>'
-            f'<br><small>{html.escape(str(rec["scanned_at"] or ""))}</small></td>'
+            f"<br><small>{html.escape(str(rec['scanned_at'] or ''))}</small></td>"
             f'<td data-label="scans">{item["scan_count"]}</td></tr>'
         )
         if change and change_class == "bad":
@@ -373,7 +389,7 @@ REPO_HTML = """<!doctype html>
   var repo = params.get('repo') || '';
   var title = document.getElementById('title'), subtitle = document.getElementById('subtitle');
   var note = document.getElementById('note'), content = document.getElementById('content');
-  if (!/^[A-Za-z0-9_.-]+\\/[A-Za-z0-9_.-]+$/.test(repo)) {
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_@.-]*\\/[A-Za-z0-9_.-]+$/.test(repo)) {
     title.textContent = 'Repository scan history';
     note.textContent = 'Missing or invalid ?repo=owner/name parameter.';
     return;
@@ -475,7 +491,7 @@ def build_site(
             }
         )
         if previous_verdict and previous_verdict != scans[0]["verdict"]:
-            change, kind = _change_text(previous_verdict, scans[0]["verdict"])
+            _, kind = _change_text(previous_verdict, scans[0]["verdict"])
             changes.append(
                 {
                     "repo": repo,
@@ -490,8 +506,10 @@ def build_site(
             )
 
     stats = state.stats()
-    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    _atomic_write(out / "index.html", _index_html(latest_rows, stats, generated, title, max_rows))
+    generated = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    _atomic_write(
+        out / "index.html", _index_html(latest_rows, stats, generated, title, max_rows)
+    )
     _atomic_write(out / "repo.html", REPO_HTML.replace("__CSS__", CSS))
     changes.sort(key=lambda c: str(c.get("scanned_at") or ""), reverse=True)
     _atomic_write(out / "changes.json", json.dumps(changes, indent=2))
@@ -505,4 +523,8 @@ def build_site(
         "repo.html?repo=<owner>/<name>. Raw reports live at results/<owner>/<name>/<sha>/<ruleset>.json.\n"
         "Static analysis only; tensor-level poisoning is not detectable; GREEN is evidence, not proof.\n",
     )
-    return {"repos": stats.get("repos", 0), "scans": stats.get("scans", 0), "out": str(out)}
+    return {
+        "repos": stats.get("repos", 0),
+        "scans": stats.get("scans", 0),
+        "out": str(out),
+    }
