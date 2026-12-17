@@ -19,6 +19,7 @@ from .db import (
     PROVENANCE_ALTER,
     SCHEMA,
     _split_sql,
+    apply_admission_schema,
     apply_provenance_schema,
     repository_id,
     schema_version,
@@ -299,8 +300,11 @@ def migrate(path, apply=False):
                 conn.executescript(LEGACY_REBUILD)
             else:
                 conn.execute("BEGIN IMMEDIATE")
-            apply_provenance_schema(conn)
-            _backfill_v2(conn)
+            if version < 2:
+                apply_provenance_schema(conn)
+                _backfill_v2(conn)
+            if version < 3:
+                apply_admission_schema(conn)
             conn.commit()
             after = {
                 t: _table_count(conn, t) for t in ("queue", "repos", "scans")
@@ -312,19 +316,20 @@ def migrate(path, apply=False):
                 raise RuntimeError("foreign key violation after migration")
             if schema_version(conn) != LATEST_SCHEMA_VERSION:
                 raise RuntimeError("schema version not recorded")
-            repo_count = int(
-                conn.execute("SELECT count(*) FROM repositories").fetchone()[0]
-            )
-            expected_repos = len(
-                {
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT repo FROM repos UNION SELECT repo FROM scans UNION SELECT repo FROM queue"
-                    )
-                }
-            )
-            if repo_count != expected_repos:
-                raise RuntimeError("repository backfill mismatch")
+            if version < 2:
+                repo_count = int(
+                    conn.execute("SELECT count(*) FROM repositories").fetchone()[0]
+                )
+                expected_repos = len(
+                    {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT repo FROM repos UNION SELECT repo FROM scans UNION SELECT repo FROM queue"
+                        )
+                    }
+                )
+                if repo_count != expected_repos:
+                    raise RuntimeError("repository backfill mismatch")
             return dict(
                 counts,
                 backup=str(backup),

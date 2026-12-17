@@ -1,0 +1,184 @@
+"""Curated provider list import with provenance, membership diff and next-due."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable
+
+from . import hub
+from .db import State, parse_ts, utcnow
+from .providers import RepoRef
+from .sources import identity, revision, source
+
+GROUPS = ("repos", "huggingface", "modelscope")
+
+
+def parse_lists(folder: str | Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Parse the three versioned lists and return provenance plus members."""
+    folder = Path(folder)
+    sources: list[dict[str, Any]] = []
+    proposed: dict[str, str] = {}
+    for group in GROUPS:
+        path = folder / f"index-{group}.txt"
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        sources.append(
+            {
+                "name": group,
+                "path": path.name,
+                "digest": digest,
+            }
+        )
+        for line in raw.decode("utf-8").splitlines():
+            entry = line.partition("#")[0].strip()
+            if not entry:
+                continue
+            if entry.startswith("hf:"):
+                entry = "https://huggingface.co/" + entry[3:]
+            elif entry.startswith("ms:"):
+                entry = "https://www.modelscope.ai/" + entry[3:]
+            elif "://" not in entry:
+                entry = "https://github.com/" + entry
+            repo = RepoRef.from_key(source(entry)).canonical_key
+            proposed.setdefault(repo, group)
+    return sources, proposed
+
+
+def diff_membership(state: State, proposed: dict[str, str]) -> dict[str, Any]:
+    existing = {row["repo"]: row for row in state.curated_members()}
+    return {
+        "added": sorted(set(proposed) - set(existing)),
+        "removed": sorted(
+            repo
+            for repo, row in existing.items()
+            if row["state"] == "active" and repo not in proposed
+        ),
+        "reinstated": sorted(
+            repo
+            for repo, row in existing.items()
+            if row["state"] != "active" and repo in proposed
+        ),
+        "unchanged": sorted(set(proposed) & set(existing)),
+        "proposed": len(proposed),
+    }
+
+
+def import_curated(
+    state: State,
+    folder: str | Path,
+    *,
+    source_commit: str,
+    now: str | None = None,
+) -> dict[str, Any]:
+    if not source_commit or len(source_commit) < 7:
+        raise ValueError("an approved source commit is required")
+    sources, proposed = parse_lists(folder)
+    for item in sources:
+        item["source_commit"] = source_commit
+    now = now or utcnow()
+    result = state.apply_curated_import(sources, proposed, now=now)
+    result["source_commit"] = source_commit
+    result["digests"] = {item["name"]: item["digest"] for item in sources}
+    return result
+
+
+def _resolve(repo: str) -> str:
+    host, _, _ = identity(repo)
+    if host == "huggingface.co":
+        info = hub.get_model(repo)
+        if info.get("gated") or info.get("private") or info.get("disabled"):
+            raise ValueError("unavailable")
+        return revision(info["sha"])
+    from .scheduler import resolve as scheduler_resolve
+
+    return scheduler_resolve(repo)
+
+
+def reconcile_curated(
+    state: State,
+    *,
+    lookup: Callable[[str], str] | None = None,
+    limit: int | None = None,
+    now: str | None = None,
+    interval_seconds: int = 86400,
+    delay: float = 0.0,
+) -> dict[str, Any]:
+    """Observe due curated members.  Never enqueues scans (admission is separate)."""
+    lookup = lookup or _resolve
+    now = now or utcnow()
+    now_dt = parse_ts(now)
+    next_time: dict[str, float] = {}
+    due = state.due_curated_members(now, limit=limit)
+    counts = {"checked": 0, "observed": 0, "transitioned": 0, "unavailable": 0}
+    for row in due:
+        repo = row["repo"]
+        host, _, _ = identity(repo)
+        time.sleep(max(0.0, next_time.get(host, 0.0) - time.monotonic()))
+        counts["checked"] += 1
+        try:
+            sha = revision(lookup(repo))
+        except (
+            ValueError,
+            KeyError,
+            IndexError,
+            hub.HubError,
+            OSError,
+        ):
+            counts["unavailable"] += 1
+            state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
+        else:
+            result = state.record_observation(
+                repo,
+                sha,
+                source="curated",
+                observed_at=now,
+                visibility="public",
+            )
+            counts["observed"] += 1
+            counts["transitioned"] += int(bool(result.get("transitioned")))
+        next_due = (now_dt + timedelta(seconds=interval_seconds)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        state.mark_curated_checked(repo, next_due, now=now)
+        next_time[host] = time.monotonic() + max(0.0, delay)
+    return counts
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--spec", default="legacy")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("diff")
+    sp.add_argument("folder", type=Path)
+    sp = sub.add_parser("import")
+    sp.add_argument("folder", type=Path)
+    sp.add_argument("--commit", required=True)
+    sp = sub.add_parser("reconcile")
+    sp.add_argument("--limit", type=int)
+    sp.add_argument("--interval", type=int, default=86400)
+    args = parser.parse_args(argv)
+    state = State(args.db, args.spec)
+    try:
+        if args.cmd == "diff":
+            _, proposed = parse_lists(args.folder)
+            out = diff_membership(state, proposed)
+        elif args.cmd == "import":
+            out = import_curated(state, args.folder, source_commit=args.commit)
+        else:
+            out = reconcile_curated(
+                state, limit=args.limit, interval_seconds=args.interval
+            )
+    finally:
+        state.close()
+    print(json.dumps(out, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
