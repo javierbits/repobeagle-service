@@ -419,3 +419,20 @@ class Migration(unittest.TestCase):
             with self.assertRaises(subprocess.TimeoutExpired):
                 isolated(REPO, A, spec, 2)
             self.assertEqual(run.call_args.args[0][:2], ["docker", "kill"])
+
+    def test_health_and_scoped_retry(self):
+        from rb_service.cli import main
+        from rb_service.health import measure
+
+        self.assertIn(
+            "discovery_stale", measure(self.db.conn, "legacy", 30, TS)["reasons"]
+        )
+        self.db.set_meta("last_poll:legacy", TS)
+        self.assertTrue(measure(self.db.conn, "legacy", 30, TS)["ok"])
+        self.db.enqueue(REPO, A)
+        row = self.db.claim(1)[0]
+        self.db.retry(row, 1, "ScanError")
+        self.assertIn("failed_jobs", measure(self.db.conn, "legacy", 30, TS)["reasons"])
+        self.assertEqual(main(["--db", str(self.db.path), "retry", REPO, B]), 1)
+        self.assertEqual(main(["--db", str(self.db.path), "retry", REPO, A]), 0)
+        self.assertEqual(self.db.claim(1)[0]["attempts"], 0)

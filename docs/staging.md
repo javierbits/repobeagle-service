@@ -82,3 +82,31 @@ Keep one publisher per catalog. Immutable objects precede the manifest update. R
 - Provision storage, CDN, timers, budget limits and alerts. Monitor oldest queued work, cursor progress, unavailable sources, incomplete results, signing failures and last successful publication.
 - Compare staging for at least one production refresh cycle, reconcile every changed link and scan outcome, and test a final delta. Verify the public UI and search under load. Keep the pilot renderer and staging catalog private until reviewed.
 - Obtain deployment approval. Disable the temporary weekly fallback and fence all other writers, then switch the origin. On failure restore the previous origin before re-enabling legacy jobs.
+
+## Monitoring and operator recovery
+
+Run the read-only health check with the same spec as the worker. Choose the age threshold to cover the configured discovery cadence plus processing time. A nonzero exit indicates missing or old discovery activity, stale queued work, expired leases or permanently failed jobs. The JSON also includes incomplete scan counts and unavailable sources. Track these separately from worker health. An operational service can still produce a partial assessment.
+
+```bash
+python3 -m rb_service.health --db data/state.sqlite3 --spec data/spec.json --max-age 900
+python3 -m rb_service --db data/state.sqlite3 --spec data/spec.json retry "$REPO" "$SHA"
+```
+
+Retry only after investigating the failure. The command matches one failed, unleased job by canonical repository ID, full revision and specification. For GitHub use `owner@github.com/name`, for Hugging Face use `owner/name`, and for ModelScope use `owner@modelscope.ai/name` or `owner@modelscope.cn/name`.
+
+### Suggested private pilot schedule
+
+Use the host supervisor to run independent one-shot commands from the service checkout with absolute paths and non-overlapping locks. Run each role with the minimum required privileges. Do not copy approval keys into any timer environment.
+
+| Role | Pilot cadence | Command and bounds |
+| --- | --- | --- |
+| Curated discovery | Every 10 minutes | `python3 -m rb_service.scheduler ../repobeagle/tools --db data/state.sqlite3 --spec data/spec.json --limit 20` |
+| Scan controller | Every minute when idle | `python3 -m rb_service --db data/state.sqlite3 --spec data/spec.json scan --workers 2 --max-scans 10 --timeout 600 --out data/raw` |
+| Staging metadata | Every two minutes | `python3 -m rb_service.stage --db data/state.sqlite3 --spec data/spec.json --vault data/vault --out data/shadow` |
+| Monitoring | Every minute | Use the health command above and route failures to the operator |
+
+At 1,071 entries, a rolling batch of 20 every ten minutes takes 54 successful batches, roughly nine hours per complete sweep. The ten-minute timer is not a ten-minute guarantee for every repository. Set per-provider budgets before increasing frequency. Hub-wide polling is separate. A staging metadata pass never signs new results. Human review remains mandatory for the temporary local signer.
+
+### Local qualification record
+
+An internal Docker network with a temporary proxy limited to GitHub served one pinned RepoBeagle self-scan on Linux arm64. The image revision was `1b2b556d234fa9f8214ebf0366e0f08a1668dc6d`. The open action returned BLOCK, with OSV and trust tools unavailable on this deliberately restricted network. The staging page showed both gaps. A second reconciliation queued no duplicate scan. Live revision lookups also succeeded for Hugging Face and both ModelScope hosts. Full scanner containment and throughput for those providers still require qualification.
