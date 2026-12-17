@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .archive import digest, inspect, store
 from .sources import identity, legacy, revision
-from .worker import OUTCOMES, validate
+from .worker import OUTCOMES, tool_gaps, validate
 
 
 def encode(doc):
@@ -73,6 +73,9 @@ class Publisher:
         doc = json.loads(raw)
         meta = doc["meta"]
         decision = doc.get("decision") or {}
+        gaps = tool_gaps(meta)
+        missing = list(decision.get("missing_checks") or [])
+        missing.extend("tool: " + name for name in gaps)
         rh, bh = digest(raw), digest(sig)
         store(self.out / path, raw)
         store(self.out / (path[:-5] + ".sigstore.json"), sig)
@@ -93,8 +96,8 @@ class Publisher:
                 doc["verdict"],
                 decision.get("action"),
                 decision.get("outcome"),
-                int(meta.get("complete") is True),
-                json.dumps(decision.get("missing_checks", [])),
+                int(meta.get("complete") is True and not gaps),
+                json.dumps(missing),
             ),
         )
         if cur.rowcount:
@@ -155,6 +158,7 @@ class Publisher:
             )
 
     def sync(self, state):
+        """Show pending when either the scan spec or the latest attempt changes."""
         with self.db:
             row = self.db.execute(
                 "SELECT value FROM settings WHERE key='spec'"
@@ -166,12 +170,58 @@ class Publisher:
                 self.db.execute(
                     "INSERT OR REPLACE INTO settings VALUES('spec',?)", (state.spec,)
                 )
-        for row in state.conn.execute("SELECT repo,last_seen_sha FROM repos"):
+        checkpoint = self.db.execute(
+            "SELECT value FROM settings WHERE key='checkpoint'"
+        ).fetchone()
+        catalog_id = state.get_meta("catalog_id")
+        previous = json.loads(checkpoint[0]) if checkpoint else {}
+        upper = state.conn.execute(
+            "SELECT COALESCE(max(id),0) FROM changes"
+        ).fetchone()[0]
+        offset = previous.get("offset", 0)
+        reset = (
+            previous.get("id") != catalog_id
+            or previous.get("spec") != state.spec
+            or upper < offset
+        )
+        if not reset and upper == offset:
+            return 0
+        if reset:
+            sources = "repos r"
+            args = ()
+        else:
+            sources = "(SELECT repo FROM changes WHERE id>? AND id<=?) delta JOIN repos r ON r.repo=delta.repo"
+            args = (offset, upper)
+        total = 0
+        for row in state.conn.execute(
+            f"""SELECT r.repo,r.last_seen_sha,
+            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=? ORDER BY s.id DESC LIMIT 1) AS latest,
+            m.value AS unavailable FROM {sources}
+            LEFT JOIN meta m ON m.key='unavailable:'||r.repo""",
+            (state.spec, *args),
+        ):
+            total += 1
             self.observe(
                 row["repo"],
                 row["last_seen_sha"],
-                bool(state.get_meta("unavailable:" + row["repo"])),
+                bool(row["unavailable"]),
             )
+            with self.db:
+                self.db.execute(
+                    """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
+                    WHERE repo=? AND chosen IS NOT NULL AND chosen NOT IN
+                    (SELECT id FROM evidence WHERE report=?)""",
+                    (row["repo"], row["latest"]),
+                )
+
+        # Commit only after every affected catalog row is durable. A crash
+        # before this point safely replays an idempotent partial update.
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO settings VALUES('checkpoint',?)",
+                (json.dumps({"id": catalog_id, "spec": state.spec, "offset": upper}),),
+            )
+        return total
 
     def approve(self, state, attempt, expected, raw_dir, key, pub):
         """Stage a reviewed, current, public consumer scan using a separate local test signer."""
@@ -186,6 +236,18 @@ class Publisher:
         ).fetchone()
         if not current or current["unavailable"] or current["head"] != sha:
             raise ValueError("outdated or unavailable revision")
+        if self.db.execute(
+            "SELECT 1 FROM releases WHERE repo=? AND attempt=?", (repo, attempt)
+        ).fetchone():
+            raise ValueError("attempt already published")
+        if (
+            state.conn.execute(
+                "SELECT MAX(id) FROM scans WHERE repo=? AND sha=? AND spec=?",
+                (repo, sha, state.spec),
+            ).fetchone()[0]
+            != attempt
+        ):
+            raise ValueError("superseded attempt")
         path = (Path(raw_dir) / row["report_path"]).resolve()
         if not path.is_relative_to(Path(raw_dir).resolve()):
             raise ValueError("invalid input path")
@@ -193,7 +255,13 @@ class Publisher:
         doc = json.loads(raw)
         if not row["action"] or doc["meta"].get("pii_redacted") is not True:
             raise ValueError("unscoped or unredacted report")
-        validate(doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"])
+        decision = validate(
+            doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"]
+        )
+        if decision["outcome"] == "ALLOW" and (
+            doc["meta"].get("complete") is not True or tool_gaps(doc["meta"])
+        ):
+            raise ValueError("incomplete evidence cannot be promoted as ALLOW")
         with tempfile.TemporaryDirectory() as td:
             report = Path(td) / "report.json"
             bundle = Path(td) / "bundle.json"
@@ -352,6 +420,10 @@ def page(status, rows, chunks):
         '<!doctype html><meta charset="utf-8"><title>RepoBeagle history</title><a href="/">All repositories</a>',
         f"<h1>{esc(status['repo'])}</h1><p>Observed revision {esc(status['head'] or 'unknown')} · {esc(status['status'])}</p>",
     ]
+    if status["status"] == "pending":
+        parts.append(
+            "<p>Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>"
+        )
     if "assessment" in status:
         a = status["assessment"]
         parts.append(
@@ -365,30 +437,64 @@ def page(status, rows, chunks):
         parts.append(
             f"<p>{esc(r['scanned'])} · {esc(r['sha'])} · {esc(r['risk'])} · "
             f"{esc(r['action'] or 'advisory')} {esc(r['outcome'] or '')} · {'complete' if r['complete'] else 'partial'} "
-            f'· Missing checks {esc(r["missing"])} · <a href="/{path}">Report</a> · '
+            f'· Missing checks {esc(", ".join(json.loads(r["missing"])) or "none")} · <a href="/{path}">Report</a> · '
             f'<a href="/{path[:-5]}.sigstore.json">Signature</a></p>'
         )
     parts.extend(
         f'<a href="/{name}">History {i + 1}</a> ' for i, name in enumerate(chunks)
     )
+    parts.insert(1, STYLE)
     return "\n".join(parts).encode()
 
 
-INDEX = """<!doctype html><meta charset="utf-8"><title>RepoBeagle staging catalog</title>
-<h1>RepoBeagle staging catalog</h1><label>Filter <input id="query"></label><p id="status">Loading catalog…</p><ul id="rows"></ul>
+STYLE = """<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{max-width:70rem;margin:auto;padding:2rem 5%;font:16px/1.6 system-ui;color:#172c3c;background:#f7faf9;overflow-wrap:anywhere}
+a{color:#075e61}h1{font-size:clamp(1.45rem,4vw,2.1rem);letter-spacing:-.03em}
+input,select,button{padding:.6rem;font:inherit;border:1px solid #94abae;border-radius:.35rem;max-width:100%}
+button{color:#fff;background:#095653;cursor:pointer}button:disabled{background:#668184;cursor:default}
+ul{list-style:none;padding:0}li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.45rem;background:white;padding:.9em;border-bottom:1px solid #dfe9e7}
+li a{font-weight:600}small{display:block;color:#46605f}strong{color:#075e61}strong[data-decision="BLOCK"]{color:#9e2626}strong[data-decision="INSUFFICIENT"]{color:#8a4904}
+</style>"""
+
+INDEX = (
+    """<!doctype html><meta charset="utf-8"><title>RepoBeagle staging catalog</title>"""
+    + STYLE
+    + """
+<small>REPOBEAGLE / PRIVATE STAGING</small><h1>Repository assessments</h1>
+<p>Check the revision and requested action before using a result. Historical reports have no verified current assessment.</p>
+<label>Repository <input type="search" id="query"></label>
+<label>Status <select id="filter"><option value="">All</option><option>assessed</option><option>pending</option><option>historical</option><option>unavailable</option></select></label>
+<p id="status" role="status">Loading catalog…</p><ul id="rows"></ul>
+<button id="prev" disabled>Previous</button> <button id="next" disabled>Next</button>
 <script>
-const input=document.querySelector('#query'), list=document.querySelector('#rows'), msg=document.querySelector('#status');
+const byId=id=>document.getElementById(id);
+const input=byId('query'), filter=byId('filter'), list=byId('rows'), msg=byId('status');
 const read=async p=>{const r=await fetch(p);if(!r.ok)throw Error(p);return r.json()};
 (async()=>{
- const items=(await Promise.all(Object.values((await read('manifest.json')).shards).map(read))).flat();
- function render(){list.replaceChildren();let n=0;for(const x of items){
- if(!x.repo.toLowerCase().includes(input.value.toLowerCase()))continue;
- const li=document.createElement('li'), a=document.createElement('a');a.href=x.page;a.textContent=x.repo;
- li.append(a,' · '+x.status+' '+(x.assessment?.risk||''));list.append(li);n++}
- msg.textContent=n+' repositories'}
- input.oninput=render;render()
+ const items=[], shards=Object.values((await read('manifest.json')).shards);
+ async function load(){while(shards.length)items.push(...await read(shards.pop()))}
+ await Promise.all(Array.from({length:6},load));
+ items.sort((a,b)=>a.repo.localeCompare(b.repo));
+ let start=0;
+ function render(){
+   const match=items.filter(x=>(!filter.value||x.status===filter.value)&&x.repo.toLowerCase().includes(input.value.toLowerCase()));
+   list.replaceChildren();
+   for(const x of match.slice(start,start+40)){
+     const li=document.createElement('li'), a=document.createElement('a'), badge=document.createElement('strong');
+     a.href=x.page;a.textContent=x.repo;
+     const s=x.assessment;
+     badge.textContent=s?[s.action,s.outcome,s.risk+' risk',s.complete?'complete':'partial'].join(' · '):x.status;
+     badge.dataset.decision=s?.outcome||'';
+     li.append(a,badge);list.append(li)
+   }
+   msg.textContent=match.length?((start+1)+'–'+Math.min(start+40,match.length)+' of '+match.length+' repositories'):'No matching repositories';
+   byId('prev').disabled=start===0;byId('next').disabled=start+40>=match.length
+ }
+ input.oninput=filter.onchange=()=>{start=0;render()};
+ byId('prev').onclick=()=>{start-=40;render()};byId('next').onclick=()=>{start+=40;render()};render()
 })().catch(()=>msg.textContent='Catalog unavailable. Retry later.')
 </script>"""
+)
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)

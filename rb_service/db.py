@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS scans (
 
 CREATE INDEX IF NOT EXISTS idx_scans_repo_time ON scans(repo, scanned_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_scans_sha ON scans(sha);
+CREATE INDEX IF NOT EXISTS idx_scan_attempt ON scans(repo,sha,spec,id DESC);
 
 CREATE TABLE IF NOT EXISTS queue (
     repo TEXT NOT NULL,
@@ -67,6 +68,36 @@ CREATE TABLE IF NOT EXISTS queue (
     priority INTEGER DEFAULT 0,
     PRIMARY KEY (repo, sha, spec)
 );
+
+-- Keep exactly one outstanding change marker per repository. IDs are monotonic
+-- across restarts and coalesce repeated observations before the next publish.
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS new_source AFTER INSERT ON repos BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS moved_source AFTER UPDATE OF last_seen_sha ON repos
+WHEN OLD.last_seen_sha IS NOT NEW.last_seen_sha BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS scan_ready AFTER INSERT ON scans BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS source_unavailable AFTER INSERT ON meta
+WHEN NEW.key LIKE 'unavailable:%' AND NEW.value!='' BEGIN
+    DELETE FROM changes WHERE repo=substr(NEW.key,13);
+    INSERT INTO changes(repo) VALUES(substr(NEW.key,13));
+END;
+CREATE TRIGGER IF NOT EXISTS availability_changed AFTER UPDATE OF value ON meta
+WHEN NEW.key LIKE 'unavailable:%' AND (NEW.value='')!=(OLD.value='') BEGIN
+    DELETE FROM changes WHERE repo=substr(NEW.key,13);
+    INSERT INTO changes(repo) VALUES(substr(NEW.key,13));
+END;
+INSERT OR IGNORE INTO meta(key,value) VALUES('catalog_id',lower(hex(randomblob(16))));
 """
 
 

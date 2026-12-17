@@ -16,6 +16,19 @@ def isolated(repo, sha, spec, timeout):
         raise ValueError("dedicated egress-filtered Docker network required")
     if spec["profile"] not in ("strict", "balanced", "relaxed"):
         raise ValueError("invalid profile")
+    proxy = spec.get("proxy")
+    if not isinstance(proxy, str) or not re.fullmatch(
+        r"http://[a-z0-9][a-z0-9.-]*:[0-9]{1,5}", proxy
+    ):
+        raise ValueError("spec requires an internal egress proxy without credentials")
+    info = subprocess.run(
+        ["docker", "network", "inspect", "--format", "{{.Internal}}", network],
+        check=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if info.stdout.strip() != b"true":
+        raise ValueError("worker network must be internal")
     action = spec["args"]
     if (
         len(action) != 3
@@ -35,6 +48,14 @@ def isolated(repo, sha, spec, timeout):
         name,
         "--network",
         network,
+        "--env",
+        f"https_proxy={proxy}",
+        "--env",
+        f"http_proxy={proxy}",
+        "--env",
+        "NO_PROXY=",
+        "--env",
+        "no_proxy=",
         "--user",
         "10001",
         "--read-only",

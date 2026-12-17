@@ -40,6 +40,7 @@ Pin the reviewed scanner image in the local Docker daemon. Supply a JSON scan sp
 {
   "image": "ghcr.io/javierbits/repobeagle@sha256:<approved-digest>",
   "network": "rb-restricted-staging",
+  "proxy": "http://egress:3128",
   "ruleset": "<exact meta.ruleset>",
   "toolchain": "<approved toolchain digest>",
   "profile": "balanced",
@@ -52,7 +53,7 @@ Pin the reviewed scanner image in the local Docker daemon. Supply a JSON scan sp
 
 The scheduler hashes the entire spec. Use the same immutable file across processes. The image and CLI args determine actual behavior. Toolchain, policy, selection and platform labels are operator-supplied cache inputs. Check them against the image before approval. Use separate specifications for different actions.
 
-**Provision and test egress controls externally.** A network name does not implement a firewall. Restrict destinations and transfer quotas at the network boundary, deny private network and host access, and run the worker controller on a dedicated host without signing or publishing credentials. The scanner container receives no host mounts, socket or API tokens. The controller needs Docker access. Do not grant that access to the publisher.
+**Provision and test egress controls externally.** The worker checks that Docker reports the network as internal and requires an explicit proxy URL without credentials. Attach a restricted proxy to that network and permit HTTPS only to reviewed provider hosts. Keep the host gateway and other tenants unreachable. An internal bridge alone cannot enforce the proxy policy. Restrict destinations and transfer quotas at the network boundary, deny private network and host access, and run the worker controller on a dedicated host without signing or publishing credentials. The scanner container receives no host mounts, socket or API tokens. The controller needs Docker access. Do not grant that access to the publisher.
 
 ```bash
 # One bounded reconciliation pass. Omit --limit for the full curated set.
@@ -70,7 +71,7 @@ python3 -m rb_service.stage --db data/state.sqlite3 --spec data/spec.json \
   --vault data/vault --out data/shadow
 ```
 
-This updates observed heads and renders affected history, status and search files. Inspect the private scan, actual artifact coverage, privacy redaction, policy, action, report digest and provider before signing. To rehearse with an ephemeral local key, add `--attempt ID --digest SHA256 --raw data/raw --key PATH --public-key PATH` to that command. Local signatures omit public log upload and are tested with the supplied public key. They do not have the production workflow identity. Never substitute them for production signatures. Only an explicitly approved, current attempt may be staged. Use `--full` for a metadata rebuild. Restore the evidence objects separately if files are lost.
+This reads a durable change cursor and renders affected history, status and search files. The first run synchronizes the whole catalog. A newer report for the same commit, changed specification or moved HEAD holds the current decision until review. Incomplete ALLOW reports cannot be staged as approved. Missing tools are displayed separately from the action outcome. Inspect the private scan, actual artifact coverage, privacy redaction, policy, action, report digest and provider before signing. To rehearse with an ephemeral local key, add `--attempt ID --digest SHA256 --raw data/raw --key PATH --public-key PATH` to that command. Local signatures omit public log upload and are tested with the supplied public key. They do not have the production workflow identity. Never substitute them for production signatures. Only an explicitly approved, current attempt may be staged. Use `--full` for a metadata rebuild. Restore the evidence objects separately if files are lost.
 
 Keep one publisher per catalog. Immutable objects precede the manifest update. Retry after interruptions. Stable HTML aliases are separate writes, so deploy complete generations behind an atomic origin switch before serving real traffic. Preserve both the last verified generation and matching database backups. Test rollback to that generation before handover.
 
