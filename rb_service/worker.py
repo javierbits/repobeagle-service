@@ -37,6 +37,17 @@ def report_relpath(repo: str, sha: str, report_digest: str) -> str:
 OUTCOMES = ("ALLOW", "REVIEW", "BLOCK", "INSUFFICIENT")
 
 
+def tool_gaps(meta):
+    tools = meta.get("tools")
+    if not isinstance(tools, dict) or not tools:
+        return ["tool inventory"]
+    return sorted(
+        name
+        for name, result in tools.items()
+        if not isinstance(result, dict) or result.get("ok") is not True
+    )
+
+
 def validate(report, repo, sha, code, action=None):
     if not isinstance(report, dict) or not isinstance(report.get("meta"), dict):
         raise ScanError("missing report metadata")
@@ -174,8 +185,7 @@ def run_scan(
     rel = report_relpath(repo, sha, fingerprint)
     store(Path(out_dir) / rel, raw)
 
-    tools = meta.get("tools") if isinstance(meta.get("tools"), dict) else {}
-    tools_ok = all(t.get("ok") is True for t in tools.values()) if tools else False
+    tools_ok = not tool_gaps(meta)
     complete = meta.get("complete") is True and bool(tools_ok)
     meta = dict(meta)
     meta["report_digest"] = fingerprint

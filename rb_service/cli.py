@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sqlite3
 import sys
 import time
+from pathlib import Path
 
 from . import hub
 from .db import State
@@ -50,6 +52,7 @@ def _drain(state: State, a, out: str, log) -> dict[str, int]:
             profile=getattr(a, "profile", "balanced"),
             extra_args=_extra_args(a),
             timeout=getattr(a, "timeout", 1800),
+            spec=json.loads(Path(a.spec).read_bytes()) if a.spec else None,
             log=log,
         )
         totals["scanned"] += res["scanned"]

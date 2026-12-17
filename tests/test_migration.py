@@ -265,11 +265,16 @@ class Migration(unittest.TestCase):
         spec = {
             "image": "scanner@sha256:" + "a" * 64,
             "network": "rb-restricted-test",
+            "proxy": "http://egress:3128",
             "args": ["--consumer", "--action", "load"],
             "profile": "balanced",
         }
         with patch(
-            "subprocess.run", return_value=subprocess.CompletedProcess([], 3, b"{}")
+            "subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, b"true"),
+                subprocess.CompletedProcess([], 3, b"{}"),
+            ],
         ) as run:
             isolated(REPO, A, spec, 60)
             cmd = run.call_args.args[0]
@@ -302,8 +307,115 @@ class Migration(unittest.TestCase):
             self.assertIn(
                 "Current assessment GREEN · load · INSUFFICIENT", page.read_text()
             )
+            with self.assertRaisesRegex(ValueError, "already published"):
+                self.pub.approve(*args)
+            self.scan(2)
+            self.assertEqual(self.pub.sync(self.db), 1)
+            self.pub.render()
+            self.assertIn("pending", page.read_text())
             self.pub.observe(REPO, B)
             with self.assertRaises(ValueError):
                 self.pub.approve(*args)
             self.pub.render()
             self.assertNotIn("Current assessment", page.read_text())
+
+    def test_change_stream_is_bounded_and_resumable(self):
+        with self.db.conn:
+            self.db.conn.executemany(
+                "INSERT INTO repos(repo,last_seen_sha) VALUES(?,?)",
+                [(f"sample/r{x}", A) for x in range(500)],
+            )
+        self.assertEqual(self.pub.sync(self.db), 500)
+        self.assertEqual(self.pub.sync(self.db), 0)
+        self.db.upsert_repo("sample/r20", A, None)
+        self.assertEqual(self.pub.sync(self.db), 0)
+        self.db.upsert_repo("sample/r20", B, None)
+        self.db.set_meta("unavailable:sample/r20", TS)
+        with (
+            patch.object(self.pub, "observe", side_effect=RuntimeError("crash")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.pub.sync(self.db)
+        self.assertEqual(self.pub.sync(self.db), 1)
+        self.assertEqual(self.pub.sync(self.db), 0)
+        self.db.set_meta("unavailable:sample/r20", "")
+        self.assertEqual(self.pub.sync(self.db), 1)
+        self.assertEqual(
+            self.db.conn.execute("select count(*) from changes").fetchone()[0], 500
+        )
+        row = self.pub.db.execute(
+            "SELECT * FROM catalog WHERE repo='sample/r20'"
+        ).fetchone()
+        self.assertEqual(row["head"], B)
+        self.assertFalse(row["unavailable"])
+
+    def test_cli_passes_spec_and_surfaces_gaps(self):
+        from rb_service.cli import main
+        from rb_service.scheduler import spec_id
+
+        spec = {
+            "image": "scan@sha256:" + "a" * 64,
+            "toolchain": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "network": "rb-restricted-test",
+            "proxy": "http://egress:3128",
+            "platform": "linux/arm64",
+            "profile": "balanced",
+            "ruleset": "v1",
+            "args": ["--consumer", "--action", "load"],
+        }
+        path = self.root / "spec.json"
+        path.write_text(json.dumps(spec))
+        self.db.spec = spec_id(path)
+        self.db.upsert_repo(REPO, A, None)
+        self.db.enqueue(REPO, A)
+        doc = report(3)
+        doc["meta"].update(
+            profile="balanced", ruleset="v1", tools={"osv": {"ok": False}}
+        )
+        with patch(
+            "rb_service.isolation.isolated", return_value=(3, json.dumps(doc).encode())
+        ) as run:
+            self.assertEqual(
+                main(
+                    [
+                        "--spec",
+                        str(path),
+                        "--db",
+                        str(self.db.path),
+                        "scan",
+                        "--out",
+                        str(self.root),
+                    ]
+                ),
+                0,
+            )
+            self.assertEqual(run.call_args.args[2], spec)
+        self.assertFalse(self.db.latest_scan(REPO)["complete"])
+
+    def test_network_name_alone_does_not_authorize_egress(self):
+        spec = {
+            "image": "scan@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://egress:3128",
+            "profile": "balanced",
+            "args": ["--consumer", "--action", "open"],
+        }
+        with patch(
+            "subprocess.run", return_value=subprocess.CompletedProcess([], 0, b"false")
+        ) as run:
+            with self.assertRaisesRegex(ValueError, "must be internal"):
+                isolated(REPO, A, spec, 60)
+            self.assertEqual(run.call_count, 1)
+        with patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, b"true"),
+                subprocess.TimeoutExpired(["docker"], 2),
+                subprocess.CompletedProcess([], 0),
+            ],
+        ) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                isolated(REPO, A, spec, 2)
+            self.assertEqual(run.call_args.args[0][:2], ["docker", "kill"])
