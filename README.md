@@ -1,22 +1,40 @@
-# repobeagle-service
+![RepoBeagle Service — Watch commits. Verify scans.](assets/banner.png)
 
-**Migration in progress.** Read the [staging runbook](docs/staging.md) and [migration plan](docs/index-migration.md) for the signed catalog, isolated workers and rollout gates. The commands below run the original local pilot. Its raw output is private and must stay outside the production web root.
+[![RepoBeagle self-scan at 8fa94f7, YELLOW](assets/repobeagle.svg)](#self-scan)
+[![Service CI](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml)
+[![Python 3.11 and 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](#requirements)
+[![Public index](https://img.shields.io/badge/RepoBeagle-public%20index-14D4C5)](https://repobeagle.javierbits.com/)
+[![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/javierbits)
 
-Continuous, commit-pinned [RepoBeagle](https://github.com/javierbits/repobeagle) scans for
-Hugging Face model repositories. This is a wrapper around the RepoBeagle CLI, not a fork:
-SQLite state, Hugging Face discovery, a work queue, pinned scan workers, and a static site
-with per-repository scan history.
+# RepoBeagle Service
 
-```
-poller (HF /api/models, lastModified cursor)
-   -> SQLite: repos + scans + queue
-   -> worker: repobeagle scan <hf-url> --ref <sha> --json ...
-   -> verify report meta.commit == sha
-   -> immutable report + history row
-   -> static site: index.html, repo.html?repo=..., history/*.json, report pages
-```
+**Does the last scan still cover the commit you’re about to download?** RepoBeagle Service tracks changes to code and model repositories on GitHub, Hugging Face and ModelScope. It runs the [RepoBeagle CLI](https://github.com/javierbits/repobeagle) against exact revisions and keeps the evidence behind each verdict.
 
-## Requirements
+[Staging runbook](docs/staging.md) · [Migration plan](docs/index-migration.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
+
+> [!NOTE]
+> **In staging.** The [public index](https://repobeagle.javierbits.com/) still uses the CLI’s weekly workflow. Once the service is ready to publish, operators must disable that fallback and drain existing runs before switching over. You can keep using the CLI on its own.
+
+## What happens when a repository changes?
+
+Suppose a model author uploads new weights after a scan. The previous report stays in the history. The staging catalog marks the new revision as pending until it has reviewed evidence for that revision.
+
+| Step | What the service does |
+| --- | --- |
+| Discover | Checks tracked repositories in batches and resolves each revision to a commit SHA. |
+| Queue | Uses SQLite to track work by repository, commit and scan configuration. A ruleset change can trigger a fresh scan of the same commit. |
+| Scan | Runs the CLI, checks the reported commit against the requested SHA and records gaps in scanner coverage. |
+| Review | Keeps raw results private. Operators review new evidence before signing it for staging. |
+| Update | Rebuilds affected catalog entries and search data while preserving earlier signed reports. |
+
+## Local pilot
+
+The original pilot below follows the Hugging Face Hub and builds a private preview. For the multi-provider scheduler, isolated workers, signed history and recovery procedures, follow the [staging runbook](docs/staging.md).
+
+> [!WARNING]
+> The pilot’s `public/` directory contains raw reports. Keep it outside any web root. The examples use `--no-docker` and run scanners directly on the host.
+
+### Requirements
 
 - Python 3.11+ (stdlib only)
 - A working `repobeagle` command (or set `RB_SERVICE_REPOBEAGLE` to the CLI path, e.g.
@@ -24,7 +42,7 @@ poller (HF /api/models, lastModified cursor)
 - Optional `HF_TOKEN` for Hub API / clone rate limits
 - Docker for the pinned scanner image; pass `--no-docker` to scan locally
 
-## Quick start
+### Quick start
 
 ```bash
 # 1) see what changed on the Hub and queue unseen commits (pilot: latest 2 pages)
@@ -54,7 +72,7 @@ After a ruleset bump, requeue the latest commit of every repo scanned with the o
 python3 -m rb_service --db data/state.sqlite3 rescan-stale --ruleset-version 1.1.0
 ```
 
-## What it tracks
+### What it tracks
 
 - `repos`: last observed Hub `sha` / `lastModified`.
 - `scans`: one immutable row per completed scan attempt with verdict, counts,
@@ -64,7 +82,7 @@ python3 -m rb_service --db data/state.sqlite3 rescan-stale --ruleset-version 1.1
 A repo is rescanned whenever its Hub `sha` changes to a commit with no scan row. Results from
 older rulesets/tools are not reused by RepoBeagle's own index; for this service, each rescan appends an attempt and keeps historical report bytes.
 
-## Static site
+### Static site
 
 - `index.html` — latest verdict per repo, searchable/filterable, pagination, recent regressions.
 - `repo.html?repo=owner/name` — full history timeline for one repo (loads
@@ -85,3 +103,7 @@ Use this directory for local preview only. Production promotion requires separat
 - Static analysis cannot detect tensor-level poisoning (backdoors, alignment removal) in
   structurally valid weights, and pickle payloads in `.pt`/`.bin` are not decoded.
 - A GREEN verdict is evidence, not proof.
+
+## Self-scan
+
+The RepoBeagle badge shows a **snapshot** of [`8fa94f7`](https://github.com/javierbits/repobeagle-service/commit/8fa94f73f515bc604aaa8ecbc2c447d7bdd952a8). RepoBeagle v1.205.1 reported **YELLOW** with 0 critical, 0 high, 6 medium and 27 low findings. The balanced scan ran on a local export with OSV and GitHub trust lookups disabled. The CI badge tracks tests on `main` separately.
