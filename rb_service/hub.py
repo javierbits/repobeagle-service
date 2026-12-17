@@ -34,7 +34,14 @@ def parse_next_link(link_header: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def _get(url: str, token: str | None = None, timeout: int = 60, retries: int = 6):
+def _get(
+    url: str,
+    token: str | None = None,
+    timeout: int = 60,
+    retries: int = 6,
+    *,
+    max_bytes: int | None = None,
+):
     if not url.startswith(API + "/models?") and not url.startswith(API + "/models/"):
         raise HubError("unexpected Hub URL")
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
@@ -51,7 +58,10 @@ def _get(url: str, token: str | None = None, timeout: int = 60, retries: int = 6
             with urllib.request.build_opener(NoRedirect()).open(
                 req, timeout=timeout
             ) as resp:
-                return resp.read(), resp.headers
+                body = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
+                if max_bytes is not None and len(body) > max_bytes:
+                    raise HubError("oversized Hub response")
+                return body, resp.headers
         except urllib.error.HTTPError as ex:
             if ex.code == 404:
                 raise HubError(f"404 for {url}") from ex

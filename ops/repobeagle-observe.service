@@ -1,0 +1,13 @@
+[Unit]
+Description=RepoBeagle public model metadata sample (no scans)
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-observe/app
+ExecStart=/usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -EsB -m rb_service.observe %h/.local/share/repobeagle-observe
+TimeoutStartSec=2min
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=128M
+CPUQuota=25%
+Nice=15
