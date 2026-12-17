@@ -23,3 +23,30 @@ The dedicated SQLite file contains a latest revision per observed model, compact
 - `rows_seen`, `future_rows` and `skipped` include repeat sightings. Exclude future timestamps, incomplete visibility metadata, private, disabled and gated models. A model's later disappearance does not erase the earlier private observation.
 - Each completed sweep advances to its local start time with a five-minute overlap. Partial sweeps resume their next page. `lag_seconds` measures checkpoint lag at the last pass. Check `last_pass` separately for outages. Timestamps are Unix seconds. Late indexing, backdated commits or a changing listing can leave gaps.
 - Review failures, lag, distinct observations, database growth and worker throughput before enabling any broader scan policy. Keep collection separate from the scan queue.
+
+## Sizing report (PR A)
+
+Produce a deterministic report from the observer database without touching the
+queue or mutating the input. The command opens SQLite read-only
+(`?mode=ro`, `PRAGMA query_only=ON`), uses one consistent read transaction and
+never initialises or migrates tables.
+
+```bash
+python3 -m rb_service.observation_report \
+  --db "$HOME/.local/share/repobeagle-observe/observations.sqlite3" \
+  --format markdown
+```
+
+JSON is the default format. `--now` freezes the host clock for reproducible
+output; `--cadence` (default 600 s) and `--tolerance` (default 120 s) control
+hole detection; repeatable `--journal-start`/`--journal-stop` timestamps attach
+user-journal outages to detected gaps. The report includes collection bounds,
+elapsed covered time, expected versus actual passes, gaps and empty hours,
+hourly UTC bins (partial first/last hours marked), median/p95/max over complete
+intervals using the sorted nearest-rank method, creation counts filtered to the
+window, source staleness against the last successful completed sweep, and a
+reconciliation with `observe --stats` totals.
+
+Limitations: the latest-only model store cannot reconstruct every intermediate
+SHA or per-file event. Revision changes are listing observations, not proof of
+weight uploads or file coverage.
