@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import concurrent.futures
+import json
 import sys
-import time
 from datetime import timedelta
 from typing import Any
 
 from . import hub
 from .db import State, parse_ts, utcnow
-from .worker import ScanError, repobeagle_command, run_scan
+from .sources import identity, revision
+from .worker import repobeagle_command, run_scan
 
 
 def poll_once(
@@ -25,54 +26,73 @@ def poll_once(
 ) -> dict[str, Any]:
     """List models newest-first and enqueue every repo whose HEAD commit has no scan."""
     log = log or (lambda msg: print(msg, file=sys.stderr))
+    cursor = json.loads(state.get_meta("hub_cursor") or "{}")
     watermark = state.get_meta("last_modified_watermark")
-    stop_before: str | None = None
-    if watermark and not bootstrap:
-        try:
-            stop_before = (parse_ts(watermark) - timedelta(minutes=overlap_minutes)).strftime(
-                "%Y-%m-%dT%H:%M:%SZ"
-            )
-        except ValueError:
-            stop_before = None
-
-    seen = queued = 0
-    newest: str | None = None
-    pages = 0
-    stop_ts = parse_ts(stop_before) if stop_before else None
-    url: str | None = None
+    if cursor.get("spec", state.spec) != state.spec:
+        cursor = {}
+    if bootstrap:
+        cursor = {"full": True}
+    full = bool(cursor.get("full"))
+    stop_ts = (
+        (parse_ts(watermark) - timedelta(minutes=max(overlap_minutes, 0)))
+        if watermark and not full
+        else None
+    )
+    newest = cursor.get("newest") or watermark
+    url = cursor.get("next")
+    seen = queued = pages = 0
     while True:
-        items, next_url = hub.list_models_page(url, limit=limit, token=token)
+        try:
+            items, next_url = hub.list_models_page(url, limit=limit, token=token)
+        except hub.HubError as exc:
+            if url and str(exc).startswith(("HTTP 400", "404", "HTTP 410")):
+                state.set_meta("hub_cursor", json.dumps({"full": full}))
+            raise
         pages += 1
-        if not items:
-            break
         reached_old = False
         for item in items:
             repo = str(item.get("id") or "")
-            sha = str(item.get("sha") or "").strip().lower()
-            modified = str(item.get("lastModified") or "")
-            if not repo or "/" not in repo or not sha:
+            sha = str(item.get("sha") or "").lower()
+            modified = item.get("lastModified")
+            try:
+                if identity(repo)[0] != "huggingface.co":
+                    continue
+                revision(sha)
+                ts = parse_ts(modified)
+            except ValueError:
                 continue
-            if stop_ts and modified:
-                try:
-                    if parse_ts(modified) <= stop_ts:
-                        reached_old = True
-                        break
-                except ValueError:
-                    pass
+            if stop_ts and ts < stop_ts:
+                reached_old = True
+                break
+            if item.get("private") or item.get("gated") or item.get("disabled"):
+                state.set_meta("unavailable:" + repo, utcnow())
+                continue
+            state.set_meta("unavailable:" + repo, "")
             seen += 1
-            if modified and (newest is None or parse_ts(modified) > parse_ts(newest)):
+            if not newest or ts > parse_ts(newest):
                 newest = modified
             state.upsert_repo(repo, sha, modified)
-            if not state.has_scan(repo, sha):
-                if state.enqueue(repo, sha):
-                    queued += 1
-        if reached_old or not next_url or (max_pages and pages >= max_pages):
+            if not state.has_scan(repo, sha) and state.enqueue(repo, sha):
+                queued += 1
+        # The checkpoint follows durable writes. A crash can replay a page safely.
+        if reached_old or not next_url:
+            if newest:
+                state.set_meta("last_modified_watermark", newest)
+            state.set_meta("hub_cursor", "{}")
+            break
+        if next_url == url:
+            raise hub.HubError("repeated pagination cursor")
+        state.set_meta(
+            "hub_cursor",
+            json.dumps(
+                {"full": full, "newest": newest, "next": next_url, "spec": state.spec}
+            ),
+        )
+        if max_pages and pages >= max_pages:
             break
         url = next_url
-
-    if newest:
-        state.set_meta("last_modified_watermark", newest)
     state.set_meta("last_poll_at", utcnow())
+    state.set_meta("last_poll:" + state.spec, utcnow())
     summary = {
         "pages": pages,
         "seen": seen,
@@ -88,7 +108,11 @@ def poll_once(
 
 
 def enqueue_repo(state: State, repo: str, token: str | None = None) -> dict[str, Any]:
+    if identity(repo)[0] != "huggingface.co":
+        raise ValueError("use curated reconciliation for non-Hub providers")
     info = hub.get_model(repo, token=token)
+    if info.get("gated") or info.get("private") or info.get("disabled"):
+        raise ValueError("public models only")
     sha = str(info["sha"]).strip().lower()
     state.upsert_repo(repo, sha, info.get("lastModified"))
     added = state.enqueue(repo, sha)
@@ -105,10 +129,15 @@ def process_queue(
     extra_args: list[str] | tuple[str, ...] = (),
     timeout: int = 1800,
     max_attempts: int = 5,
+    spec=None,
     log=None,
 ) -> dict[str, Any]:
     """Claim queue rows, scan them in parallel, and record verified results."""
     log = log or (lambda msg: print(msg, file=sys.stderr))
+    from .scheduler import fingerprint
+
+    if state.spec != (fingerprint(spec) if spec else "legacy"):
+        raise ValueError("scan configuration changed, restart the worker")
     batch_size = max(1, int(limit or workers * 2))
     rows = state.claim(batch_size)
     if not rows:
@@ -124,26 +153,38 @@ def process_queue(
                 extra_args=extra_args,
                 timeout=timeout,
                 command=repobeagle_command(),
+                spec=spec,
             )
             return {"row": row, "result": res}
-        except Exception as ex:  # one failed scan must not kill the batch
-            return {"row": row, "error": f"{type(ex).__name__}: {ex}"}
+        except Exception as ex:  # noqa: BLE001 - isolate failure to a single queued job
+            return {"row": row, "error": type(ex).__name__}
 
     scanned = failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = [pool.submit(work, row) for row in rows]
-        for fut in concurrent.futures.as_completed(futures):
+
+        def completed():
+            waiting = dict(zip(futures, rows))
+            while waiting:
+                done, _ = concurrent.futures.wait(
+                    waiting, timeout=30, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                state.heartbeat([r["lease"] for r in waiting.values()])
+                for future in done:
+                    waiting.pop(future)
+                    yield future
+
+        for fut in completed():
             item = fut.result()
             row = item["row"]
             repo, sha = row["repo"], row["sha"]
             if "error" in item:
                 failed += 1
                 attempts = int(row.get("attempts") or 0) + 1
-                backoff = min(3600, 60 * (2 ** min(attempts, 6)))
-                state.retry(repo, sha, int(row.get("attempts") or 0), backoff)
+                state.retry(row, max_attempts, item["error"])
                 log(
                     f"scan failed {repo}@{sha[:12]} (attempt {attempts}, "
-                    f"retry in {backoff}s): {item['error']}"
+                    f"max {max_attempts}): {item['error']}"
                 )
                 continue
             res = item["result"]
@@ -157,8 +198,8 @@ def process_queue(
                 complete=res["complete"],
                 tools_ok=res["tools_ok"],
                 report_path=res["report_path"],
+                lease=row["lease"],
             )
-            state.finish(repo, sha)
             scanned += 1
             log(
                 f"scanned {repo}@{sha[:12]}: {res['verdict']} "

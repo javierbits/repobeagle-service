@@ -1,18 +1,16 @@
-"""SQLite state for the continuous Hugging Face scan service.
-
-One row per scanned (repo, commit, ruleset, scanner version); the queue tracks commits
-waiting to be scanned. All writes go through one connection guarded by a lock so worker
-threads can record results safely.
-"""
+"""Durable discovery, leased work and immutable scan attempts."""
 
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from .sources import identity, revision
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -46,11 +44,15 @@ CREATE TABLE IF NOT EXISTS scans (
     tools_ok INTEGER,
     report_path TEXT,
     scanned_sha TEXT,
-    UNIQUE(repo, sha, ruleset_version, scanner_version)
+    spec TEXT NOT NULL DEFAULT 'legacy',
+    report_digest TEXT,
+    action TEXT,
+    outcome TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_scans_repo_time ON scans(repo, scanned_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_scans_sha ON scans(sha);
+CREATE INDEX IF NOT EXISTS idx_scan_attempt ON scans(repo,sha,spec,id DESC);
 
 CREATE TABLE IF NOT EXISTS queue (
     repo TEXT NOT NULL,
@@ -59,17 +61,52 @@ CREATE TABLE IF NOT EXISTS queue (
     claimed_at TEXT,
     attempts INTEGER NOT NULL DEFAULT 0,
     available_at TEXT,
-    PRIMARY KEY (repo, sha)
+    spec TEXT NOT NULL DEFAULT 'legacy',
+    lease TEXT,
+    expires TEXT,
+    failure TEXT,
+    priority INTEGER DEFAULT 0,
+    PRIMARY KEY (repo, sha, spec)
 );
+
+-- Keep exactly one outstanding change marker per repository. IDs are monotonic
+-- across restarts and coalesce repeated observations before the next publish.
+CREATE TABLE IF NOT EXISTS changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS new_source AFTER INSERT ON repos BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS moved_source AFTER UPDATE OF last_seen_sha ON repos
+WHEN OLD.last_seen_sha IS NOT NEW.last_seen_sha BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS scan_ready AFTER INSERT ON scans BEGIN
+    DELETE FROM changes WHERE repo=NEW.repo;
+    INSERT INTO changes(repo) VALUES(NEW.repo);
+END;
+CREATE TRIGGER IF NOT EXISTS source_unavailable AFTER INSERT ON meta
+WHEN NEW.key LIKE 'unavailable:%' AND NEW.value!='' BEGIN
+    DELETE FROM changes WHERE repo=substr(NEW.key,13);
+    INSERT INTO changes(repo) VALUES(substr(NEW.key,13));
+END;
+CREATE TRIGGER IF NOT EXISTS availability_changed AFTER UPDATE OF value ON meta
+WHEN NEW.key LIKE 'unavailable:%' AND (NEW.value='')!=(OLD.value='') BEGIN
+    DELETE FROM changes WHERE repo=substr(NEW.key,13);
+    INSERT INTO changes(repo) VALUES(substr(NEW.key,13));
+END;
+INSERT OR IGNORE INTO meta(key,value) VALUES('catalog_id',lower(hex(randomblob(16))));
 """
 
 
 def utcnow() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_ts(text: str) -> datetime:
-    return datetime.fromisoformat(str(text).replace("Z", "+00:00")).astimezone(timezone.utc)
+    return datetime.fromisoformat(str(text)).astimezone(UTC)
 
 
 def iso_before(ts: str, **kwargs) -> str:
@@ -77,13 +114,20 @@ def iso_before(ts: str, **kwargs) -> str:
 
 
 class State:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, spec="legacy"):
+        self.spec = spec
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
+            columns = {r[1] for r in self.conn.execute("PRAGMA table_info(scans)")}
+            if columns and "spec" not in columns:
+                self.conn.close()
+                raise RuntimeError(
+                    "Run python -m rb_service.migrate DATABASE before opening legacy state"
+                )
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 
@@ -94,7 +138,9 @@ class State:
     # -- meta -------------------------------------------------------------
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
-            row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)
+            ).fetchone()
             return row["value"] if row else default
 
     def set_meta(self, key: str, value: str) -> None:
@@ -108,6 +154,8 @@ class State:
 
     # -- repos ------------------------------------------------------------
     def upsert_repo(self, repo: str, sha: str, last_modified: str | None) -> None:
+        identity(repo)
+        revision(sha)
         now = utcnow()
         with self._lock:
             self.conn.execute(
@@ -120,60 +168,63 @@ class State:
             self.conn.commit()
 
     # -- queue ------------------------------------------------------------
-    def enqueue(self, repo: str, sha: str) -> bool:
-        now = utcnow()
-        with self._lock:
-            cur = self.conn.execute(
-                "INSERT OR IGNORE INTO queue(repo, sha, enqueued_at) VALUES(?, ?, ?)",
-                (repo, sha, now),
+    def enqueue(self, repo, sha, priority=0):
+        identity(repo)
+        revision(sha)
+        with self._lock, self.conn:
+            return (
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority) VALUES(?,?,?,?,?)",
+                    (repo, sha, utcnow(), self.spec, priority),
+                ).rowcount
+                > 0
             )
-            self.conn.commit()
-            return cur.rowcount > 0
 
-    def claim(self, limit: int, now: str | None = None) -> list[dict[str, Any]]:
-        """Atomically claim up to `limit` ready queue rows."""
+    def claim(self, limit, now=None, seconds=120):
         now = now or utcnow()
-        with self._lock:
+        until = iso_before(now, seconds=-seconds)
+        with self._lock, self.conn:
             rows = self.conn.execute(
-                "SELECT repo, sha, attempts FROM queue "
-                "WHERE claimed_at IS NULL AND (available_at IS NULL OR available_at <= ?) "
-                "ORDER BY enqueued_at LIMIT ?",
-                (now, max(1, int(limit))),
+                """
+            UPDATE queue SET lease=lower(hex(randomblob(16))),claimed_at=?,expires=? WHERE rowid IN
+            (SELECT rowid FROM queue WHERE spec=? AND failure IS NULL
+              AND (lease IS NULL OR expires<=?) AND (available_at IS NULL OR available_at<=?)
+              ORDER BY priority DESC,enqueued_at,rowid LIMIT ?) RETURNING *""",
+                (now, until, self.spec, now, now, limit),
             ).fetchall()
-            if rows:
-                self.conn.executemany(
-                    "UPDATE queue SET claimed_at = ? WHERE repo = ? AND sha = ?",
-                    [(now, r["repo"], r["sha"]) for r in rows],
-                )
-                self.conn.commit()
             return [dict(r) for r in rows]
 
-    def finish(self, repo: str, sha: str) -> None:
-        with self._lock:
-            self.conn.execute("DELETE FROM queue WHERE repo = ? AND sha = ?", (repo, sha))
-            self.conn.commit()
-
-    def retry(self, repo: str, sha: str, attempts: int, backoff_seconds: int = 300) -> None:
+    def heartbeat(self, leases):
         now = utcnow()
-        available = (parse_ts(now) + timedelta(seconds=backoff_seconds)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
-        with self._lock:
-            self.conn.execute(
-                "UPDATE queue SET claimed_at = NULL, attempts = ?, available_at = ? "
-                "WHERE repo = ? AND sha = ?",
-                (attempts + 1, available, repo, sha),
+        with self._lock, self.conn:
+            self.conn.executemany(
+                "UPDATE queue SET expires=? WHERE lease=? AND expires>?",
+                [(iso_before(now, seconds=-120), lease, now) for lease in leases],
             )
-            self.conn.commit()
 
-    def release_claims(self) -> int:
-        """Return claims left behind by a crashed process to the queue."""
-        with self._lock:
-            cur = self.conn.execute(
-                "UPDATE queue SET claimed_at = NULL WHERE claimed_at IS NOT NULL"
+    def retry(self, row, max_attempts, error):
+        attempts = row["attempts"] + 1
+        delay = min(3600, 60 * 2 ** min(attempts, 6)) + random.randrange(30)
+        with self._lock, self.conn:
+            self.conn.execute(
+                """UPDATE queue SET lease=NULL,claimed_at=NULL,expires=NULL,attempts=?,
+             available_at=?,failure=? WHERE lease=? AND expires>?""",
+                (
+                    attempts,
+                    iso_before(utcnow(), seconds=-delay),
+                    error if attempts >= max_attempts else None,
+                    row["lease"],
+                    utcnow(),
+                ),
             )
-            self.conn.commit()
-            return cur.rowcount
+
+    def finish(self, repo, sha, lease):
+        cur = self.conn.execute(
+            "DELETE FROM queue WHERE repo=? AND sha=? AND spec=? AND lease=? AND expires>?",
+            (repo, sha, self.spec, lease, utcnow()),
+        )
+        if not cur.rowcount:
+            raise RuntimeError("expired or superseded lease")
 
     def queue_size(self) -> int:
         with self._lock:
@@ -193,20 +244,23 @@ class State:
         complete: bool,
         tools_ok: bool,
         report_path: str,
+        lease: str | None = None,
     ) -> int:
         ruleset_version = str(meta.get("ruleset_version") or "unknown")
-        scanner_version = str(meta.get("scanner_version") or meta.get("version") or "unknown")
+        scanner_version = str(
+            meta.get("scanner_version") or meta.get("version") or "unknown"
+        )
         # report["version"] is the scanner version; it is not inside meta.
-        with self._lock:
+        identity(repo)
+        revision(sha)
+        with self._lock, self.conn:
+            if lease is not None:
+                self.finish(repo, sha, lease)
             cur = self.conn.execute(
-                "INSERT INTO scans(repo, sha, scanned_at, ruleset, ruleset_version, "
-                "scanner_version, profile, verdict, counts_json, complete, tools_ok, "
-                "report_path, scanned_sha) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(repo, sha, ruleset_version, scanner_version) DO UPDATE SET "
-                "scanned_at = excluded.scanned_at, verdict = excluded.verdict, "
-                "counts_json = excluded.counts_json, complete = excluded.complete, "
-                "tools_ok = excluded.tools_ok, report_path = excluded.report_path, "
-                "scanned_sha = excluded.scanned_sha, profile = excluded.profile",
+                """INSERT INTO scans
+              (repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,
+               counts_json,complete,tools_ok,report_path,scanned_sha,spec,report_digest,action,outcome)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     repo,
                     sha,
@@ -216,27 +270,24 @@ class State:
                     scanner_version,
                     meta.get("profile"),
                     verdict,
-                    json.dumps(counts or {}, sort_keys=True),
-                    int(bool(complete)),
-                    int(bool(tools_ok)),
+                    json.dumps(counts, sort_keys=True),
+                    int(complete),
+                    int(tools_ok),
                     report_path,
                     meta.get("scanned_sha") or meta.get("commit"),
+                    self.spec,
+                    meta.get("report_digest"),
+                    meta.get("action"),
+                    meta.get("outcome"),
                 ),
             )
-            self.conn.commit()
-            if cur.lastrowid:
-                return int(cur.lastrowid)
-            row = self.conn.execute(
-                "SELECT id FROM scans WHERE repo = ? AND sha = ? AND ruleset_version = ? "
-                "AND scanner_version = ?",
-                (repo, sha, ruleset_version, scanner_version),
-            ).fetchone()
-            return int(row["id"]) if row else 0
+            return int(cur.lastrowid)
 
     def has_scan(self, repo: str, sha: str) -> bool:
         with self._lock:
             row = self.conn.execute(
-                "SELECT 1 FROM scans WHERE repo = ? AND sha = ? LIMIT 1", (repo, sha)
+                "SELECT 1 FROM scans WHERE repo = ? AND sha = ? AND spec=? LIMIT 1",
+                (repo, sha, self.spec),
             ).fetchone()
             return row is not None
 
@@ -281,18 +332,29 @@ class State:
         queued = 0
         for row in self.latest_scans():
             if str(row.get("ruleset_version") or "") != ruleset_version:
-                if self.enqueue(row["repo"], row["sha"]):
+                head = self.conn.execute(
+                    "SELECT last_seen_sha FROM repos WHERE repo=?", (row["repo"],)
+                ).fetchone()
+                if self.enqueue(row["repo"], head[0] if head else row["sha"]):
                     queued += 1
         return queued
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            scans = int(self.conn.execute("SELECT COUNT(*) AS n FROM scans").fetchone()["n"])
-            repos = int(
-                self.conn.execute("SELECT COUNT(DISTINCT repo) AS n FROM scans").fetchone()["n"]
+            scans = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM scans").fetchone()["n"]
             )
-            seen = int(self.conn.execute("SELECT COUNT(*) AS n FROM repos").fetchone()["n"])
-            queue = int(self.conn.execute("SELECT COUNT(*) AS n FROM queue").fetchone()["n"])
+            repos = int(
+                self.conn.execute(
+                    "SELECT COUNT(DISTINCT repo) AS n FROM scans"
+                ).fetchone()["n"]
+            )
+            seen = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM repos").fetchone()["n"]
+            )
+            queue = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM queue").fetchone()["n"]
+            )
             verdicts = {
                 r["verdict"]: int(r["n"])
                 for r in self.conn.execute(
@@ -307,5 +369,8 @@ class State:
             "seen_repos": seen,
             "scans": scans,
             "queue": queue,
+            "failed": self.conn.execute(
+                "SELECT COUNT(*) FROM queue WHERE failure IS NOT NULL"
+            ).fetchone()[0],
             "verdicts": verdicts,
         }

@@ -13,11 +13,11 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from rb_service import hub  # noqa: E402
-from rb_service.db import State  # noqa: E402
-from rb_service.poller import poll_once  # noqa: E402
-from rb_service.site import build_site  # noqa: E402
-from rb_service.worker import ScanError, run_scan  # noqa: E402
+from rb_service import hub
+from rb_service.db import State
+from rb_service.poller import poll_once
+from rb_service.site import build_site
+from rb_service.worker import ScanError, run_scan
 
 SHA1 = "1" * 40
 SHA2 = "2" * 40
@@ -95,7 +95,7 @@ class ServiceTests(unittest.TestCase):
             tools_ok=True,
             report_path="results/a/b/1/r.json",
         )
-        self.db.finish("a/b", SHA1)
+        self.db.finish("a/b", SHA1, rows[0]["lease"])
         self.assertTrue(self.db.has_scan("a/b", SHA1))
         self.assertEqual(self.db.queue_size(), 0)
         self.assertEqual(len(self.db.history("a/b")), 1)
@@ -163,13 +163,17 @@ class ServiceTests(unittest.TestCase):
 
         # Same SHAs again: nothing new is queued.
         with mock.patch.object(hub, "list_models_page", side_effect=fake_page):
-            summary2 = poll_once(self.db, max_pages=1, bootstrap=True, log=lambda m: None)
+            summary2 = poll_once(
+                self.db, max_pages=1, bootstrap=True, log=lambda m: None
+            )
         self.assertEqual(summary2["queued"], 0)
 
         # A moved commit is queued again.
         pages[0]["sha"] = "4" * 40
         with mock.patch.object(hub, "list_models_page", side_effect=fake_page):
-            summary3 = poll_once(self.db, max_pages=1, bootstrap=True, log=lambda m: None)
+            summary3 = poll_once(
+                self.db, max_pages=1, bootstrap=True, log=lambda m: None
+            )
         self.assertEqual(summary3["queued"], 1)
 
     def test_site_shows_history_and_regressions(self):
@@ -189,7 +193,9 @@ class ServiceTests(unittest.TestCase):
                 "version": "9.9.9",
                 "verdict": verdict,
                 "counts": {"critical": crit, "high": 0, "medium": 0, "low": 0},
-                "meta": dict(meta, commit=sha, scanned_sha=sha, scanned_at=ts, complete=True),
+                "meta": dict(
+                    meta, commit=sha, scanned_sha=sha, scanned_at=ts, complete=True
+                ),
                 "findings": [
                     {
                         "severity": "critical",
@@ -220,7 +226,9 @@ class ServiceTests(unittest.TestCase):
         built = build_site(self.db, out)
         self.assertEqual(built["repos"], 1)
         self.assertEqual(built["scans"], 2)
-        hist = json.loads((out / "history" / "a" / "b.json").read_text(encoding="utf-8"))
+        hist = json.loads(
+            (out / "history" / "a" / "b.json").read_text(encoding="utf-8")
+        )
         self.assertEqual([s["sha"] for s in hist["scans"]], [SHA2, SHA1])
         self.assertEqual([s["verdict"] for s in hist["scans"]], ["RED", "GREEN"])
         self.assertTrue((out / "repo.html").is_file())
@@ -237,7 +245,9 @@ class ServiceTests(unittest.TestCase):
 
     def test_hub_next_link(self):
         link = '<https://huggingface.co/api/models?cursor=abc>; rel="next"'
-        self.assertEqual(hub.parse_next_link(link), "https://huggingface.co/api/models?cursor=abc")
+        self.assertEqual(
+            hub.parse_next_link(link), "https://huggingface.co/api/models?cursor=abc"
+        )
         self.assertIsNone(hub.parse_next_link(None))
 
 
