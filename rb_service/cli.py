@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import argparse
 import os
+import sqlite3
 import sys
 import time
-from pathlib import Path
 
 from . import hub
 from .db import State
 from .poller import enqueue_repo, poll_once, process_queue
+from .scheduler import spec_id
 from .site import build_site
 
 
@@ -34,7 +35,9 @@ def _drain(state: State, a, out: str, log) -> dict[str, int]:
     totals = {"scanned": 0, "failed": 0, "claimed": 0}
     max_scans = getattr(a, "max_scans", None)
     while True:
-        remaining = None if not max_scans else max(0, int(max_scans) - totals["claimed"])
+        remaining = (
+            None if not max_scans else max(0, int(max_scans) - totals["claimed"])
+        )
         if remaining == 0:
             break
         batch_limit = remaining if remaining is not None else max(1, int(a.workers) * 2)
@@ -58,7 +61,7 @@ def _drain(state: State, a, out: str, log) -> dict[str, int]:
 
 
 def cmd_poll(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         poll_once(
             state,
@@ -74,7 +77,7 @@ def cmd_poll(a) -> int:
 
 
 def cmd_scan(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         totals = _drain(state, a, a.out, lambda msg: print(msg, file=sys.stderr))
     finally:
@@ -88,10 +91,9 @@ def cmd_scan(a) -> int:
 
 
 def cmd_run(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     log = lambda msg: print(msg, file=sys.stderr)
     try:
-        state.release_claims()
         cycles = 0
         while True:
             cycles += 1
@@ -106,7 +108,7 @@ def cmd_run(a) -> int:
                     bootstrap=bool(a.bootstrap and cycles == 1),
                     log=log,
                 )
-            except Exception as ex:
+            except (ValueError, OSError, hub.HubError, sqlite3.Error) as ex:
                 log(f"poll failed: {type(ex).__name__}: {ex}")
             totals = _drain(state, a, a.out, log)
             try:
@@ -114,7 +116,7 @@ def cmd_run(a) -> int:
                 log(
                     f"site: {built['repos']} repo(s), {built['scans']} scan(s) in {built['out']}"
                 )
-            except Exception as ex:
+            except (ValueError, OSError, hub.HubError, sqlite3.Error) as ex:
                 log(f"site build failed: {type(ex).__name__}: {ex}")
             log(
                 f"cycle {cycles} done in {time.time() - started:.1f}s "
@@ -128,7 +130,7 @@ def cmd_run(a) -> int:
 
 
 def cmd_build_site(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         built = build_site(state, a.out, title=a.title, max_rows=a.max_rows)
     finally:
@@ -141,17 +143,20 @@ def cmd_build_site(a) -> int:
 
 
 def cmd_enqueue(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         res = enqueue_repo(state, a.repo, token=hub.token_from_env(a.token))
     finally:
         state.close()
-    print(f"enqueue: {res['repo']}@{res['sha'][:12]} queued={res['queued']}", file=sys.stderr)
+    print(
+        f"enqueue: {res['repo']}@{res['sha'][:12]} queued={res['queued']}",
+        file=sys.stderr,
+    )
     return 0
 
 
 def cmd_status(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         stats = state.stats()
         wm = state.get_meta("last_modified_watermark")
@@ -164,12 +169,13 @@ def cmd_status(a) -> int:
         f"scans: {stats['scans']} · queue: {stats['queue']}"
     )
     print(f"verdicts: {stats['verdicts']}")
+    print(f"failed jobs: {stats['failed']}")
     print(f"last poll: {last or 'never'} · watermark: {wm or 'none'}")
     return 0
 
 
 def cmd_rescan_stale(a) -> int:
-    state = State(a.db)
+    state = State(a.db, spec_id(a.spec))
     try:
         queued = state.enqueue_stale_ruleset(a.ruleset_version)
     finally:
@@ -186,14 +192,25 @@ def build_parser() -> argparse.ArgumentParser:
         prog="rb-service",
         description="Continuous pinned RepoBeagle scans for Hugging Face repositories",
     )
-    p.add_argument("--db", default=_default_db(), help="SQLite state path (default %(default)s)")
+    p.add_argument(
+        "--db", default=_default_db(), help="SQLite state path (default %(default)s)"
+    )
+    p.add_argument(
+        "--spec", help="approved worker specification JSON, shared with discovery"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add_scan_args(sp, with_scan: bool = True):
-        sp.add_argument("--out", default=_default_out(), help="static site/output directory")
+        sp.add_argument(
+            "--out", default=_default_out(), help="static site/output directory"
+        )
         if with_scan:
             sp.add_argument("--workers", type=int, default=4)
-            sp.add_argument("--profile", choices=["strict", "balanced", "relaxed"], default="balanced")
+            sp.add_argument(
+                "--profile",
+                choices=["strict", "balanced", "relaxed"],
+                default="balanced",
+            )
             sp.add_argument("--timeout", type=int, default=1800)
             sp.add_argument("--no-docker", action="store_true")
             sp.add_argument(
@@ -202,13 +219,24 @@ def build_parser() -> argparse.ArgumentParser:
                 default=[],
                 help="extra argument passed to repobeagle scan (repeatable)",
             )
-            sp.add_argument("--max-scans", type=int, default=200, help="max scans per cycle (0 = unlimited)")
+            sp.add_argument(
+                "--max-scans",
+                type=int,
+                default=200,
+                help="max scans per cycle (0 = unlimited)",
+            )
 
     sp = sub.add_parser("poll", help="list updated HF repos and enqueue unseen commits")
-    sp.add_argument("--pages", type=int, default=2, help="listing pages per poll (0 = all)")
+    sp.add_argument(
+        "--pages", type=int, default=2, help="listing pages per poll (0 = all)"
+    )
     sp.add_argument("--limit", type=int, default=1000, help="repos per listing page")
-    sp.add_argument("--overlap", type=int, default=5, help="overlap minutes when resuming watermark")
-    sp.add_argument("--bootstrap", action="store_true", help="ignore the stored watermark")
+    sp.add_argument(
+        "--overlap", type=int, default=5, help="overlap minutes when resuming watermark"
+    )
+    sp.add_argument(
+        "--bootstrap", action="store_true", help="ignore the stored watermark"
+    )
     sp.add_argument("--token", help="HF token (default: HF_TOKEN env)")
     sp.set_defaults(func=cmd_poll)
 
@@ -226,10 +254,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--interval", type=int, default=600, help="seconds between cycles")
     sp.add_argument("--once", action="store_true", help="run a single cycle and exit")
     sp.add_argument("--title", default="RepoBeagle HF Index")
-    sp.add_argument("--max-rows", type=int, default=None, help="cap rows written to index.html")
+    sp.add_argument(
+        "--max-rows", type=int, default=None, help="cap rows written to index.html"
+    )
     sp.set_defaults(func=cmd_run)
 
-    sp = sub.add_parser("build-site", help="regenerate the static site from SQLite state")
+    sp = sub.add_parser(
+        "build-site", help="regenerate the static site from SQLite state"
+    )
     sp.add_argument("--out", default=_default_out())
     sp.add_argument("--title", default="RepoBeagle HF Index")
     sp.add_argument("--max-rows", type=int, default=None)
@@ -255,6 +287,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     p = build_parser()
     a = p.parse_args(argv)
+    if a.spec and a.cmd in ("run", "build-site"):
+        p.error("use separate poll, scan and staging publisher processes with --spec")
+    if (
+        a.spec
+        and a.cmd == "scan"
+        and (a.no_docker or a.scan_arg or a.profile != "balanced")
+    ):
+        p.error("configure isolated worker arguments in --spec")
     if getattr(a, "max_scans", None) == 0:
         a.max_scans = None
     return int(a.func(a))

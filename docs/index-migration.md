@@ -70,7 +70,7 @@ Repository: repobeagle-service. Start in rb_service/worker.py, db.py, poller.py 
 
 1. Use a staging hostname and independent storage. Run the new pipeline alongside the old one for at least one legacy refresh cycle. Compare matched revisions and scanner specifications, latency, coverage gaps, signing failures, broken links, queue backlog and cost per scan. Investigate every unexplained result difference.
 2. Require complete import accounting, no broken historical links without an explicit resolution, no unverified public objects, successful restore and rollback drills, working alerts and sustainable queue processing. Publish a freshness target only after measuring it under load.
-3. Freeze the old writer, import and reconcile the final delta, record the last known-good site and switch traffic. Preserve the previous deployment and branch read-only for rollback. Keep one active production writer.
+3. Disable the temporary weekly GitHub Actions schedule, block manual publication, drain the old writer, import and reconcile the final delta, record the last known-good site and switch traffic. Preserve the previous deployment and branch read-only for rollback. Keep one active production writer.
 4. If trust, freshness or availability fails, pause promotion, restore the previous origin or manifest and show its timestamp. Keep collected jobs and evidence for replay. Re-enable the old publisher only after fencing the new one.
 5. After a stable observation period retire production CI triggers, update CLI documentation and verification instructions, and retain an independently invocable recovery process.
 

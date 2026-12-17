@@ -1,5 +1,7 @@
 # repobeagle-service
 
+**Migration in progress.** Read the [staging runbook](docs/staging.md) and [migration plan](docs/index-migration.md) for the signed catalog, isolated workers and rollout gates. The commands below run the original local pilot. Its raw output is private and must stay outside the production web root.
+
 Continuous, commit-pinned [RepoBeagle](https://github.com/javierbits/repobeagle) scans for
 Hugging Face model repositories. This is a wrapper around the RepoBeagle CLI, not a fork:
 SQLite state, Hugging Face discovery, a work queue, pinned scan workers, and a static site
@@ -55,13 +57,12 @@ python3 -m rb_service --db data/state.sqlite3 rescan-stale --ruleset-version 1.1
 ## What it tracks
 
 - `repos`: last observed Hub `sha` / `lastModified`.
-- `scans`: one row per `(repo, sha, ruleset_version, scanner_version)` with verdict, counts,
+- `scans`: one immutable row per completed scan attempt with verdict, counts,
   `complete`, `tools_ok`, and report path. Every scanned commit stays in history.
 - `queue`: commits waiting to be scanned, with attempts and backoff.
 
 A repo is rescanned whenever its Hub `sha` changes to a commit with no scan row. Results from
-older rulesets/tools are not reused by RepoBeagle's own index; for this service, a ruleset
-upgrade is a new `(repo, sha, ruleset_version, scanner_version)` row when the repo is rescanned.
+older rulesets/tools are not reused by RepoBeagle's own index; for this service, each rescan appends an attempt and keeps historical report bytes.
 
 ## Static site
 
@@ -69,11 +70,11 @@ upgrade is a new `(repo, sha, ruleset_version, scanner_version)` row when the re
 - `repo.html?repo=owner/name` — full history timeline for one repo (loads
   `history/<owner>/<name>.json`).
 - `history/<owner>/<name>.json` — every scan, newest first.
-- `report/<owner>/<name>/<sha>/<ruleset>.html` — findings for one scan.
-- `results/<owner>/<name>/<sha>/<ruleset>.json` — immutable raw report.
+- `report/<owner>/<name>/<sha>/<report-digest>.html` — findings for one scan.
+- `results/<owner>/<name>/<sha>/<report-digest>.json` — immutable raw report.
 - `changes.json` — recent verdict changes.
 
-Publish the `public/` directory with GitHub Pages, Cloudflare Pages, or any static host.
+Use this directory for local preview only. Production promotion requires separate disclosure review and signature verification.
 
 ## Safety and limits
 
