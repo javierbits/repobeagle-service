@@ -1,41 +1,24 @@
 """One reconciliation pass over the three curated lists, independent of workers."""
 
 import argparse
-import hashlib
 import json
 import os
 import subprocess
 import time
 from pathlib import Path
 
-from . import hub
+from . import hub, specs
 from .db import State, utcnow
 from .sources import identity, revision, source, target
 
 
 def spec_id(path):
-    if not path:
-        return "legacy"
-    doc = json.loads(Path(path).read_bytes())
-    return fingerprint(doc)
+    return specs.spec_id(path)
 
 
 def fingerprint(doc):
-    for key in (
-        "image",
-        "ruleset",
-        "toolchain",
-        "profile",
-        "policy",
-        "selection",
-        "platform",
-        "args",
-    ):
-        if key not in doc:
-            raise ValueError(f"missing scan specification field {key}")
-    return hashlib.sha256(
-        json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
+    # Preserves the original v1 fingerprint unless the document opts into v2.
+    return specs.fingerprint(doc)
 
 
 def curated(folder):
