@@ -10,7 +10,7 @@
 
 **Does the last scan still cover the commit you’re about to download?** RepoBeagle Service tracks changes to code and model repositories on GitHub, Hugging Face and ModelScope. It runs the [RepoBeagle CLI](https://github.com/javierbits/repobeagle) against exact revisions and keeps the evidence behind each verdict.
 
-[Staging runbook](docs/staging.md) · [Migration plan](docs/index-migration.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
+[Staging runbook](docs/staging.md) · [Private Linux pilot](docs/pilot.md) · [Migration plan](docs/index-migration.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
 
 > [!NOTE]
 > **In staging.** The [public index](https://repobeagle.javierbits.com/) still uses the CLI’s weekly workflow. Once the service is ready to publish, operators must disable that fallback and drain existing runs before switching over. You can keep using the CLI on its own.

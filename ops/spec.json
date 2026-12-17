@@ -1,0 +1,16 @@
+{
+  "image": "ghcr.io/javierbits/repobeagle@sha256:6d62f61152808fc3ade62c83c8fa208f2c593d7cee84607b3345e4e3cb6a4afc",
+  "network": "rb-restricted-pilot",
+  "proxy": "http://rb-pilot-relay:3128",
+  "platform": "linux/arm64",
+  "selection": "repository",
+  "ruleset": "92559dde022f",
+  "toolchain": "1b2b556",
+  "policy": "builtin",
+  "profile": "balanced",
+  "args": [
+    "--consumer",
+    "--action",
+    "download"
+  ]
+}

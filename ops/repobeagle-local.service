@@ -1,0 +1,17 @@
+[Unit]
+Description=RepoBeagle loopback staging catalog
+
+[Service]
+WorkingDirectory=%h/.local/share/repobeagle-service/app
+ExecStart=/usr/bin/python3 -EsB -m rb_service.pilot serve %h/.local/share/repobeagle-service
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=48
+Nice=10
+
+[Install]
+WantedBy=default.target

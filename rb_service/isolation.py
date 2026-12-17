@@ -69,6 +69,8 @@ def isolated(repo, sha, spec, timeout):
         "--log-driver=none",
         "--env",
         "BEAGLE_NO_UPDATE_CHECK=1",
+        "--env",
+        "NVIDIA_VISIBLE_DEVICES=void",
         "--entrypoint",
         "/bin/sh",
         image,
