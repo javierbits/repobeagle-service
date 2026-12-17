@@ -114,7 +114,9 @@ def reconcile(state, repos, *, lookup=resolve, delay=1.0, limit=None):
                 counts["queued"] += int(state.enqueue(repo, sha, priority=10))
         next_time[host] = time.monotonic() + delay
         state.set_meta("catalog_offset", str((offset + counts["checked"]) % len(names)))
-    state.set_meta("last_reconcile", utcnow())
+    if counts["checked"] > counts["unavailable"]:
+        state.set_meta("last_reconcile", utcnow())
+        state.set_meta("last_reconcile:" + state.spec, utcnow())
     return counts
 
 

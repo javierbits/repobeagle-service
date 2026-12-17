@@ -92,6 +92,7 @@ def poll_once(
             break
         url = next_url
     state.set_meta("last_poll_at", utcnow())
+    state.set_meta("last_poll:" + state.spec, utcnow())
     summary = {
         "pages": pages,
         "seen": seen,

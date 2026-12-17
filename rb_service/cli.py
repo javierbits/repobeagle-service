@@ -158,6 +158,21 @@ def cmd_enqueue(a) -> int:
     return 0
 
 
+def cmd_retry(a):
+    state = State(a.db, spec_id(a.spec))
+    try:
+        with state.conn:
+            changed = state.conn.execute(
+                """UPDATE queue SET attempts=0,failure=NULL,available_at=NULL
+                WHERE repo=? AND sha=? AND spec=? AND failure IS NOT NULL AND lease IS NULL""",
+                (a.repo, a.sha, state.spec),
+            ).rowcount
+    finally:
+        state.close()
+    print(f"failed jobs returned to queue: {changed}")
+    return 0 if changed else 1
+
+
 def cmd_status(a) -> int:
     state = State(a.db, spec_id(a.spec))
     try:
@@ -281,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--ruleset-version", required=True)
     sp.set_defaults(func=cmd_rescan_stale)
+
+    sp = sub.add_parser("retry", help="retry one failed job under the selected spec")
+    sp.add_argument("repo")
+    sp.add_argument("sha")
+    sp.set_defaults(func=cmd_retry)
 
     sp = sub.add_parser("status", help="show state counts and watermark")
     sp.set_defaults(func=cmd_status)
