@@ -48,6 +48,10 @@ def verifier_version() -> str | None:
 
 def store(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() or path.is_symlink():
+        if path.is_symlink() or path.read_bytes() != data:
+            raise ValueError("immutable object conflict")
+        return
     with tempfile.NamedTemporaryFile(dir=path.parent) as tmp:
         tmp.write(data)
         tmp.flush()
