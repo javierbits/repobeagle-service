@@ -41,10 +41,12 @@ Reviewed before public release:
   production secrets in workflow configuration.
 - **Issues, logs and examples:** public examples use local paths/placeholders
   and do not include live credentials, raw private reports or production
-  signing material. Internal operator host aliases are not part of the public
-  deployment contract; operational handoffs and private credentials remain
-  outside the public tree. Anything sensitive found later should be handled
-  through the private advisory channel in `SECURITY.md`.
+  signing material. Current tracked docs sanitize internal service-host aliases
+  and mutable PR descriptions were sanitized after review. Historical commits,
+  diffs and unreachable/older records may retain earlier internal host labels or
+  operational metadata; that residual non-credential exposure was assessed, and
+  no credentials or private keys were found. Anything sensitive found later
+  should be handled through the private advisory channel in `SECURITY.md`.
 - **Untracked private material:** the implementation handoff copy under
   `docs/server-implementation-handoff.md` is intentionally untracked and is not
   part of the public repository.
@@ -66,7 +68,10 @@ third-party data:
   action and coverage set; they are not a certification of safety and do not
   prove model weights are free of poisoning. Report reuse must preserve
   provenance, signatures, limitations and any applicable third-party terms.
-  Public pages use the disclosure allowlist; raw reports remain private.
+  Public pages/read-model output use the disclosure allowlist and new
+  `evidence/` objects store only the public derivative; historical signed
+  `results/` bytes remain byte-for-byte preserved and may contain raw/redacted
+  fields, so raw storage must remain private and access-controlled.
 - **Trademarks:** the RepoBeagle name, beagle logo and service marks are not
   granted by Apache-2.0 except as required for reasonable/ customary use in
   describing the origin of the software. Do not imply endorsement or official
@@ -87,7 +92,7 @@ monitoring and cutover approvals remain tracked separately in
 - [x] LICENSE, NOTICE, README license section and repository metadata updated
 - [x] Provenance/dependency/history/actions review recorded above
 - [x] SECURITY.md, CONTRIBUTING.md, reproducible local setup and synthetic
-  fixture guidance added
+  fixture guidance added; private vulnerability reporting enabled
 - [x] Separate hosted-access, third-party-data, report-reuse and trademark
   notes documented
 - [ ] Production service launch, signing trust root, origin/CDN and cutover

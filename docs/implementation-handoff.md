@@ -21,7 +21,7 @@ remains on the baseline deployment. See `docs/progress-checklist.md` and
 | §10 | v1 read model, prefix search shards, bounded history, incremental render, report/index UX | PR #34 / #25 | Done |
 | §11 | Readiness/liveness components, alerts (disabled sink), metrics, immutable upgrades, role timers, backup/restore rehearsal, GC, cost model | PR #35 / #26 | Done offline; live deployment/channel open |
 | §12 | Shadow reconciliation, go/no-go gates, rehearsal matrix, cutover/rollback runbook | PR #36 / #27 | Comparison/gates done; real shadow refresh open |
-| §13 | Optional clients, watches, lineage, open-source readiness | separate decisions | Not started intentionally |
+| §13 | Optional clients, watches, lineage, open-source readiness | #11 / open-source docs | Open-source readiness completed; optional clients/watches/lineage not started |
 | §14–15 | Tests, benchmarks, documentation, persistent checklist | all PRs | See below |
 
 Full item-by-item status: `docs/progress-checklist.md`. Design/runbooks:
@@ -34,10 +34,12 @@ Full item-by-item status: `docs/progress-checklist.md`. Design/runbooks:
 
 Focused issues created and claimed (assignee `javierbits`, labels
 `enhancement`, `status: claimed`): **#19–#27**. Existing tracker/claimed issues
-#1–#17 were respected and not reassigned; existing open PRs #16 and #18 were
-not modified or merged.
+#1–#17 were respected and not reassigned. At snapshot time existing open PRs
+#16 and #18 were not modified or merged; all stack PRs were later merged into
+main after review.
 
-Stacked PRs (each targets the previous branch, all open, none merged):
+Stacked PRs at snapshot time (later merged into main; table records the
+original stack):
 
 | PR | Branch | Base | Title |
 | ---: | --- | --- | --- |
@@ -367,15 +369,11 @@ See `docs/measurements.md`. Summary:
 
 ## 5. What is actually deployed and running
 
-- **Service host:** unchanged. At 2026-12-17 23:19 UTC read-only checks showed
-  active `repobeagle-local.service`, `repobeagle-pilot.timer`,
-  `repobeagle-observe.timer`, `/healthz` HTTP 200 (`ok: true`, 3 scans, 3
-  partial, 0 queued, 803 MB storage, 174 GB free), snapshot
-  `7e85d9e3…` with manifest `972c451c…` (3,902 files, 1,420 reports, 0
-  quarantined). The seven-day observer remained untouched; at report time
-  (23:27 UTC) it had 37 passes, 6,296 rows, 2,018 first sightings, 2,210 SHA
-  transitions, 0 failures, source staleness 391 s, planned end
-  2026-12-24T17:35:02Z.
+- **Service host (snapshot):** unchanged; the existing local pilot, observer
+  experiment and health endpoint remained active, with the seven-day observer
+  untouched. Detailed live counters, unit names, storage figures and deployment
+  timestamps are intentionally omitted from this public snapshot and belong in
+  private operator records.
 - The only service-host write was a temporary module copy used to run the
   read-only observation report, removed immediately after. No app, unit, DB,
   spec, timer or observer file was changed.
@@ -411,15 +409,17 @@ See `docs/measurements.md`. Summary:
 - Observation report showed expected 36 vs actual 37 passes on the live sample
   (timer/manual start extra pass); the report surfaces the difference rather
   than hiding it.
-- Optional §13 work (clients/watches/lineage/open-source readiness) is not
-  started; CLI coordination issues including #203, #206 and #207 remain in the CLI repository.
+- Optional §13 work (clients/watches/lineage) is not started; open-source
+  readiness is completed in `docs/open-source.md`; CLI coordination issues
+  including #203, #206 and #207 remain in the CLI repository.
 - A few operator scripts (`ops/backup.py`, `ops/restore.py`, `ops/gc.py`,
   `ops/bench_*.py`) are invoked as Python modules with the checkout on
   `PYTHONPATH`; runbook commands reflect that.
 
 ## 7. Decisions requiring owner approval
 
-1. Review/merge the stacked PRs #28–#36 (order and integration).
+1. (Completed) Review/merge stacked PRs #28–#36 and follow-up docs work; merged
+   into main.
 2. Production signing identity: release-only OIDC workflow vs dedicated managed
    key; rotation/revocation and a separate CLI dual-read release.
    CLI #206 covers historical verification tests only.
@@ -431,21 +431,21 @@ See `docs/measurements.md`. Summary:
 7. Admission enablement/canary cohort (3/10/50/measured) and freshness target.
 8. OSV offline advisory snapshot provenance/expiry and trust broker privacy
    review; CLI rule regression corpus/severity changes.
-9. Repository visibility/license/open-source release (#11).
+9. (Completed) Repository visibility/license/open-source release (#11).
 
 ## 8. Exact next steps
 
-1. Review PRs #28–#36 and the hardening commits; run the offline suite in a
-   disposable checkout with cosign 3.1.3 on Python 3.11/3.12; merge only after
-   review.
+1. (Completed) Review PRs #28–#36 and the hardening commits; the offline suite
+   runs on Python 3.11/3.12 and they are merged on main.
 2. Rehearse migration on a **copy** of the service-host state DB using
    `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
    rollback before any deployment.
 3. Approve signing identity; release CLI dual-read verifier support; run
    controlled sign/verify/withdrawal/tamper tests with the approved identity.
-4. Schedule one complete legacy refresh in isolated shadow staging; capture
-   baseline/post/candidate; run `python3 -m rb_service.shadow`; resolve every
-   discrepancy with a named owner and fill the go/no-go evidence keys.
+4. Schedule one complete legacy refresh in isolated shadow staging covering all
+   three curated sources; capture baseline/post/candidate; run
+   `python3 -m rb_service.shadow`; resolve every discrepancy with a named owner
+   and fill the go/no-go evidence keys, including `matched_provider_counts`.
 5. Deliver CLI changes: explicit tool states/versions, offline OSV snapshot,
    provider-bound trust, #207 regression corpus; rerun a controlled sample for
    GitHub/Hugging Face/ModelScope with `download`/`load`/`open`.

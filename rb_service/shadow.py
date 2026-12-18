@@ -19,6 +19,7 @@ from .sources import HOSTS, identity, legacy, source
 from .worker import SUCCESS_STATES, TOOL_STATES, coverage_summary
 
 ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "inspect-isolated")
+REQUIRED_PROVIDERS = ("github", "huggingface", "modelscope")
 
 
 def _canonical(doc: Any) -> bytes:
@@ -181,9 +182,7 @@ def load_reports_checked(
                 errors.append({"path": rel, "reason": "invalid_public_coverage"})
                 continue
             state_gaps = sorted(
-                str(name)
-                for name, state in tool_states.items()
-                if state not in SUCCESS_STATES
+                str(name) for name, state in tool_states.items() if state not in SUCCESS_STATES
             )
             missing_tools = sorted(
                 {str(v) for v in missing_tools_raw}
@@ -191,10 +190,7 @@ def load_reports_checked(
                 | (set() if tool_states else {"tool inventory"})
             )
             missing_checks = sorted(
-                {
-                    str(v)
-                    for v in (missing_checks_raw + required_missing_raw)
-                }
+                {str(v) for v in (missing_checks_raw + required_missing_raw)}
                 | {
                     str(req)
                     for req in required_checks_raw
@@ -211,9 +207,7 @@ def load_reports_checked(
             outcome = doc.get("outcome")
             action_value = str(action) if isinstance(action, str) and action else "advisory"
             outcome_value = str(outcome) if isinstance(outcome, str) and outcome else None
-            enforcement = (
-                "enforced" if action_value != "advisory" and outcome_value else "advisory"
-            )
+            enforcement = "enforced" if action_value != "advisory" and outcome_value else "advisory"
             issues = disclosure.sensitive_field_scan(raw)
             bundle = path.with_name(path.name[:-5] + ".sigstore.json")
             provenance = doc.get("provenance") if isinstance(doc.get("provenance"), dict) else {}
@@ -269,8 +263,10 @@ def load_reports_checked(
         meta = doc["meta"]
         repo = _repo_from_meta(meta)
         sha = meta.get("commit") or meta.get("scanned_sha")
-        if not repo or not isinstance(sha, str) or not re.fullmatch(
-            r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha
+        if (
+            not repo
+            or not isinstance(sha, str)
+            or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha)
         ):
             errors.append({"path": rel, "reason": "invalid_identity"})
             continue
@@ -282,16 +278,10 @@ def load_reports_checked(
         provider = HOSTS[host]
         decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
         safety = meta.get("safety") if isinstance(meta.get("safety"), dict) else {}
-        enforcement = (
-            decision.get("enforcement")
-            or safety.get("enforcement")
-            or "advisory"
-        )
+        enforcement = decision.get("enforcement") or safety.get("enforcement") or "advisory"
         coverage = coverage_summary(meta, decision)
         gaps = coverage["missing_tools"]
-        missing_checks = sorted(
-            set(coverage["missing_checks"]) | set(coverage["required_missing"])
-        )
+        missing_checks = sorted(set(coverage["missing_checks"]) | set(coverage["required_missing"]))
         complete = meta.get("complete") is True and not gaps
         issues = disclosure.sensitive_field_scan(raw)
         bundle = path.with_name(path.name[:-5] + ".sigstore.json")
@@ -317,9 +307,7 @@ def load_reports_checked(
                     meta.get("ruleset"),
                     meta.get("ruleset_version"),
                     meta.get("profile"),
-                    doc.get("version")
-                    or meta.get("scanner_version")
-                    or meta.get("version"),
+                    doc.get("version") or meta.get("scanner_version") or meta.get("version"),
                     doc.get("schema_version"),
                 ),
                 "scanned_at": meta.get("scanned_at"),
@@ -379,7 +367,9 @@ def _key(report: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
-def _index(reports: list[dict[str, Any]]) -> tuple[dict[tuple[str, str, str, str], dict[str, Any]], int]:
+def _index(
+    reports: list[dict[str, Any]],
+) -> tuple[dict[tuple[str, str, str, str], dict[str, Any]], int]:
     out: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     duplicates = 0
     for report in reports:
@@ -430,9 +420,9 @@ def compare_generations(
 
     def add(kind: str, key: tuple[str, str, str, str] | None, **details: Any) -> None:
         ident = _digest(_canonical({"kind": kind, "key": key, "details": details}))[:12]
-        resolution = resolutions.get(ident) or resolutions.get(
-            "|".join(key) if key else ident
-        ) or {}
+        resolution = (
+            resolutions.get(ident) or resolutions.get("|".join(key) if key else ident) or {}
+        )
         owner_value = resolution.get("owner")
         explanation = resolution.get("resolution")
         resolved = (
@@ -474,7 +464,9 @@ def compare_generations(
         pairs.append((key, baseline[key], candidate[key]))
         used_baseline.add(key)
         used_candidate.add(key)
-    candidate_by_sha: dict[tuple[str, str, str], list[tuple[tuple[str, str, str, str], dict[str, Any]]]] = {}
+    candidate_by_sha: dict[
+        tuple[str, str, str], list[tuple[tuple[str, str, str, str], dict[str, Any]]]
+    ] = {}
     for ckey, report in candidate.items():
         if ckey in used_candidate:
             continue
@@ -492,6 +484,7 @@ def compare_generations(
             used_baseline.add(bkey)
     matched = 0
     compared_specs = Counter()
+    matched_provider_counts: Counter[str] = Counter()
     coverage_deltas = []
     advisory_vs_enforced = 0
     stale_or_incomplete_favorable = []
@@ -501,6 +494,7 @@ def compare_generations(
     outcome_changes = []
     for key, old, new in pairs:
         matched += 1
+        matched_provider_counts[key[0]] += 1
         old_spec, new_spec = old["spec"], new["spec"]
         comparable = old_spec == new_spec
         compared_specs["comparable" if comparable else "different_spec"] += 1
@@ -536,9 +530,10 @@ def compare_generations(
                 candidate_complete=new["complete"],
             )
         outcome_differs = (
-            (old["outcome"] is not None and new["outcome"] is not None and old["outcome"] != new["outcome"])
-            or old["risk"] != new["risk"]
-        )
+            old["outcome"] is not None
+            and new["outcome"] is not None
+            and old["outcome"] != new["outcome"]
+        ) or old["risk"] != new["risk"]
         if outcome_differs:
             outcome_changes.append(
                 {
@@ -596,9 +591,7 @@ def compare_generations(
             )
             add("unresolved_disclosure", key, path=report["path"])
         if not report["signature_present"]:
-            signature_failures.append(
-                {"repository": key[1], "sha": key[2], "path": report["path"]}
-            )
+            signature_failures.append({"repository": key[1], "sha": key[2], "path": report["path"]})
             add("missing_signature", key, path=report["path"])
         if report.get("expiry") is not None:
             expiry_epoch = _epoch(report["expiry"])
@@ -680,6 +673,7 @@ def compare_generations(
             "baseline_parse_errors": len(baseline_errors),
             "candidate_parse_errors": len(candidate_errors),
             "matched": matched,
+            "matched_provider_counts": dict(sorted(matched_provider_counts.items())),
             "baseline_only": len(missing_in_candidate),
             "candidate_only": len(extra_in_candidate),
             "comparable_specs": compared_specs.get("comparable", 0),
@@ -705,7 +699,8 @@ def compare_generations(
         "unresolved_disclosures": unresolved_disclosures,
         "signature_failures": signature_failures,
         "expired_evidence": expired_evidence,
-        "operational": operational or {
+        "operational": operational
+        or {
             "baseline": {},
             "candidate": {},
             "notes": "p95 latency, queue age, storage and cost were not supplied",
@@ -771,13 +766,13 @@ def to_markdown(report: dict[str, Any]) -> str:
             )
     else:
         lines.append("None.")
-    lines.extend(["", "## Operational inputs", "", f"`{json.dumps(report['operational'], sort_keys=True)}`"])
+    lines.extend(
+        ["", "## Operational inputs", "", f"`{json.dumps(report['operational'], sort_keys=True)}`"]
+    )
     return "\n".join(lines) + "\n"
 
 
-def go_no_go(
-    report: dict[str, Any], evidence: dict[str, Any] | None = None
-) -> dict[str, Any]:
+def go_no_go(report: dict[str, Any], evidence: dict[str, Any] | None = None) -> dict[str, Any]:
     """Evaluate the go/no-go checklist; any unmet or unknown gate is a blocker."""
     evidence = evidence or {}
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
@@ -851,6 +846,21 @@ def go_no_go(
         "parse_errors",
     )
     nonempty = positive_counters("baseline_reports", "candidate_reports", "matched")
+    provider_counts = summary.get("matched_provider_counts")
+    provider_coverage = None
+    if isinstance(provider_counts, dict):
+        provider_coverage = all(
+            isinstance(provider_counts.get(provider), int)
+            and not isinstance(provider_counts.get(provider), bool)
+            and provider_counts[provider] > 0
+            for provider in REQUIRED_PROVIDERS
+        )
+    item(
+        "three_source_coverage",
+        "Matched shadow evidence covers all three curated sources (GitHub, Hugging Face, ModelScope)",
+        provider_coverage,
+        f"matched_provider_counts={provider_counts}",
+    )
     item(
         "zero_unexplained_differences",
         "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields, non-empty valid inputs",
@@ -865,7 +875,12 @@ def go_no_go(
     item(
         "isolation_and_budget",
         "Isolation, budgets, owner-approved freshness targets, sustained throughput and backlog recovery demonstrated under measured load",
-        gate("isolation_demonstrated", "throughput_demonstrated", "backlog_recovered", "freshness_approved"),
+        gate(
+            "isolation_demonstrated",
+            "throughput_demonstrated",
+            "backlog_recovered",
+            "freshness_approved",
+        ),
         "requires isolation, throughput, backlog recovery and freshness evidence",
     )
     item(
@@ -911,14 +926,35 @@ def go_no_go(
 
 
 REHEARSAL_MATRIX = [
-    ("expired_signature", "tests.test_release.ReleaseTests.test_manifest_verification_tamper_identity_expiry_rollback_and_recovery"),
-    ("stale_pointer", "tests.test_release.ReleaseTests.test_changed_head_during_approval_blocks_pointer"),
-    ("interrupted_upload", "tests.test_release.ReleaseTests.test_interrupted_upload_and_failed_pointer_leave_previous_intact"),
-    ("provider_outage", "tests.test_discovery.DiscoveryTests.test_rate_limit_preserves_checkpoint_and_resumes"),
-    ("source_withdrawal", "tests.test_release.ReleaseTests.test_withdrawal_publishes_signed_record_and_removes_current_object"),
+    (
+        "expired_signature",
+        "tests.test_release.ReleaseTests.test_manifest_verification_tamper_identity_expiry_rollback_and_recovery",
+    ),
+    (
+        "stale_pointer",
+        "tests.test_release.ReleaseTests.test_changed_head_during_approval_blocks_pointer",
+    ),
+    (
+        "interrupted_upload",
+        "tests.test_release.ReleaseTests.test_interrupted_upload_and_failed_pointer_leave_previous_intact",
+    ),
+    (
+        "provider_outage",
+        "tests.test_discovery.DiscoveryTests.test_rate_limit_preserves_checkpoint_and_resumes",
+    ),
+    (
+        "source_withdrawal",
+        "tests.test_release.ReleaseTests.test_withdrawal_publishes_signed_record_and_removes_current_object",
+    ),
     ("failed_signing", "tests.test_shadow.ShadowTests.test_failed_signing_leaves_pointer_intact"),
-    ("disk_pressure", "tests.test_operations.HealthTests.test_components_fresh_stale_queue_and_no_work"),
-    ("backup_recovery", "tests.test_operations.BackupRestoreGcCostTests.test_backup_restore_rehearsal_corruption_and_lock"),
+    (
+        "disk_pressure",
+        "tests.test_operations.HealthTests.test_components_fresh_stale_queue_and_no_work",
+    ),
+    (
+        "backup_recovery",
+        "tests.test_operations.BackupRestoreGcCostTests.test_backup_restore_rehearsal_corruption_and_lock",
+    ),
 ]
 
 
@@ -930,12 +966,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--operational", type=Path)
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
     args = parser.parse_args(argv)
-    resolutions = (
-        json.loads(args.resolutions.read_bytes()) if args.resolutions else None
-    )
-    operational = (
-        json.loads(args.operational.read_bytes()) if args.operational else None
-    )
+    resolutions = json.loads(args.resolutions.read_bytes()) if args.resolutions else None
+    operational = json.loads(args.operational.read_bytes()) if args.operational else None
     report = compare_generations(
         args.baseline,
         args.candidate,
