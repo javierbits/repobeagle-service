@@ -160,10 +160,19 @@ branches before this handback:
   revalidates all objects after `before_pointer` (rebuilding the manifest if
   carried objects were revoked), and withdrawals filter revoked carried
   objects.
+- **Tenth Codex review findings:** no-change sync clears legacy selected rows
+  with NULL generation/visibility; rename reversal clears system-renamed
+  withdrawals when a canonical repository is public again (manual withdrawals
+  remain); weight values reject protocol/UNC/bracketed/colon-prefixed paths;
+  disclosure rejects conflicting report revision/action/outcome/safety identity
+  before projection; release publication requires canonical repository identity,
+  revalidates objects in a bounded loop after every manifest signing (including
+  rebuilds/withdrawals), and reuses verified manifest bundles on identical
+  retries.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **205 tests passed on Python 3.11 and
+- Local full suite after final edits: **210 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

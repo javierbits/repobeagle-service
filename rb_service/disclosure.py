@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-from .sources import HOSTS, identity, source
+from .sources import HOSTS, identity, revision, source
 from .worker import coverage_summary
 
 DISCLOSURE_SCHEMA_VERSION = 1
@@ -43,9 +43,11 @@ ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-ABS_PATH_PATTERN = re.compile(
-    r"""(?:^|[\s=(\"'`])/(?!/)[^\s\"'`]+|(?:^|[\s=(\"'`])~/|"""
-    r"""(?:^|[\s=(\"'`])[A-Za-z]:[\\/]|\\"""
+PATHISH_PATTERN = re.compile(
+    r"""[\\]|(?:^|[\s=:\[(\"'`])/{1,2}[^\s\"'`]+|"""
+    r"""(?:^|[\s=(\"'`])(?:file|path|https?|ftp):|"""
+    r"""(?:^|[\s=(\"'`])~/""",
+    re.IGNORECASE,
 )
 ALLOWED_FINDING_FIELDS = (
     "rule",
@@ -194,7 +196,7 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
         text = sanitize_text(value)
         if text is None:
             return None
-        if EMAIL_PATTERN.search(text) or ABS_PATH_PATTERN.search(text):
+        if EMAIL_PATTERN.search(text) or PATHISH_PATTERN.search(text):
             return None
         return text
 
@@ -283,7 +285,41 @@ def project_report(
         raise ValueError("missing report target")
     repo = source(target)
     host, owner, name = identity(repo)
+    commit = meta.get("commit")
+    if not isinstance(commit, str):
+        raise ValueError("missing report commit")
+    revision(commit)
+    scanned_sha = meta.get("scanned_sha")
+    if scanned_sha is not None and scanned_sha != commit:
+        raise ValueError("conflicting report revision")
     decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+    actions = {
+        value
+        for value in (doc.get("action"), decision.get("action"), meta.get("action"))
+        if isinstance(value, str) and value
+    }
+    if len(actions) > 1:
+        raise ValueError("conflicting report action")
+    outcomes = {
+        value
+        for value in (decision.get("outcome"), meta.get("outcome"))
+        if isinstance(value, str) and value
+    }
+    if len(outcomes) > 1:
+        raise ValueError("conflicting report outcome")
+    safety = meta.get("safety") if isinstance(meta.get("safety"), dict) else {}
+    safety_identity = (
+        safety.get("identity") if isinstance(safety.get("identity"), dict) else {}
+    )
+    if safety_identity.get("commit") not in (None, commit) or safety_identity.get(
+        "target"
+    ) not in (None, target):
+        raise ValueError("conflicting safety identity")
+    safety_request = (
+        safety.get("request") if isinstance(safety.get("request"), dict) else {}
+    )
+    if actions and safety_request.get("action") not in (None, next(iter(actions))):
+        raise ValueError("conflicting report action")
     coverage = coverage_summary(meta, decision)
     findings = doc.get("findings")
     public_findings = []
@@ -299,8 +335,8 @@ def project_report(
                 continue
             if isinstance(key, str) and re.fullmatch(r"[a-z_]{1,32}", key):
                 counts[key] = value
-    action = doc.get("action") or decision.get("action") or meta.get("action")
-    outcome = decision.get("outcome") or meta.get("outcome")
+    action = next(iter(actions)) if actions else None
+    outcome = next(iter(outcomes)) if outcomes else None
     risk = doc.get("risk") or doc.get("verdict")
     return {
         "schema": PUBLIC_SCHEMA,

@@ -717,6 +717,165 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertEqual(len(manifest["objects"]), 1)
 
+    def test_conflicting_report_identity_action_is_rejected(self):
+        raw = raw_report()
+        raw["action"] = "load"
+        raw["decision"]["action"] = "download"
+        raw["decision"]["outcome"] = "ALLOW"
+        raw["meta"]["outcome"] = "ALLOW"
+        raw["meta"]["commit"] = A
+        raw["meta"]["scanned_sha"] = B
+        raw_bytes = json.dumps(raw).encode()
+        with self.assertRaisesRegex(ValueError, "conflicting report"):
+            disclosure.disclosure_check(raw_bytes)
+        # Build an approval directly so publish_release itself sees the conflict.
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        self.state.record_observation(REPO, A, observed_at=TS)
+        attempt = self.state.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at=TS,
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "scanned_sha": A,
+                "report_digest": digest,
+                "action": "load",
+                "outcome": "ALLOW",
+            },
+            verdict="GREEN",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/x.json",
+            action="load",
+            outcome="ALLOW",
+        )
+        bindings = self.state.attempt_bindings(attempt)
+        self.state.record_approval(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=bindings["raw_digest"],
+            disclosure_digest="c" * 64,
+            reviewer="reviewer",
+            policy_revision="policy-1",
+            decision="approved",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
+            head_generation=1,
+            spec_hash=bindings["spec_hash"],
+            release_policy="release-1",
+        )
+        entry = {
+            "attempt_id": attempt,
+            "repo": REPO,
+            "sha": A,
+            "action": "load",
+            "head_generation": 1,
+            "scope": bindings["scope"],
+            "coverage": bindings["coverage"],
+            "spec_hash": bindings["spec_hash"],
+            "release_policy": "release-1",
+            "raw_bytes": raw_bytes,
+            "raw_digest": digest,
+            "disclosure_digest": "c" * 64,
+        }
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish([entry])
+        self.assertEqual(ctx.exception.code, "disclosure_projection_mismatch")
+        self.assertIsNone(self.origin.pointer())
+
+    def test_rename_during_signing_blocks_old_identity(self):
+        entry = self.approve_entry()
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish(
+                [entry],
+                before_pointer=lambda: self.state.rename_repository(
+                    REPO, "newowner/newmodel"
+                ),
+            )
+        self.assertEqual(ctx.exception.code, "head_changed_before_pointer")
+        self.assertIsNone(self.origin.pointer())
+
+    def test_revocation_during_manifest_signing_drops_object(self):
+        entry_a = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        self.publish([entry_a])
+        self.publish([entry_b], expected_previous_digest=self.origin.pointer_digest())
+        state = self.state
+        inner = self.signer
+
+        class RevokingSigner:
+            def sign(self, data):
+                bundle = inner.sign(data)
+                state.set_visibility(REPO2, "private", observed_at="2026-12-17T11:00:00Z")
+                return bundle
+
+            def verify(self, data, bundle):
+                return inner.verify(data, bundle)
+
+        withdrawn = publish_withdrawal(
+            state,
+            self.origin,
+            RevokingSigner(),
+            self.verifier,
+            repo=REPO,
+            sha=A,
+            reason="withdraw A",
+            authority=AUTHORITY,
+            fencing_token=TOKEN,
+            expected_previous_digest=self.origin.pointer_digest(),
+            now=NOW,
+        )
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(withdrawn["objects"], [])
+        self.assertEqual(manifest["objects"], [])
+
+    def test_identical_release_retry_reuses_manifest_bundle(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-retry")
+        real_atomic = origin.atomic_pointer
+        calls = {"n": 0}
+
+        def flaky_pointer(data, expected):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return False
+            return real_atomic(data, expected)
+
+        origin.atomic_pointer = flaky_pointer
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "pointer_cas_failed")
+        receipt = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 1)
+        pointer = json.loads(origin.pointer())
+        verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+
     def test_revocation_during_and_after_signing_drops_objects(self):
         entry_a = self.approve_entry()
         self.publish([entry_a])
