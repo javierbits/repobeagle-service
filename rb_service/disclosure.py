@@ -1,0 +1,258 @@
+"""Versioned public allowlist projection, sensitive-field scan and provenance."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+from .sources import HOSTS, identity, source
+from .worker import coverage_summary
+
+DISCLOSURE_SCHEMA_VERSION = 1
+PUBLIC_SCHEMA = "public-assessment"
+MAX_TEXT = 2000
+MAX_FINDINGS = 500
+
+FORBIDDEN_KEYS = {
+    "token",
+    "access_token",
+    "refresh_token",
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "authorization",
+    "private_key",
+    "cookie",
+    "session",
+    "credential",
+    "credentials",
+}
+SECRET_PATTERNS = [
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"hf_[A-Za-z0-9]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"sk-[A-Za-z0-9]{20,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
+]
+ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+ALLOWED_FINDING_FIELDS = (
+    "rule",
+    "id",
+    "severity",
+    "title",
+    "file",
+    "line",
+    "message",
+    "remediation",
+    "confidence",
+    "category",
+    "implications",
+)
+LIMITATIONS = [
+    "Static analysis can flag malicious code, sketchy serialization, hidden instructions and inconsistent metadata.",
+    "It cannot establish that learned weights are free of poisoning.",
+    "Downloading a file and loading or executing it are distinct risks; this evidence is scoped to the listed action.",
+    "A scan is evidence, not proof of safety.",
+]
+
+
+def _canonical(data: Any) -> bytes:
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8"
+    )
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _parse(raw: bytes | str | dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    if isinstance(raw, dict):
+        return raw, _canonical(raw)
+    data = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("invalid report JSON") from exc
+    if not isinstance(doc, dict):
+        raise ValueError("report must be an object")
+    return doc, data
+
+
+def _walk(value: Any, path: str, issues: list[dict[str, str]]) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            key_text = str(key)
+            key_path = f"{path}.{key_text}" if path else key_text
+            if key_text.casefold() in FORBIDDEN_KEYS:
+                issues.append({"path": key_path, "kind": "sensitive_field"})
+            _walk(item, key_path, issues)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _walk(item, f"{path}[{index}]", issues)
+    elif isinstance(value, str):
+        for pattern in SECRET_PATTERNS:
+            if pattern.search(value):
+                issues.append({"path": path, "kind": "secret_pattern"})
+                break
+    elif isinstance(value, (bytes, bytearray)):
+        text = bytes(value).decode("utf-8", "ignore")
+        for pattern in SECRET_PATTERNS:
+            if pattern.search(text):
+                issues.append({"path": path, "kind": "secret_pattern"})
+                break
+
+
+def sensitive_field_scan(raw: bytes | str | dict[str, Any]) -> list[dict[str, str]]:
+    """Return issue locations without echoing secret values."""
+    doc, _ = _parse(raw)
+    issues: list[dict[str, str]] = []
+    _walk(doc, "$", issues)
+    # De-duplicate stable locations/kinds.
+    unique = {(i["path"], i["kind"]): i for i in issues}
+    return [unique[k] for k in sorted(unique)]
+
+
+def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, (str, int, float, bool)):
+        return None
+    text = CONTROL.sub(" ", str(value))
+    text = ABSOLUTE_PATH.sub("<path>", text)
+    for pattern in SECRET_PATTERNS:
+        text = pattern.sub("<redacted>", text)
+    if len(text) > max_length:
+        text = text[: max_length - 3] + "..."
+    return text
+
+
+def _sanitize_finding(finding: Any) -> dict[str, Any]:
+    if not isinstance(finding, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in ALLOWED_FINDING_FIELDS:
+        if key not in finding:
+            continue
+        value = finding[key]
+        if key == "line":
+            if isinstance(value, bool):
+                continue
+            try:
+                line = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= line <= 2**31:
+                out["line"] = line
+        else:
+            text = sanitize_text(value)
+            if text is not None:
+                out[key] = text
+    return out
+
+
+def project_report(
+    raw: bytes | str | dict[str, Any], *, raw_bytes: bytes | None = None
+) -> dict[str, Any]:
+    """Project a raw report to the versioned public allowlist."""
+    doc, parsed_bytes = _parse(raw)
+    raw_bytes = raw_bytes if raw_bytes is not None else parsed_bytes
+    meta = doc.get("meta")
+    if not isinstance(meta, dict):
+        raise ValueError("missing report metadata")
+    target = meta.get("target")
+    if not isinstance(target, str):
+        raise ValueError("missing report target")
+    repo = source(target)
+    host, owner, name = identity(repo)
+    decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+    coverage = coverage_summary(meta, decision)
+    findings = doc.get("findings")
+    public_findings = []
+    if isinstance(findings, list):
+        for item in findings[:MAX_FINDINGS]:
+            clean = _sanitize_finding(item)
+            if clean:
+                public_findings.append(clean)
+    counts = {}
+    if isinstance(doc.get("counts"), dict):
+        for key, value in sorted(doc["counts"].items()):
+            if isinstance(value, bool) or not isinstance(value, int):
+                continue
+            if isinstance(key, str) and re.fullmatch(r"[a-z_]{1,32}", key):
+                counts[key] = value
+    action = doc.get("action") or decision.get("action") or meta.get("action")
+    outcome = decision.get("outcome") or meta.get("outcome")
+    risk = doc.get("risk") or doc.get("verdict")
+    return {
+        "schema": PUBLIC_SCHEMA,
+        "schema_version": 1,
+        "provenance": {
+            "derivative_of_raw_digest": _digest(raw_bytes),
+            "disclosure_schema_version": DISCLOSURE_SCHEMA_VERSION,
+            "redacted": True,
+            "source": "repobeagle-service",
+        },
+        "provider": HOSTS[host],
+        "host": host,
+        "repository": repo,
+        "observed": {
+            "sha": meta.get("commit"),
+            "at": meta.get("scanned_at"),
+        },
+        "action": sanitize_text(action),
+        "outcome": sanitize_text(outcome),
+        "risk": sanitize_text(risk),
+        "verdict": sanitize_text(doc.get("verdict")),
+        "counts": counts,
+        "findings": public_findings,
+        "coverage": {
+            "tool_states": coverage["tool_states"],
+            "missing_tools": coverage["missing_tools"],
+            "missing_checks": coverage["missing_checks"],
+            "required_missing": coverage["required_missing"],
+            "report_complete": coverage["report_complete"],
+            "public_allow_eligible": coverage["public_allow_eligible"],
+        },
+        "limitations": LIMITATIONS,
+    }
+
+
+def disclosure_check(raw: bytes | str | dict[str, Any]) -> dict[str, Any]:
+    """Scan raw bytes, build the exact public derivative and its digest."""
+    doc, raw_bytes = _parse(raw)
+    issues = sensitive_field_scan(doc)
+    public_doc = project_report(doc, raw_bytes=raw_bytes)
+    public_bytes = _canonical(public_doc)
+    public_issues = sensitive_field_scan(public_doc)
+    return {
+        "schema_version": DISCLOSURE_SCHEMA_VERSION,
+        "raw_digest": _digest(raw_bytes),
+        "public_digest": _digest(public_bytes),
+        "public_bytes": public_bytes,
+        "public_document": public_doc,
+        "issues": issues,
+        "public_issues": public_issues,
+        "ok": not issues and not public_issues,
+        "redacted": bool(issues) or public_bytes != raw_bytes,
+    }
+
+
+def verify_disclosure(raw: bytes | str | dict[str, Any], public_bytes: bytes) -> dict[str, Any]:
+    """Verify exact public bytes match the deterministic projection."""
+    expected = disclosure_check(raw)
+    matches = public_bytes == expected["public_bytes"]
+    public_issues = sensitive_field_scan(public_bytes)
+    return {
+        "ok": matches and not public_issues,
+        "matches_projection": matches,
+        "public_issues": public_issues,
+        "raw_digest": expected["raw_digest"],
+        "public_digest": _digest(public_bytes),
+    }

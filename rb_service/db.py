@@ -796,6 +796,19 @@ class State:
             (idempotency_key, kind, json.dumps(payload, sort_keys=True), now),
         )
 
+    def record_event(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str,
+        now: str | None = None,
+    ) -> None:
+        with self._lock, self.conn:
+            self._outbox_locked(
+                idempotency_key, kind, payload, now or utcnow()
+            )
+
     def pending_outbox(self, consumer: str, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self.conn:
             row = self.conn.execute(
