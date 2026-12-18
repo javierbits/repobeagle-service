@@ -9,7 +9,7 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 
 | Role | Unit | Cadence | Notes |
 | --- | --- | --- | --- |
-| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members + bounded recent sweep; emits candidates only |
+| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Curated reconciliation + bounded recent sweep; emits candidates only |
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job |
 | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled` |
@@ -56,23 +56,28 @@ mismatch between release and data directory, refuses unknown/missing files or
 a non-symlink legacy `app` directory, stops timers including the legacy pilot
 timer, takes the exclusive writer lock, runs a required signed backup, migrates
 SQLite with the new release code, records a private deployment record under
-`upgrades/<id>.json` (previous release, backup path, schema before/after and
-modes presence), atomically replaces the `current` symlink, installs unit files
-rendered for the selected data directory, copies missing curated lists and
-writes `curated.commit` when absent, and restarts the safe timers. Timer
-startup failures are visible and fail the command; a failed pre-switch step
-leaves `current` unchanged and attempts to restart the old timers. The prior
-release directory and pre-migration SQLite backup stay for rollback. Do not
-copy modules in place over a running service.
+`upgrades/<id>.json` (previous release, backup path, inventory digest, schema
+before/after and modes presence), installs transactionally rendered unit files
+for the selected data directory, copies missing curated lists and writes
+`curated.commit` when absent, then atomically replaces the `current` symlink
+and restarts the safe timers. Automatic curated import uses the separate
+bootstrap integration (#48). Timer startup failures are visible; failures
+before or after the switch attempt compensating restoration of units, data,
+release pointer and previously active timers. If compensation cannot complete,
+writers remain stopped. The prior release directory and pre-migration SQLite
+backup stay for rollback. Do not copy modules in place over a running service.
 
-Rollback requires the recorded previous release and verifies its signed backup
-before changing data. When the schema changed (or `--restore-backup` is
-passed), it restores the verified SQLite databases and removes WAL/SHM
-sidecars; it restores `modes.json` from the backup, switches the release,
-installs that release's rendered units, and starts timers with errors
-surfaced. Immutable raw/site/vault objects are preserved for audit. If no
-upgrade record exists, rollback refuses rather than guessing schema
-compatibility; restore privately first.
+Rollback requires the recorded previous release and verifies the target release,
+its rendered units, and the exact recorded backup inventory digest before
+stopping writers. When the schema changed (or `--restore-backup` is passed), it
+transactionally restores the verified SQLite databases and removes WAL/SHM
+sidecars; it restores `modes.json` from the backup, installs that release's
+rendered units with a rollback copy, then switches the release and starts
+timers with errors surfaced. Failed restoration or switching compensates from
+the saved rollback directory and unit backup, or keeps writers stopped.
+Immutable raw/site/vault objects are preserved for audit. If no upgrade record
+exists, rollback refuses rather than guessing schema compatibility; restore
+privately first.
 
 ## Health, readiness and alerts
 

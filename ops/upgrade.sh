@@ -38,7 +38,15 @@ switched=0
 migration_done=0
 safe_to_restart=1
 backup_path=""
+backup_inventory_digest=""
+schema_before=""
+schema_after=""
+previous_release=""
+rollback_previous_release=""
+rollback_dir=""
+modes_before=0
 timer_state_file=""
+units_backup_file=""
 staging=""
 
 has_systemctl() {
@@ -76,8 +84,15 @@ restore_previous_timers() {
 
 stop_timers() {
   if has_systemctl; then
-    systemctl --user stop "${timer_units[@]}" 2>/dev/null || true
-    systemctl --user stop "${service_units[@]}" 2>/dev/null || true
+    timers_stopped=1
+    if ! systemctl --user stop "${timer_units[@]}"; then
+      echo "failed to stop service timers" >&2
+      return 1
+    fi
+    if ! systemctl --user stop "${service_units[@]}"; then
+      echo "failed to stop service units" >&2
+      return 1
+    fi
     for _ in $(seq 1 30); do
       active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
       if ! printf '%s\n' "$active" | grep -qx 'active'; then
@@ -90,7 +105,6 @@ stop_timers() {
       echo "service units are still active" >&2
       exit 1
     fi
-    timers_stopped=1
   fi
 }
 
@@ -112,27 +126,81 @@ start_timers() {
   fi
 }
 
+restore_runtime_from_backup() {
+  local args=(--backup "$backup_path" --restore-data --data-dir "$data_dir" \
+    --restore-modes --expected-inventory-digest "$backup_inventory_digest")
+  if [[ "$schema_before" != "$schema_after" ]]; then
+    args+=(--restore-databases)
+  fi
+  python3 -m ops.restore "${args[@]}" >/dev/null 2>&1 || return 1
+  if [[ "$modes_before" -eq 0 && ! -f "$backup_path/modes.json" ]]; then
+    rm -f "$data_dir/modes.json"
+  fi
+}
+
 cleanup() {
   rc=$?
   trap - EXIT
   if [[ -n "$staging" && -d "$staging" ]]; then
     rm -rf "$staging"
   fi
-  if [[ $rc -ne 0 && $timers_stopped -eq 1 && $switched -eq 0 ]]; then
-    if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
-      if python3 -m ops.restore --backup "$backup_path" --restore-data \
-        --data-dir "$data_dir" --restore-databases --restore-modes >/dev/null 2>&1; then
-        echo "restored pre-migration data after failed upgrade" >&2
+  if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
+    if [[ $switched -eq 1 ]]; then
+      if has_systemctl; then
+        systemctl --user stop "${timer_units[@]}" "${service_units[@]}" >/dev/null 2>&1 || true
+      fi
+      if [[ "$cmd" == "rollback" ]]; then
+        if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+          python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+        fi
+        if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+          python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
+        fi
+        if [[ -n "$rollback_previous_release" && -d "$data_dir/releases/$rollback_previous_release" ]]; then
+          python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
+        else
+          safe_to_restart=0
+        fi
       else
-        echo "failed to restore pre-migration data; keeping writers stopped" >&2
-        safe_to_restart=0
+        if [[ -z "$previous_release" || ! -d "$data_dir/releases/$previous_release" ]]; then
+          safe_to_restart=0
+        else
+          if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+            python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+          fi
+          python3 -m rb_service.deploy rollback "$data_dir" "$previous_release" >/dev/null 2>&1 || safe_to_restart=0
+          if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
+            restore_runtime_from_backup || safe_to_restart=0
+          fi
+        fi
+      fi
+      if [[ $safe_to_restart -eq 1 ]]; then
+        restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
+      fi
+    else
+      if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+        python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+      fi
+      if [[ "$cmd" == "rollback" && -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+        python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
+      fi
+      if [[ "$cmd" == "upgrade" && $migration_done -eq 1 && -n "$backup_path" ]]; then
+        if restore_runtime_from_backup; then
+          echo "restored pre-migration data after failed upgrade" >&2
+        else
+          safe_to_restart=0
+        fi
+      fi
+      if [[ $safe_to_restart -eq 1 ]]; then
+        restore_previous_timers >/dev/null 2>&1 || true
       fi
     fi
-    if [[ $safe_to_restart -eq 1 ]]; then
-      restore_previous_timers >/dev/null 2>&1 || true
+    if [[ $safe_to_restart -eq 0 ]]; then
+      echo "recovery incomplete; keeping writers stopped" >&2
     fi
-  elif [[ $rc -eq 0 && -n "$timer_state_file" ]]; then
-    rm -f "$timer_state_file"
+  elif [[ $rc -eq 0 ]]; then
+    if [[ -n "$timer_state_file" ]]; then rm -f "$timer_state_file"; fi
+    if [[ -n "$units_backup_file" ]]; then rm -f "$units_backup_file"; fi
   fi
   exit "$rc"
 }
@@ -185,10 +253,7 @@ case "$cmd" in
     release="$data_dir/releases/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
-    [[ -f "$release/ops/repobeagle-discovery.service" ]] || {
-      echo "release missing service units" >&2
-      exit 1
-    }
+    python3 -m rb_service.deploy render-units "$release/ops" "$data_dir" >/dev/null
     previous_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
       python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
     modes_before=0
@@ -211,9 +276,9 @@ case "$cmd" in
       exit 1
     }
     schema_before=$(schema_version)
+    migration_done=1
     (cd "$release" && PYTHONPATH="$release" python3 -m rb_service.migrate \
       "$data_dir/state.sqlite3" --apply >/dev/null)
-    migration_done=1
     schema_after=$(schema_version)
     python3 - "$data_dir" "$release_id" "$commit" "$previous_release" "$backup_path" \
       "$schema_before" "$schema_after" "$modes_before" "$backup_inventory_digest" <<'PY'
@@ -249,10 +314,10 @@ deploy.record_upgrade(
     },
 )
 PY
-    python3 -m rb_service.deploy switch "$data_dir" "$release_id"
-    switched=1
+    units_backup_file="$data_dir/.units-backup-$release_id-$$.json"
     mkdir -p "$units"
-    python3 -m rb_service.deploy install-units "$release/ops" "$units" "$data_dir" >/dev/null
+    python3 -m rb_service.deploy install-units "$release/ops" "$units" "$data_dir" \
+      --backup-file "$units_backup_file" >/dev/null
     [[ -f "$data_dir/modes.json" ]] || install -m600 "$release/ops/modes.example.json" "$data_dir/modes.json"
     mkdir -p "$data_dir/tools"
     if [[ ! -f "$data_dir/tools/index-repos.txt" ]]; then
@@ -262,11 +327,12 @@ PY
       printf '%s\n' "$commit" > "$data_dir/curated.commit"
       chmod 600 "$data_dir/curated.commit"
     fi
+    python3 -m rb_service.deploy switch "$data_dir" "$release_id"
+    switched=1
     disable_pilot_timer
     flock -u 9
     start_timers
     timers_stopped=0
-    rm -f "$timer_state_file"
     echo "upgraded to $release_id ($commit)"
     ;;
   rollback)
@@ -281,13 +347,11 @@ PY
     target_release="$data_dir/releases/$release_id"
     python3 -m rb_service.deploy verify "$target_release" >/dev/null
     python3 -m rb_service.deploy check-spec "$target_release" "$data_dir/spec.json"
-    [[ -f "$target_release/ops/repobeagle-discovery.service" ]] || {
-      echo "target release missing service units" >&2
-      exit 1
-    }
+    python3 -m rb_service.deploy render-units "$target_release/ops" "$data_dir" >/dev/null
     current_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
       python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
     [[ -n "$current_release" ]] || { echo "current release is not managed" >&2; exit 1; }
+    rollback_previous_release="$current_release"
     record_line=$(python3 - "$data_dir" "$current_release" "$release_id" <<'PY'
 import hashlib
 import sys
@@ -317,12 +381,13 @@ print(
             str(record.get("schema_before")),
             str(record.get("schema_after")),
             "1" if record.get("modes_before") else "0",
+            digest,
         ]
     )
 )
 PY
 )
-    IFS=$'\t' read -r backup_path schema_before schema_after modes_before <<<"$record_line"
+    IFS=$'\t' read -r backup_path schema_before schema_after modes_before backup_inventory_digest <<<"$record_line"
     capture_timer_state
     stop_timers
     exec 9>"$data_dir/writer.lock"
@@ -331,7 +396,8 @@ PY
     if [[ "$restore_backup_flag" -eq 1 || "$schema_before" != "$schema_after" ]]; then
       restore_db=1
     fi
-    restore_args=(--backup "$backup_path" --restore-data --data-dir "$data_dir" --restore-modes --keep-rollback)
+    restore_args=(--backup "$backup_path" --restore-data --data-dir "$data_dir" \
+      --restore-modes --keep-rollback --expected-inventory-digest "$backup_inventory_digest")
     if [[ "$restore_db" -eq 1 ]]; then
       restore_args+=(--restore-databases)
     fi
@@ -342,35 +408,21 @@ PY
     fi
     rollback_dir=$(printf '%s' "$restore_json" | python3 -c \
       'import json,sys; print(json.load(sys.stdin).get("rollback_dir") or "")')
-    if ! python3 -m rb_service.deploy install-units "$target_release/ops" "$units" "$data_dir" >/dev/null; then
-      if [[ -n "$rollback_dir" ]]; then
-        python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null || safe_to_restart=0
-      fi
-      exit 1
-    fi
-    if ! python3 -m rb_service.deploy rollback "$data_dir" "$release_id"; then
-      if [[ -n "$rollback_dir" ]]; then
-        if ! python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null; then
-          echo "rollback failed and previous data could not be restored; rollback preserved at $rollback_dir" >&2
-          safe_to_restart=0
-          exit 1
-        fi
-      fi
-      python3 -m rb_service.deploy install-units "$data_dir/releases/$current_release/ops" "$units" "$data_dir" >/dev/null 2>&1 || true
-      echo "rollback switch failed; previous runtime restored" >&2
-      exit 1
-    fi
+    units_backup_file="$data_dir/.units-backup-rollback-$$.json"
+    mkdir -p "$units"
+    python3 -m rb_service.deploy install-units "$target_release/ops" "$units" "$data_dir" \
+      --backup-file "$units_backup_file" >/dev/null
+    python3 -m rb_service.deploy rollback "$data_dir" "$release_id"
     switched=1
-    if [[ -n "$rollback_dir" ]]; then
-      python3 -m ops.restore --discard-rollback "$rollback_dir" >/dev/null
-    fi
     if [[ "$modes_before" -eq 0 && ! -f "$backup_path/modes.json" ]]; then
       rm -f "$data_dir/modes.json"
     fi
     flock -u 9
     start_timers
     timers_stopped=0
-    rm -f "$timer_state_file"
+    if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+      python3 -m ops.restore --discard-rollback "$rollback_dir" >/dev/null
+    fi
     echo "rolled back to $release_id (schema restored: $restore_db)"
     ;;
   *) echo "expected upgrade or rollback" >&2; exit 2 ;;

@@ -328,7 +328,6 @@ def migrate(path, apply=False):
                 apply_admission_schema(conn)
             if version < 4:
                 apply_operations_schema(conn)
-            conn.commit()
             after = {t: _table_count(conn, t) for t in ("queue", "repos", "scans")}
             if after != counts:
                 raise RuntimeError(f"row count mismatch: {counts} -> {after}")
@@ -349,18 +348,24 @@ def migrate(path, apply=False):
                 )
                 if repo_count != expected_repos:
                     raise RuntimeError("repository backfill mismatch")
+            conn.commit()
             return dict(
                 counts,
                 backup=str(backup),
                 schema_version=LATEST_SCHEMA_VERSION,
             )
-        except Exception:
+        except Exception as exc:
             try:
                 conn.rollback()
             except sqlite3.Error:
                 pass
             conn.close()
-            _restore_backup(path, backup)
+            try:
+                _restore_backup(path, backup)
+            except Exception as restore_exc:
+                raise RuntimeError(
+                    f"migration failed and backup restore failed: {restore_exc}"
+                ) from exc
             raise
     finally:
         try:

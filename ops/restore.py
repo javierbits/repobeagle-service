@@ -68,6 +68,13 @@ def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> di
         path = backup_dir / rel
         if path.stat().st_size != meta["size"] or _digest(path) != meta["sha256"]:
             raise ValueError("backup file digest mismatch: " + rel)
+    databases = inventory.get("databases")
+    if not isinstance(databases, dict):
+        raise ValueError("missing database inventory")
+    for name in databases:
+        rel = "observer/observations.sqlite3" if name == "observer" else name
+        if rel not in expected_files:
+            raise ValueError("declared database missing from backup files: " + str(name))
     return inventory
 
 
@@ -89,7 +96,11 @@ def _atomic_copy(source: Path, target: Path) -> None:
 
 
 def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
-    """Restore the exact pre-restore runtime files saved in a rollback dir."""
+    """Restore the exact pre-restore runtime files saved in a rollback dir.
+
+    The complete manifest, saved files and digests are validated and staged
+    before any live file is touched.
+    """
     rollback_dir = Path(rollback_dir).resolve()
     data_dir = Path(data_dir).resolve()
     manifest_path = rollback_dir / "manifest.json"
@@ -101,15 +112,19 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
         raise ValueError("invalid restore rollback manifest") from exc
     targets = manifest.get("targets")
     files = manifest.get("files")
-    if not isinstance(targets, list) or not isinstance(files, list):
+    digests = manifest.get("digests")
+    if (
+        not isinstance(targets, list)
+        or not isinstance(files, list)
+        or not isinstance(digests, dict)
+    ):
         raise ValueError("invalid restore rollback manifest")
+    target_set = set()
     for rel in targets:
         if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
             raise ValueError("unsafe restore target")
-        for candidate in (rel, rel + "-wal", rel + "-shm"):
-            path = data_dir / candidate
-            if path.is_file():
-                path.unlink()
+        target_set.add(rel)
+    file_set = set()
     for candidate in files:
         if (
             not isinstance(candidate, str)
@@ -117,7 +132,46 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
             or ".." in candidate.split("/")
         ):
             raise ValueError("unsafe restore rollback file")
-        _atomic_copy(rollback_dir / candidate, data_dir / candidate)
+        base = candidate
+        for suffix in ("-wal", "-shm"):
+            if candidate.endswith(suffix):
+                base = candidate[: -len(suffix)]
+                break
+        if base not in target_set:
+            raise ValueError("rollback file does not match a restore target")
+        expected = digests.get(candidate)
+        source = rollback_dir / candidate
+        if not isinstance(expected, str) or not source.is_file() or _digest(source) != expected:
+            raise ValueError("restore rollback file missing or corrupted: " + candidate)
+        file_set.add(candidate)
+    stage = Path(tempfile.mkdtemp(prefix=".restore-compensate-", dir=data_dir))
+    try:
+        os.chmod(stage, 0o700)
+        for candidate in sorted(file_set):
+            staged = stage / candidate
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(rollback_dir / candidate, staged)
+            os.chmod(staged, 0o600)
+        for rel in targets:
+            if rel in file_set:
+                for suffix in ("-wal", "-shm"):
+                    sidecar = rel + suffix
+                    if sidecar not in file_set:
+                        path = data_dir / sidecar
+                        if path.is_file():
+                            path.unlink()
+                _atomic_copy(stage / rel, data_dir / rel)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = rel + suffix
+                    if sidecar in file_set:
+                        _atomic_copy(stage / sidecar, data_dir / sidecar)
+            else:
+                for candidate in (rel, rel + "-wal", rel + "-shm"):
+                    path = data_dir / candidate
+                    if path.is_file():
+                        path.unlink()
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
     return {"ok": True, "restored": targets}
 
 
@@ -138,6 +192,7 @@ def restore_runtime_data(
     restore_databases: bool = True,
     restore_modes: bool = True,
     keep_rollback: bool = False,
+    expected_inventory_digest: str | None = None,
 ) -> dict:
     """Transactionally restore verified runtime databases/config from a backup.
 
@@ -150,8 +205,15 @@ def restore_runtime_data(
     data_dir = Path(data_dir).resolve()
     inventory = verify_inventory(backup_dir, require_signature=require_signature)
     inventory_digest = hashlib.sha256((backup_dir / "inventory.json").read_bytes()).hexdigest()
+    if expected_inventory_digest is not None and inventory_digest != expected_inventory_digest:
+        raise ValueError("backup inventory digest mismatch")
     if not data_dir.is_dir():
         raise ValueError("data directory missing")
+    inventory_files = {
+        item["path"]: item
+        for item in inventory.get("files", [])
+        if isinstance(item, dict) and isinstance(item.get("path"), str)
+    }
     targets: list[str] = []
     if restore_databases:
         databases = inventory.get("databases")
@@ -180,10 +242,18 @@ def restore_runtime_data(
             staged.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(backup_dir / rel, staged)
             os.chmod(staged, 0o600)
+            expected_file = inventory_files.get(rel)
+            if expected_file is None:
+                raise ValueError("declared restore file missing from inventory: " + rel)
+            if (
+                staged.stat().st_size != expected_file["size"]
+                or _digest(staged) != expected_file["sha256"]
+            ):
+                raise ValueError("staged restore file digest mismatch: " + rel)
             if rel.endswith(".sqlite3"):
                 expected = (inventory.get("databases", {}).get(rel) or {}).get("tables")
                 _check_db(staged, expected)
-        manifest = {"targets": targets, "files": []}
+        manifest = {"targets": targets, "files": [], "digests": {}}
         for rel in targets:
             for candidate in (rel, rel + "-wal", rel + "-shm"):
                 current = data_dir / candidate
@@ -193,6 +263,7 @@ def restore_runtime_data(
                     shutil.copyfile(current, saved)
                     os.chmod(saved, 0o600)
                     manifest["files"].append(candidate)
+                    manifest["digests"][candidate] = _digest(saved)
         (rollback / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True), encoding="utf-8"
         )
@@ -251,8 +322,15 @@ def _check_db(path: Path, expected_counts: dict | None) -> dict:
     finally:
         conn.close()
     if expected_counts is not None:
+        if set(counts) != set(expected_counts):
+            missing = sorted(set(expected_counts) - set(counts))
+            extra = sorted(set(counts) - set(expected_counts))
+            raise ValueError(
+                f"table set mismatch: {path.name}: "
+                + (f"missing {missing[0]}" if missing else f"unexpected {extra[0]}")
+            )
         for table, count in expected_counts.items():
-            if table in counts and counts[table] != count:
+            if counts[table] != count:
                 raise ValueError(f"table count mismatch: {path.name}:{table}")
     return counts
 
@@ -434,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--restore-databases", action="store_true")
     parser.add_argument("--restore-modes", action="store_true")
     parser.add_argument("--keep-rollback", action="store_true")
+    parser.add_argument("--expected-inventory-digest")
     parser.add_argument("--restore-previous", type=Path)
     parser.add_argument("--discard-rollback", type=Path)
     args = parser.parse_args(argv)
@@ -462,6 +541,7 @@ def main(argv: list[str] | None = None) -> int:
                 restore_databases=args.restore_databases,
                 restore_modes=args.restore_modes,
                 keep_rollback=args.keep_rollback,
+                expected_inventory_digest=args.expected_inventory_digest,
             )
         else:
             if args.backup is None or args.dest is None:

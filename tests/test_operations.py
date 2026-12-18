@@ -577,12 +577,16 @@ class DeployTests(unittest.TestCase):
         fakebin = work / "bin"
         fakebin.mkdir()
         systemctl_log = work / "systemctl.log"
+        fail_stop = work / "fail-stop"
+        fail_enable = work / "fail-enable"
         systemctl = fakebin / "systemctl"
         systemctl.write_text(
             "#!/bin/sh\n"
             f'echo "$@" >> {systemctl_log}\n'
             'if [ "$1" = --user ]; then shift; fi\n'
             "cmd=$1; unit=$2\n"
+            f'if [ "$cmd" = stop ] && [ -f {fail_stop} ]; then exit 1; fi\n'
+            f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
             'case "$cmd" in\n'
             "  is-active)\n"
             '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
@@ -681,6 +685,32 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(schema_version(conn), 0)
         finally:
             conn.close()
+        # Failure while stopping timers restores the captured timer state.
+        fail_stop.write_text("1")
+        systemctl_log.write_text("")
+        stop_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2-stop-fail",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(stop_failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
+        fail_stop.unlink()
         upgraded = subprocess.run(
             [
                 "bash",
@@ -757,6 +787,26 @@ class DeployTests(unittest.TestCase):
             conn.close()
         self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
         spec_path.write_bytes(original_spec)
+        # Failure during timer startup after rollback switch compensates.
+        fail_enable.write_text("1")
+        start_failed = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(start_failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
+        fail_enable.unlink()
         rolled = subprocess.run(
             [
                 "bash",
@@ -784,6 +834,46 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
         log = systemctl_log.read_text()
         self.assertIn("disable --now repobeagle-pilot.timer", log)
+
+    def test_install_units_transaction_and_symlink_validation(self):
+        ops = self.src / "ops"
+        (ops / "repobeagle-a.service").write_text("A=%h/.local/share/repobeagle-service\n")
+        (ops / "repobeagle-b.timer").write_text("B=%h/.local/share/repobeagle-service\n")
+        units = self.root / "unit-txn"
+        units.mkdir()
+        (units / "repobeagle-old.service").write_text("OLD\n")
+        (units / "repobeagle-a.service").write_text("PREVIOUS\n")
+        backup = self.root / "units-backup.json"
+        calls = []
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("unit install failed")
+            return real_replace(src, dst)
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "unit install failed"):
+                deploy.install_units(ops, units, self.root / "custom", backup_file=backup)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
+        self.assertFalse((units / "repobeagle-b.timer").exists())
+        installed = deploy.install_units(ops, units, self.root / "custom", backup_file=backup)
+        self.assertEqual(installed, ["repobeagle-a.service", "repobeagle-b.timer"])
+        self.assertFalse((units / "repobeagle-old.service").exists())
+        deploy.restore_units(backup, units)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
+        self.assertFalse((units / "repobeagle-b.timer").exists())
+        data = self.root / "symlink-data"
+        (data / "releases" / "r1").mkdir(parents=True)
+        os.symlink("/etc", data / "current")
+        with self.assertRaisesRegex(ValueError, "managed release symlink"):
+            deploy.current_release_id(data)
+        os.unlink(data / "current")
+        os.symlink("releases/r1", data / "current")
+        self.assertEqual(deploy.current_release_id(data), "r1")
 
     def test_install_units_and_upgrade_records(self):
         ops = self.src / "ops"
@@ -1021,6 +1111,37 @@ class BackupRestoreGcCostTests(unittest.TestCase):
                 conn.close()
             self.assertFalse(list(target.glob(".restore-stage-*")))
             self.assertFalse(list(target.glob(".restore-rollback-*")))
+            with self.assertRaisesRegex(ValueError, "table set mismatch"):
+                restore_mod._check_db(
+                    target / "state.sqlite3",
+                    {"meta": 1, "missing_table": 0},
+                )
+            with self.assertRaisesRegex(ValueError, "inventory digest mismatch"):
+                restore_mod.restore_runtime_data(
+                    backup_dir,
+                    target,
+                    restore_modes=False,
+                    expected_inventory_digest="0" * 64,
+                )
+            kept = restore_mod.restore_runtime_data(
+                backup_dir, target, restore_modes=False, keep_rollback=True
+            )
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','live')")
+            conn.commit()
+            conn.close()
+            (Path(kept["rollback_dir"]) / "state.sqlite3").unlink()
+            with self.assertRaisesRegex(ValueError, "missing or corrupted"):
+                restore_mod.restore_previous(kept["rollback_dir"], target)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "live",
+                )
+            finally:
+                conn.close()
+            restore_mod.discard_rollback(kept["rollback_dir"])
 
     def test_gc_dry_run_backup_gate_grace_and_holds(self):
         old = self.site / "evidence" / "old.json"
