@@ -257,17 +257,23 @@ def build_report(
     other_failures = failures - rate_limited
 
     # -- status ---------------------------------------------------------
+    collection_completed = bool(ends is not None and now >= ends)
+    in_window_successful = [p for p in in_window if p["error"] is None]
+    last_successful_in_window = (
+        max(p["at"] for p in in_window_successful)
+        if in_window_successful
+        else None
+    )
     if started is None or not passes:
         sample_status = "empty"
-    elif now < ends:
+    elif not collection_completed:
         sample_status = "in_progress"
     else:
-        last_at = max(p["at"] for p in passes)
-        sample_status = (
-            "completed"
-            if last_at >= ends - (cadence + tolerance)
-            else "incomplete"
+        covered = (
+            last_successful_in_window is not None
+            and last_successful_in_window >= ends - (cadence + tolerance)
         )
+        sample_status = "completed" if covered else "incomplete"
 
     # -- hourly UTC bins, including empty hours -------------------------
     bins: dict[str, dict[str, Any]] = {}
@@ -397,10 +403,8 @@ def build_report(
     # -- creation / observation counts ----------------------------------
     # (computed inside the single read transaction above)
     # -- staleness ------------------------------------------------------
-    successful_passes = [p for p in passes if success(p)]
-    last_successful_pass = (
-        max(p["at"] for p in successful_passes) if successful_passes else None
-    )
+    successful_passes = in_window_successful
+    last_successful_pass = last_successful_in_window
     completed_sweeps = [
         p["at"]
         for p in successful_passes
@@ -411,7 +415,7 @@ def build_report(
     # the later of that timestamp and the pass that completed it.
     reference = last_completed_sweep
     staleness = max(0, now - reference) if reference is not None else None
-    last_pass_row = passes[-1] if passes else None
+    last_pass_row = in_window[-1] if in_window else (passes[-1] if passes else None)
 
     # -- totals and observe --stats equivalence -------------------------
     sql_totals = {
@@ -483,6 +487,7 @@ def build_report(
             "watermark": iso(watermark),
             "watermark_ts": watermark,
             "elapsed_covered_seconds": elapsed,
+            "collection_completed": collection_completed,
             "sample_status": sample_status,
             "completed_finite_study": sample_status == "completed",
             "seconds_since_planned_end": max(0, now - ends) if ends is not None else None,

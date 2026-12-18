@@ -1,0 +1,631 @@
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from ops import backup as backup_mod
+from ops import restore as restore_mod
+from rb_service import archive, deploy, migrate, observation_report, publish, roles
+from rb_service.db import State
+from rb_service.observe import SCHEMA as OBSERVE_SCHEMA, WEEK
+from rb_service.providers.base import ChangePage, ChangeRecord, RepoRef, utc_iso
+from rb_service.publish import Publisher
+from rb_service.sources import identity, legacy, target
+
+REPO = "owner/model"
+REPO2 = "owner/other"
+REPO3 = "owner/pending"
+REPO4 = "owner/unavail"
+A = "a" * 40
+B = "b" * 40
+TS = "2026-12-17T10:00:00Z"
+TS2 = "2026-12-17T11:00:00Z"
+NOW = 1800000000.0
+
+
+def raw_doc(repo=REPO, sha=A, *, complete=True, verdict="YELLOW", outcome="REVIEW"):
+    decision = {
+        "schema": "decision",
+        "schema_version": 1,
+        "risk": verdict,
+        "action": "load",
+        "outcome": outcome,
+        "missing_checks": [],
+    }
+    return {
+        "schema": "report",
+        "schema_version": 2,
+        "verdict": verdict,
+        "risk": verdict,
+        "action": "load",
+        "decision": decision,
+        "counts": {"medium": 1},
+        "findings": [
+            {
+                "rule": "r1",
+                "severity": "medium",
+                "title": "Suspicious loader",
+                "file": "model.py",
+                "line": 1,
+            }
+        ],
+        "meta": {
+            "target": target(repo),
+            "commit": sha,
+            "scanned_at": TS,
+            "complete": complete,
+            "pii_redacted": True,
+            "tools": {"agent": {"ok": True}},
+            "action": "load",
+            "outcome": outcome,
+        },
+    }
+
+
+def make_scan(state, repo=REPO, sha=A, *, action="load", complete=True, outcome="ALLOW"):
+    state.record_observation(repo, sha, observed_at=TS)
+    return state.record_scan(
+        repo=repo,
+        sha=sha,
+        scanned_at=TS,
+        meta={
+            "ruleset": "r",
+            "ruleset_version": "1",
+            "profile": "balanced",
+            "report_digest": "d" * 64,
+            "action": action,
+            "outcome": outcome,
+        },
+        verdict="GREEN",
+        counts={},
+        complete=complete,
+        tools_ok=complete,
+        report_path="results/x.json",
+        action=action,
+        outcome=outcome,
+    )
+
+
+class ApprovalAndSelectionHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.state = State(Path(self.td.name) / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def approve(self, attempt, *, disclosure="c" * 64):
+        b = self.state.attempt_bindings(attempt)
+        return self.state.record_approval(
+            attempt_id=attempt,
+            repo=b["repo"],
+            sha=b["sha"],
+            raw_digest=b["raw_digest"],
+            disclosure_digest=disclosure,
+            reviewer="operator",
+            policy_revision="p1",
+            decision="approved",
+            action=b["action"],
+            scope=b["scope"],
+            coverage=b["coverage"],
+            head_generation=b["head_generation"],
+            spec_hash=b["spec_hash"],
+            release_policy="release-1",
+        )
+
+    def test_approval_requires_all_bindings_and_revokes_on_visibility_and_head(self):
+        attempt = make_scan(self.state)
+        b = self.state.attempt_bindings(attempt)
+        with self.assertRaises(ValueError):
+            self.state.record_approval(
+                attempt_id=attempt,
+                repo=REPO,
+                sha=A,
+                raw_digest=b["raw_digest"],
+                disclosure_digest="c" * 64,
+                reviewer="operator",
+                policy_revision="p1",
+                decision="approved",
+                release_policy="release-1",
+            )
+        approval_id = self.approve(attempt)
+        self.assertEqual(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)["id"],
+            approval_id,
+        )
+        # Exact filter mismatch returns no approval.
+        self.assertIsNone(
+            self.state.valid_approval(
+                REPO, A, b["raw_digest"], "c" * 64, action="download"
+            )
+        )
+        self.state.set_visibility(REPO, "private", observed_at=TS2)
+        self.assertIsNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
+        revoked = self.state.conn.execute(
+            "SELECT decision,reason FROM approvals WHERE id>? ORDER BY id DESC LIMIT 1",
+            (approval_id,),
+        ).fetchone()
+        self.assertEqual(revoked["decision"], "revoked")
+        self.assertIn("visibility", revoked["reason"])
+
+        # Head change also persists revocation for the prior revision.
+        attempt2 = make_scan(self.state, repo=REPO2, sha=A)
+        self.approve(attempt2)
+        self.state.record_observation(REPO2, B, observed_at=TS2)
+        revoked2 = self.state.conn.execute(
+            "SELECT decision,reason FROM approvals WHERE repo_id=(SELECT id FROM repositories WHERE canonical_key=?) "
+            "ORDER BY id DESC LIMIT 1",
+            (REPO2,),
+        ).fetchone()
+        self.assertEqual(revoked2["decision"], "revoked")
+        self.assertEqual(revoked2["reason"], "head_changed")
+
+    def test_select_assessment_requires_action_spec_generation_and_complete_allow(self):
+        partial = make_scan(self.state, action="download", complete=False, outcome="ALLOW")
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO, action="download", policy_family="builtin",
+                attempt_id=partial, spec="legacy", head_generation=1,
+            )
+        )
+        attempt = make_scan(self.state, action="download", complete=True, outcome="ALLOW")
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO, action="load", policy_family="builtin",
+                attempt_id=attempt, spec="legacy", head_generation=1,
+            )
+        )
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO, action="download", policy_family="builtin",
+                attempt_id=attempt, spec="other", head_generation=1,
+            )
+        )
+        self.assertTrue(
+            self.state.select_assessment(
+                REPO, action="download", policy_family="builtin",
+                attempt_id=attempt, spec="legacy", head_generation=1,
+            )
+        )
+        self.state.record_observation(REPO, B, observed_at=TS2)
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO, action="download", policy_family="builtin",
+                attempt_id=attempt, spec="legacy", head_generation=2,
+            )
+        )
+
+
+class DiscoveryBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.state = State(Path(self.td.name) / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def test_restart_persists_ordering_boundary_and_rejects_newer_page(self):
+        class Adapter:
+            provider = "huggingface"
+            adapter_version = "fake"
+
+            def __init__(self):
+                self.pages = {
+                    None: ChangePage(
+                        records=[
+                            ChangeRecord(
+                                repo=RepoRef.from_key(REPO),
+                                sha=A,
+                                modified_at=utc_iso(NOW - 10),
+                                created_at=utc_iso(NOW - 100),
+                                visibility="public",
+                            )
+                        ],
+                        next_cursor="page2",
+                    )
+                }
+                self.calls = []
+
+            def list_changes(self, cursor, budget, *, limit=500):
+                self.calls.append(cursor)
+                return self.pages[cursor]
+
+        adapter = Adapter()
+        partial = roles.discovery.run_sweep(
+            self.state, adapter, "huggingface", now=NOW, max_pages=1
+        )
+        self.assertEqual(partial["status"], "incomplete")
+        checkpoint = self.state.get_discovery_checkpoint("huggingface", "recent")
+        self.assertEqual(checkpoint["last_modified"], utc_iso(NOW - 10))
+        # A newer record after restart violates the persisted descending order.
+        adapter.pages["page2"] = ChangePage(
+            records=[
+                ChangeRecord(
+                    repo=RepoRef.from_key(REPO2),
+                    sha=B,
+                    modified_at=utc_iso(NOW - 5),
+                    created_at=utc_iso(NOW - 50),
+                    visibility="public",
+                )
+            ],
+            next_cursor=None,
+        )
+        resumed = roles.discovery.run_sweep(
+            self.state, adapter, "huggingface", now=NOW + 30, max_pages=3
+        )
+        self.assertEqual(resumed["status"], "incomplete")
+        self.assertEqual(resumed["reason"], "disorder")
+        self.assertIsNone(resumed["cursor"])
+
+
+class ObservationCompletionTests(unittest.TestCase):
+    def test_completion_requires_successful_in_window_coverage(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        path = Path(td.name) / "obs.sqlite3"
+
+        def make(passes):
+            Path(path).unlink(missing_ok=True)
+            conn = sqlite3.connect(path)
+            conn.executescript(OBSERVE_SCHEMA)
+            conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (NOW, NOW))
+            for at, error in passes:
+                conn.execute(
+                    "INSERT INTO passes VALUES(?,1,1,0,0,0,0,?,0)", (at, error)
+                )
+            conn.commit()
+            conn.close()
+
+        ends = int(NOW + WEEK)
+        # A future/out-of-window successful pass and a failed pass near the end
+        # do not establish completed coverage.
+        make([(int(NOW), None), (ends - 10, "rate_limited"), (ends + 100, None)])
+        out = observation_report.report_from_path(path, now=ends + 3600)
+        self.assertTrue(out["collection"]["collection_completed"])
+        self.assertEqual(out["collection"]["sample_status"], "incomplete")
+        self.assertFalse(out["collection"]["completed_finite_study"])
+        make([(int(NOW), None), (ends - 10, None)])
+        done = observation_report.report_from_path(path, now=ends + 3600)
+        self.assertEqual(done["collection"]["sample_status"], "completed")
+
+
+class ArchiveVerifierCacheTests(unittest.TestCase):
+    def test_unknown_verifier_identity_disables_cache_reuse(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root_dir = Path(td.name)
+        snapshot = root_dir / "snapshot"
+        snapshot.mkdir()
+        root = root_dir / "trust"
+        root.write_bytes(b"root")
+        doc = raw_doc()
+        doc["meta"].update(
+            scanned_sha=A,
+            scanned_repo=legacy(REPO),
+            index={"mode": "huggingface"},
+        )
+        rel = f"results/{legacy(REPO)}@{A}.json"
+        (snapshot / rel).parent.mkdir(parents=True)
+        (snapshot / rel).write_bytes(json.dumps(doc).encode())
+        (snapshot / (rel[:-5] + ".sigstore.json")).write_bytes(b"bundle")
+        vault = root_dir / "vault"
+        with mock.patch.object(archive, "verify") as verify, mock.patch.object(
+            archive, "verifier_version", return_value=None
+        ):
+            first = archive.ingest(snapshot, vault, root, jobs=1)
+            second = archive.ingest(snapshot, vault, root, jobs=1)
+            self.assertEqual(verify.call_count, 2)
+            manifest = json.loads(
+                (vault / "imports" / (first["manifest"] + ".json")).read_bytes()
+            )
+            self.assertIsNone(manifest["verifier_version"])
+            self.assertEqual(first["quarantined"], 0)
+            self.assertEqual(first, second)
+
+
+class BackupPolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+        state = State(self.data / "state.sqlite3")
+        state.close()
+        (self.data / "spec.json").write_text('{"image": null}\n')
+        self.dest = self.root / "backups"
+        self.dest.mkdir()
+
+    def test_removed_signature_missing_database_and_empty_backup_rejected(self):
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "key"}):
+            result = backup_mod.backup(
+                self.data, self.dest, reserve_gib=0, now=TS
+            )
+        backup_dir = Path(result["backup"])
+        unsigned = self.root / "unsigned"
+        shutil.copytree(backup_dir, unsigned)
+        (unsigned / "inventory.sig").unlink()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "key"}):
+            with self.assertRaisesRegex(ValueError, "missing inventory signature"):
+                restore_mod.rehearse(unsigned, self.root / "out1")
+        # Removing the required state database while re-signing the inventory
+        # must still fail the profile requirement.
+        missing = self.root / "missing-db"
+        shutil.copytree(backup_dir, missing)
+        (missing / "state.sqlite3").unlink()
+        inventory = json.loads((missing / "inventory.json").read_bytes())
+        inventory["files"] = [
+            f for f in inventory["files"] if f["path"] != "state.sqlite3"
+        ]
+        data = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
+        (missing / "inventory.json").write_bytes(data)
+        sig = __import__("hmac").new(b"key", data, hashlib.sha256).hexdigest()
+        (missing / "inventory.sig").write_text(sig + "\n")
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "key"}):
+            with self.assertRaisesRegex(ValueError, "missing required database"):
+                restore_mod.rehearse(missing, self.root / "out2")
+        # Empty inventory.
+        empty = self.root / "empty"
+        empty.mkdir()
+        data = json.dumps(
+            {"schema": "service-backup", "files": [], "databases": {}}
+        ).encode()
+        (empty / "inventory.json").write_bytes(data)
+        (empty / "inventory.sig").write_text(
+            __import__("hmac").new(b"key", data, hashlib.sha256).hexdigest() + "\n"
+        )
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "key"}):
+            with self.assertRaisesRegex(ValueError, "empty backup inventory"):
+                restore_mod.rehearse(empty, self.root / "out3")
+        # Backup itself refuses a data directory without state.
+        bare = self.root / "bare"
+        bare.mkdir()
+        with self.assertRaisesRegex(ValueError, "missing required database"):
+            backup_mod.backup(bare, self.dest, reserve_gib=0)
+
+
+class DeployProvenanceTests(unittest.TestCase):
+    def test_git_commit_and_clean_tree_required(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name) / "src"
+        (root / "rb_service").mkdir(parents=True)
+        (root / "ops" / "tools").mkdir(parents=True)
+        (root / "rb_service" / "x.py").write_text("VALUE = 1\n")
+        (root / "ops" / "spec.json").write_text('{"image":"i"}\n')
+        (root / "ops" / "run.sh").write_text("#!/bin/bash\n")
+        (root / "ops" / "unit.service").write_text("[Service]\n")
+        (root / "ops" / "tools" / "index-repos.txt").write_text("a/b\n")
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.email", "t@example.invalid"], cwd=root, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+        subprocess.run(["git", "add", "."], cwd=root, check=True)
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"],
+            cwd=root,
+            check=True,
+        )
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        dest = Path(td.name) / "release"
+        manifest = deploy.stage_release(root, dest, commit=head)
+        self.assertEqual(manifest["commit"], head)
+        with self.assertRaisesRegex(ValueError, "commit does not match"):
+            deploy.stage_release(root, Path(td.name) / "release2", commit="0" * 40)
+        (root / "rb_service" / "x.py").write_text("VALUE = 2\n")
+        with self.assertRaisesRegex(ValueError, "uncommitted"):
+            deploy.stage_release(root, Path(td.name) / "release3", commit=head)
+
+
+class HealthRoleTests(unittest.TestCase):
+    def test_scheduled_role_records_heartbeat_metrics_and_alerts(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        state = State(root / "state.sqlite3")
+        self.addCleanup(state.close)
+        state.set_meta("last_poll:legacy", "2026-12-17T12:00:00Z")
+        state.record_observation(REPO, A, observed_at="2026-12-17T12:00:00Z")
+        status = roles.role_health(
+            state,
+            spec="legacy",
+            max_age=1500,
+            now="2026-12-17T12:00:00Z",
+            root=root,
+            disk_reserve_gib=0,
+            metrics_db=root / "metrics.sqlite3",
+            alert_db=root / "alerts.sqlite3",
+            alert_state=root / "alerts.json",
+        )
+        self.assertTrue(status["ok"], status["reasons"])
+        heartbeat = json.loads((root / "heartbeat.json").read_bytes())
+        self.assertTrue(heartbeat["ok"])
+        self.assertIn("components", heartbeat)
+        conn = sqlite3.connect(root / "metrics.sqlite3")
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM pass_metrics").fetchone()[0], 1)
+        finally:
+            conn.close()
+        self.assertTrue((root / "alerts.json").is_file())
+        # Stale discovery is reflected in the heartbeat, metrics and alert state.
+        state.set_meta("last_poll:legacy", "2020-01-01T00:00:00Z")
+        stale = roles.role_health(
+            state,
+            spec="legacy",
+            max_age=1500,
+            now="2026-12-17T12:00:00Z",
+            root=root,
+            disk_reserve_gib=0,
+            metrics_db=root / "metrics.sqlite3",
+            alert_db=root / "alerts.sqlite3",
+            alert_state=root / "alerts.json",
+        )
+        self.assertFalse(stale["ok"])
+        self.assertIn("discovery_stale", stale["reasons"])
+        heartbeat = json.loads((root / "heartbeat.json").read_bytes())
+        self.assertFalse(heartbeat["ok"])
+        self.assertGreaterEqual(stale["active_alerts"], 1)
+        conn = sqlite3.connect(root / "alerts.sqlite3")
+        try:
+            active = conn.execute(
+                "SELECT count(*) FROM alert_state WHERE active=1"
+            ).fetchone()[0]
+            self.assertGreaterEqual(active, 1)
+        finally:
+            conn.close()
+        conn = sqlite3.connect(root / "metrics.sqlite3")
+        try:
+            self.assertEqual(conn.execute("SELECT count(*) FROM pass_metrics").fetchone()[0], 2)
+        finally:
+            conn.close()
+
+
+class MigrationLockTests(unittest.TestCase):
+    def test_active_writer_blocks_migration(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        path = Path(td.name) / "state.sqlite3"
+        state = State(path)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "active service writers"):
+                migrate.migrate(path, True)
+        finally:
+            state.close()
+        self.assertTrue(migrate.migrate(path, True)["current"])
+
+
+class PublicProjectionAndSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.out = self.root / "site"
+        self.pub = Publisher(self.root / "publisher.sqlite3", self.out)
+        self.addCleanup(self.pub.db.close)
+
+    def add(self, repo, sha, doc, *, complete=True):
+        raw = json.dumps(doc).encode()
+        self.pub.observe(repo, sha)
+        path = f"evidence/{'/'.join(identity(repo))}/{sha}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(repo, sha, raw, b"sig", path, alias=legacy(repo))
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, repo),
+            )
+        return raw
+
+    def test_private_nonallowlisted_field_absent_from_public_tree(self):
+        doc = raw_doc()
+        doc["private_note"] = "do not publish this note"
+        doc["meta"]["private_note"] = "do not publish this note"
+        self.add(REPO, A, doc)
+        self.pub.render()
+        for path in self.out.rglob("*"):
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertNotIn(b"do not publish this note", data, str(path))
+                self.assertNotIn(b"private_note", data, str(path))
+
+    def test_search_summaries_and_counts_use_view_status_and_incremental_deltas(self):
+        self.add(REPO, A, raw_doc(REPO, A, complete=True))
+        self.add(REPO2, A, raw_doc(REPO2, A, complete=False))
+        self.pub.observe(REPO3, A)
+        self.pub.observe(REPO4, A, unavailable=True)
+        self.pub.render()
+        index = json.loads((self.out / "v1/search/index.json").read_bytes())
+        counts = index["counts"]
+        self.assertEqual(counts["repos"], 4)
+        self.assertEqual(counts["verified_current"], 2)
+        self.assertEqual(counts["partial"], 1)
+        self.assertEqual(counts["pending"], 1)
+        self.assertEqual(counts["unavailable"], 1)
+        entries = {}
+        for paths in index["prefix_map"].values():
+            for shard in paths:
+                for entry in json.loads((self.out / shard).read_bytes()):
+                    entries[entry["repo"]] = entry
+        self.assertEqual(entries[REPO]["status"], "verified_current")
+        self.assertEqual(entries[REPO2]["status"], "verified_current")
+        self.assertEqual(entries[REPO3]["status"], "pending")
+        self.assertEqual(entries[REPO4]["status"], "unavailable")
+        # Incremental render updates counts without dropping unrelated statuses.
+        self.add(REPO3, A, raw_doc(REPO3, A, complete=True))
+        self.pub.render()
+        index2 = json.loads((self.out / "v1/search/index.json").read_bytes())
+        self.assertEqual(index2["counts"]["verified_current"], 3)
+        self.assertEqual(index2["counts"]["pending"], 0)
+        self.assertEqual(index2["counts"]["partial"], 1)
+        self.assertEqual(index2["counts"]["repos"], 4)
+
+    def test_index_does_not_fetch_all_shards_on_empty_query(self):
+        self.add(REPO, A, raw_doc())
+        self.pub.render()
+        index = (self.out / "index.html").read_text()
+        self.assertIn("Enter at least 2 characters", index)
+        self.assertNotIn("else await loadShards(Object.keys(index.shards))", index)
+
+
+class RoleAdmissionAuthorityTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.state = State(Path(self.td.name) / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def seed_recent(self):
+        row = {
+            "provider": "huggingface",
+            "host": "huggingface.co",
+            "repo": REPO,
+            "sha": A,
+            "modified_at": TS,
+            "created_at": TS,
+            "visibility": "public",
+            "future": False,
+            "first_observed": TS,
+            "sweep_id": "s1",
+            "cursor_digest": "c1",
+            "row_identity": "r1",
+            "event_key": "e1",
+        }
+        self.state.record_discovery_page(
+            "huggingface", "recent", [row], cursor=None, complete_watermark=None,
+            sweep_id="s1", sweep_started=TS, status="completed", reason=None,
+            check_expected=False, now=TS,
+        )
+
+    def test_recent_candidates_require_authoritative_head_and_curated_are_trusted(self):
+        self.seed_recent()
+        dry = roles.role_admission(self.state, action="load", now=NOW)
+        self.assertEqual(dry["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        # Curated candidates were resolved by curated reconciliation.
+        self.state.add_candidate(
+            provider="huggingface", host="huggingface.co", repo=REPO2,
+            sha=B, source="curated", observed_at=TS, sweep_id="curated:reconcile",
+        )
+        applied = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"sha": B, "visibility": "public"},
+            modes={"observe_only": False, "admission_enabled": True, "admission_dry_run": False},
+            now=NOW,
+        )
+        self.assertEqual(applied["enqueued"], 2)
+        rows = self.state.conn.execute(
+            "SELECT repo,sha FROM queue WHERE failure IS NULL ORDER BY repo"
+        ).fetchall()
+        self.assertEqual([(r["repo"], r["sha"]) for r in rows], [(REPO, B), (REPO2, B)])
+
+
+if __name__ == "__main__":
+    unittest.main()

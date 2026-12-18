@@ -325,35 +325,42 @@ class ProvenanceTests(unittest.TestCase):
     def test_approval_bindings(self):
         self.db.record_observation(REPO, A, observed_at=TS)
         attempt = self.scan()
+        bindings = self.db.attempt_bindings(attempt)
         approval_id = self.db.record_approval(
             attempt_id=attempt,
             repo=REPO,
             sha=A,
-            raw_digest="r" * 64,
-            disclosure_digest="p" * 64,
+            raw_digest=bindings["raw_digest"],
+            disclosure_digest="c" * 64,
             reviewer="operator",
             policy_revision="policy-1",
             decision="approved",
-            action="load",
-            scope="repository",
-            coverage="partial",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
             head_generation=1,
-            spec_hash="s" * 64,
+            spec_hash=bindings["spec_hash"],
             release_policy="release-1",
         )
         self.assertGreater(approval_id, 0)
-        valid = self.db.valid_approval(REPO, A, "r" * 64, "p" * 64)
+        valid = self.db.valid_approval(
+            REPO, A, bindings["raw_digest"], "c" * 64
+        )
         self.assertEqual(valid["id"], approval_id)
-        self.assertIsNone(self.db.valid_approval(REPO, A, "r" * 64, "x" * 64))
+        self.assertIsNone(
+            self.db.valid_approval(REPO, A, bindings["raw_digest"], "x" * 64)
+        )
         self.db.record_observation(REPO, B, observed_at=TS2)
-        self.assertIsNone(self.db.valid_approval(REPO, A, "r" * 64, "p" * 64))
+        self.assertIsNone(
+            self.db.valid_approval(REPO, A, bindings["raw_digest"], "c" * 64)
+        )
         with self.assertRaises(ValueError):
             self.db.record_approval(
                 attempt_id=99999,
                 repo=REPO,
                 sha=A,
-                raw_digest="r" * 64,
-                disclosure_digest="p" * 64,
+                raw_digest=bindings["raw_digest"],
+                disclosure_digest="c" * 64,
                 reviewer="operator",
                 policy_revision="policy-1",
                 decision="approved",

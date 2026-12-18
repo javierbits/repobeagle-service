@@ -55,11 +55,15 @@ in place over a running service.
 - `/readyz`: aggregated readiness from `rb_service.health.components`:
   database access; discovery age and per-provider progress; oldest
   ready/delayed job; failed jobs and expired leases; latest observations;
-  signed generation/freshness (expiry/unsigned when required); disk reserve;
-  worker image availability; alert delivery state; separate observer status.
-  Observer transitions to `completed` at its planned end instead of staying
-  red. Empty queue reports `no_work: true` separately from `stalled`.
-  Partial evidence count is reported as a separate quality indicator.
+  discovery checkpoints and curated reconciliation; signed generation/freshness
+  (verified manifest/bundle signature, authority, expiry; unverified signatures
+  never report valid); disk reserve; worker image availability; alert delivery
+  state; separate observer status. Observer transitions to `completed` only
+  when successful coverage reaches the planned end, not merely because time
+  elapsed. Empty queue reports `no_work: true` separately from `stalled`.
+  Partial evidence count is reported as a separate quality indicator. The
+  scheduled health role writes `heartbeat.json`, records a health pass metric,
+  evaluates alerts and updates alert state; it does not merely print status.
 - Host header restriction remains on all pilot endpoints. Do not bind to all
   interfaces, expose the Docker socket or publish control paths.
 
@@ -105,6 +109,9 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 
 ## Backup, restore rehearsal and GC
 
+- Upgrades stage only from a verified git commit with a clean working tree for
+  release files, validate release IDs, wait for active service units to stop,
+  hold the writer lock, and migrate under a state-database writer fence.
 - `python3 -m ops.backup --data-dir $DATA --dest $PRIVATE_BACKUP_DIR
   --observer-dir $OBSERVER --commit <sha>` takes the writer lock, refuses if
   less than data size + 32 GiB free, snapshots SQLite databases with the
@@ -112,7 +119,11 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   vault objects/imports/spec/snapshot/import/modes (excluding SQLite files and
   WAL), seals an inventory with per-file SHA-256 and DB integrity/table counts.
   With `RB_BACKUP_SIGNING_KEY` set, the inventory gets an HMAC-SHA256 signature;
-  otherwise only a SHA-256 checksum is written. Keep credentials/keys in a
+  otherwise only a SHA-256 checksum is written. Restore requires a signed
+  inventory by default and rejects missing signatures, empty inventories and
+  missing required databases (state, publisher when present, observer when
+  included); an explicit `require_signature=False` opt-out exists only for
+  local fixture rehearsals. Keep credentials/keys in a
   separate credential system. A same-disk copy is rehearsal only; encrypt and
   transfer off-host only after RPO/RTO/retention approval.
 - `python3 -m ops.restore --backup DIR --dest NEW_EMPTY_DIR` verifies the

@@ -118,6 +118,60 @@ class HealthTests(unittest.TestCase):
         self.assertIn("image_unavailable", hold["reasons"])
 
     def test_signed_generation_observer_and_alert_state(self):
+        origin = self.root / "origin"
+        (origin / "manifests").mkdir(parents=True)
+        bundle_bytes = b"bundle"
+
+        def write_signed(expires):
+            manifest_bytes = json.dumps(
+                {
+                    "schema": "release-manifest",
+                    "expires_at": expires,
+                    "authority": "test-authority",
+                }
+            ).encode()
+            (origin / "manifests" / "abc.json").write_bytes(manifest_bytes)
+            (origin / "manifests" / "abc.sigstore.json").write_bytes(bundle_bytes)
+            pointer = {
+                "schema": "release-pointer",
+                "manifest_path": "manifests/abc.json",
+                "manifest_digest": hashlib.sha256(manifest_bytes).hexdigest(),
+                "bundle_path": "manifests/abc.sigstore.json",
+                "bundle_digest": hashlib.sha256(bundle_bytes).hexdigest(),
+                "expires_at": expires,
+                "authority": "test-authority",
+            }
+            (origin / "manifest.json").write_text(json.dumps(pointer))
+            return lambda data, bundle: data == manifest_bytes and bundle == bundle_bytes
+
+        verifier = write_signed("2026-12-17T13:00:00Z")
+        self.state.set_meta("last_poll:legacy", NOW)
+        self.state.record_observation(REPO, A, observed_at=NOW)
+        ok = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+            verifier=verifier, expected_authority="test-authority",
+        )
+        self.assertTrue(ok["components"]["signed_generation"]["ok"])
+        # Wrong verifier fails.
+        bad_verifier = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+            verifier=lambda data, bundle: False,
+            expected_authority="test-authority",
+        )
+        self.assertIn("signature_invalid", bad_verifier["reasons"])
+        # Expired generation fails.
+        verifier = write_signed("2026-12-17T11:00:00Z")
+        expired = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+            verifier=verifier, expected_authority="test-authority",
+        )
+        self.assertIn("signed_generation_expired", expired["reasons"])
+        # Unsigned catalog manifest fails when signed is required.
+        import shutil
+        shutil.rmtree(origin)
         site = self.root / "site" / "v1"
         site.mkdir(parents=True)
         manifest = {
@@ -125,40 +179,24 @@ class HealthTests(unittest.TestCase):
             "freshness": {
                 "as_of": NOW,
                 "expires_at": "2026-12-17T13:00:00Z",
-                "signed_manifest": "manifests/abc.json",
+                "signed_manifest": None,
             },
         }
-        (site / "manifest.json").write_text(json.dumps(manifest))
-        self.state.set_meta("last_poll:legacy", NOW)
-        self.state.record_observation(REPO, A, observed_at=NOW)
-        ok = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
-        )
-        self.assertTrue(ok["components"]["signed_generation"]["ok"])
-        # Unsigned or expired generations fail when signed is required.
-        manifest["freshness"]["signed_manifest"] = None
         (site / "manifest.json").write_text(json.dumps(manifest))
         unsigned = health.components(
             self.state.conn, "legacy", root=self.root, now=NOW,
             disk_reserve_gib=0, require_signed=True,
         )
         self.assertIn("unsigned_generation", unsigned["reasons"])
-        manifest["freshness"]["signed_manifest"] = "manifests/abc.json"
-        manifest["freshness"]["expires_at"] = "2026-12-17T11:00:00Z"
-        (site / "manifest.json").write_text(json.dumps(manifest))
-        expired = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
-        )
-        self.assertIn("signed_generation_expired", expired["reasons"])
-        # Observer transitions to completed at its planned end.
+        # Observer transitions to completed only with successful coverage near end.
         obs = self.root / "observations.sqlite3"
         conn = sqlite3.connect(obs)
         conn.executescript(OBSERVE_SCHEMA)
         started = int(NOW_EPOCH) - 8 * 86400
+        ends = started + 7 * 86400
         conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (started, started))
         conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,NULL,0)", (started,))
+        conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,NULL,0)", (ends - 60,))
         conn.commit()
         conn.close()
         done = health.components(
@@ -372,7 +410,7 @@ class DeployTests(unittest.TestCase):
         data.mkdir()
         (data / "spec.json").write_text('{"image":"i"}\n')
         rel1 = data / "releases" / "r1"
-        manifest = deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z")
+        manifest = deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z", allow_unverified=True)
         self.assertEqual(manifest["commit"], "abc1234")
         self.assertEqual(deploy.verify_release(rel1)["commit"], "abc1234")
         deploy.check_spec(rel1, data / "spec.json")
@@ -397,9 +435,9 @@ class DeployTests(unittest.TestCase):
         import shutil
 
         shutil.rmtree(rel1)
-        deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z")
+        deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z", allow_unverified=True)
         rel2 = data / "releases" / "r2"
-        deploy.stage_release(self.src, rel2, commit="def5678")
+        deploy.stage_release(self.src, rel2, commit="def5678", allow_unverified=True)
         (data / "app").mkdir()  # legacy app copy blocks unmanaged switch
         with self.assertRaisesRegex(ValueError, "legacy app"):
             deploy.switch_release(data, "r2")

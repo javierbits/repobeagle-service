@@ -6,7 +6,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -41,8 +43,52 @@ def _collect_files(root: Path) -> list[Path]:
     return files
 
 
+def _verify_git_commit(root: Path, files: list[Path], commit: str) -> None:
+    try:
+        inside = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        inside = None
+    if inside is None or inside.returncode != 0 or inside.stdout.strip() != "true":
+        raise ValueError("not a git checkout; cannot verify commit")
+    head = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if head.returncode != 0:
+        raise ValueError("cannot resolve git HEAD")
+    head_sha = head.stdout.strip()
+    if not (head_sha == commit or head_sha.startswith(commit)):
+        raise ValueError("commit does not match checkout HEAD")
+    paths = [str(f.relative_to(root)) for f in files]
+    dirty = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "--", *paths],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if dirty.returncode != 0:
+        raise ValueError("cannot inspect working tree")
+    if dirty.stdout.strip():
+        raise ValueError("working tree has uncommitted release files")
+
+
 def stage_release(
-    root: str | Path, dest: str | Path, *, commit: str, created_at: str | None = None
+    root: str | Path,
+    dest: str | Path,
+    *,
+    commit: str,
+    created_at: str | None = None,
+    allow_unverified: bool = False,
 ) -> dict[str, Any]:
     root = Path(root).resolve()
     dest = Path(dest)
@@ -53,6 +99,8 @@ def stage_release(
     files = _collect_files(root)
     if not files:
         raise ValueError("no release files found")
+    if not allow_unverified:
+        _verify_git_commit(root, files, commit)
     dest.mkdir(parents=True, exist_ok=True)
     manifest_files: dict[str, dict[str, Any]] = {}
     for source in files:
@@ -139,11 +187,8 @@ def check_spec(release_dir: str | Path, data_spec: str | Path) -> None:
 
 
 def _release_path(releases_root: Path, release_id: str) -> Path:
-    if (
-        not release_id
-        or "/" in release_id
-        or "\\" in release_id
-        or release_id in (".", "..")
+    if not isinstance(release_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id
     ):
         raise ValueError("invalid release id")
     return releases_root / release_id

@@ -23,14 +23,11 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def verifier_version() -> str:
-    """Pinned verifier version bound into every verification cache entry."""
+def verifier_version() -> str | None:
+    """Return the observed verifier identity, or None when it cannot be established."""
     global _VERIFIER_CACHE
     if _VERIFIER_CACHE is not None:
-        return _VERIFIER_CACHE
-    if os.environ.get("RB_VERIFIER_VERSION"):
-        _VERIFIER_CACHE = os.environ["RB_VERIFIER_VERSION"]
-        return _VERIFIER_CACHE
+        return _VERIFIER_CACHE or None
     try:
         proc = subprocess.run(
             ["cosign", "version", "--json"],
@@ -40,12 +37,13 @@ def verifier_version() -> str:
         )
         if proc.returncode == 0:
             doc = json.loads(proc.stdout.decode("utf-8"))
-            _VERIFIER_CACHE = str(doc.get("gitVersion") or doc.get("version") or "unknown")
+            value = str(doc.get("gitVersion") or doc.get("version") or "").strip()
+            _VERIFIER_CACHE = value if value and value != "unknown" else ""
         else:
-            _VERIFIER_CACHE = "unknown"
+            _VERIFIER_CACHE = ""
     except (OSError, subprocess.SubprocessError, ValueError):
-        _VERIFIER_CACHE = "unknown"
-    return _VERIFIER_CACHE
+        _VERIFIER_CACHE = ""
+    return _VERIFIER_CACHE or None
 
 
 def store(path, data):
@@ -177,12 +175,16 @@ def ingest(snapshot, vault, root, jobs=4):
         PRIMARY KEY(path,report,bundle,trust,signer,issuer,verifier_version));
     """
     )
-    cached = set(
-        db.execute(
-            "SELECT path,report,bundle FROM verification_cache WHERE trust=? "
-            "AND signer=? AND issuer=? AND verifier_version=?",
-            (trust, signer_identity, issuer, verifier),
+    cached = (
+        set(
+            db.execute(
+                "SELECT path,report,bundle FROM verification_cache WHERE trust=? "
+                "AND signer=? AND issuer=? AND verifier_version=?",
+                (trust, signer_identity, issuer, verifier),
+            )
         )
+        if verifier
+        else set()
     )
     items = {}
     for path in snapshot.rglob("*"):
@@ -261,11 +263,12 @@ def ingest(snapshot, vault, root, jobs=4):
                             "INSERT OR IGNORE INTO verified(path,repo,sha,report,bundle,trust) VALUES(?,?,?,?,?,?)",
                             (rel, e["repo"], e["sha"], e["report"], e["bundle"], trust),
                         )
-                        db.execute(
-                            "INSERT OR IGNORE INTO verification_cache(path,report,bundle,"
-                            "trust,signer,issuer,verifier_version) VALUES(?,?,?,?,?,?,?)",
-                            (rel, e["report"], e["bundle"], trust, signer_identity, issuer, verifier),
-                        )
+                        if verifier:
+                            db.execute(
+                                "INSERT OR IGNORE INTO verification_cache(path,report,bundle,"
+                                "trust,signer,issuer,verifier_version) VALUES(?,?,?,?,?,?,?)",
+                                (rel, e["report"], e["bundle"], trust, signer_identity, issuer, verifier),
+                            )
     finally:
         db.close()
     # Ambiguous legacy identities and duplicate destinations are quarantined.

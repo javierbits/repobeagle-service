@@ -118,6 +118,42 @@ class CosignSigner:
             return proc.returncode == 0
 
 
+class CosignVerifier:
+    """Pinned-key cosign verifier for release manifests and public objects."""
+
+    def __init__(self, public_key_path: str | Path):
+        self.public_key_path = Path(public_key_path)
+        if not self.public_key_path.is_file():
+            raise ValueError("missing release public key")
+        self.public_digest = hashlib.sha256(self.public_key_path.read_bytes()).hexdigest()
+        self.identity = f"key:{self.public_digest[:16]}"
+        self._env = {**os.environ, "COSIGN_PASSWORD": os.environ.get("COSIGN_PASSWORD", "")}
+
+    def verify(self, data: bytes, bundle: bytes) -> bool:
+        with tempfile.TemporaryDirectory() as td:
+            target = Path(td) / "payload.json"
+            bundle_path = Path(td) / "bundle.json"
+            target.write_bytes(data)
+            bundle_path.write_bytes(bundle)
+            proc = subprocess.run(
+                [
+                    "cosign",
+                    "verify-blob",
+                    "--key",
+                    str(self.public_key_path),
+                    "--insecure-ignore-tlog=true",
+                    "--bundle",
+                    str(bundle_path),
+                    str(target),
+                ],
+                check=False,
+                capture_output=True,
+                timeout=60,
+                env=self._env,
+            )
+            return proc.returncode == 0
+
+
 @dataclass(frozen=True)
 class ReleaseReceipt:
     release_id: str
@@ -372,22 +408,37 @@ def _approval_matches(
 ) -> dict[str, Any]:
     repo = entry["repo"]
     sha = entry["sha"]
-    approval = state.valid_approval(repo, sha, raw_digest, public_digest)
+    required = ("action", "scope", "coverage", "spec_hash", "release_policy")
+    for field in required:
+        if entry.get(field) in (None, ""):
+            raise ReleaseError("missing_approval_binding")
+    if entry.get("head_generation") is None or entry.get("attempt_id") is None:
+        raise ReleaseError("missing_approval_binding")
+    approval = state.valid_approval(
+        repo,
+        sha,
+        raw_digest,
+        public_digest,
+        attempt_id=entry.get("attempt_id"),
+        action=entry["action"],
+        spec_hash=entry["spec_hash"],
+        release_policy=entry["release_policy"],
+        head_generation=int(entry["head_generation"]),
+        scope=entry["scope"],
+        coverage=entry["coverage"],
+    )
     if approval is None:
         raise ReleaseError("missing_or_stale_approval")
-    if entry.get("action") and approval.get("action") not in (None, entry["action"]):
-        raise ReleaseError("approval_action_mismatch")
-    if entry.get("spec_hash") and approval.get("spec_hash") not in (None, entry["spec_hash"]):
-        raise ReleaseError("approval_spec_mismatch")
-    if entry.get("release_policy") and approval.get("release_policy") not in (
-        None,
-        entry["release_policy"],
-    ):
-        raise ReleaseError("approval_policy_mismatch")
-    if entry.get("head_generation") is not None and approval.get("head_generation") != entry["head_generation"]:
-        raise ReleaseError("approval_generation_mismatch")
     if approval.get("decision") != "approved":
         raise ReleaseError("approval_not_approved")
+    for field in (*required, "head_generation"):
+        expected = int(entry[field]) if field == "head_generation" else entry[field]
+        if approval.get(field) != expected:
+            raise ReleaseError("approval_binding_mismatch")
+    if approval.get("raw_digest") != raw_digest:
+        raise ReleaseError("approval_raw_digest_mismatch")
+    if approval.get("disclosure_digest") != public_digest:
+        raise ReleaseError("approval_disclosure_digest_mismatch")
     return approval
 
 
@@ -657,6 +708,7 @@ def publish_withdrawal(
     )
     if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
         raise ReleaseError("pointer_cas_failed")
+    state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
     state.invalidate_assessments(repo, f"withdrawn:{reason}")
     receipt = ReleaseReceipt(
         release_id=manifest_digest,

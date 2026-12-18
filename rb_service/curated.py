@@ -139,6 +139,19 @@ def reconcile_curated(
                 observed_at=now,
                 visibility="public",
             )
+            host_name, _, _ = identity(repo)
+            from .sources import HOSTS
+
+            state.add_candidate(
+                provider=HOSTS[host_name],
+                host=host_name,
+                repo=repo,
+                sha=sha,
+                source="curated",
+                visibility="public",
+                observed_at=now,
+                sweep_id="curated:reconcile",
+            )
             counts["observed"] += 1
             counts["transitioned"] += int(bool(result.get("transitioned")))
         next_due = (now_dt + timedelta(seconds=interval_seconds)).strftime(

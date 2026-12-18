@@ -7,6 +7,7 @@ into a clean path without WAL sidecars and use the prior service revision.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import shutil
 import sqlite3
@@ -20,6 +21,7 @@ from .db import (
     SCHEMA,
     _split_sql,
     apply_admission_schema,
+    apply_operations_schema,
     apply_provenance_schema,
     repository_id,
     schema_version,
@@ -46,6 +48,21 @@ LEGACY_REBUILD = (
  DROP TABLE old_queue;
  """
 )
+
+
+def _statements(script: str) -> list[str]:
+    out: list[str] = []
+    buf = ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            text = buf.strip()
+            if text:
+                out.append(text)
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out
 
 
 def _table_count(conn: sqlite3.Connection, table: str) -> int:
@@ -268,6 +285,12 @@ def _restore_backup(path: Path, backup: Path) -> None:
 
 def migrate(path, apply=False):
     path = Path(path).resolve(strict=True)
+    lock_handle = open(str(path) + ".lock", "a+")
+    try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_handle.close()
+        raise RuntimeError("active service writers hold the state lock") from exc
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     try:
@@ -296,15 +319,20 @@ def migrate(path, apply=False):
             dest.close()
         conn.execute("PRAGMA foreign_keys=OFF")
         try:
+            conn.execute("BEGIN IMMEDIATE")
             if version == 0:
-                conn.executescript(LEGACY_REBUILD)
-            else:
-                conn.execute("BEGIN IMMEDIATE")
+                for statement in _statements(LEGACY_REBUILD):
+                    upper = statement.strip().rstrip(";").strip().upper()
+                    if upper in ("BEGIN IMMEDIATE", "BEGIN", "COMMIT"):
+                        continue
+                    conn.execute(statement)
             if version < 2:
                 apply_provenance_schema(conn)
                 _backfill_v2(conn)
             if version < 3:
                 apply_admission_schema(conn)
+            if version < 4:
+                apply_operations_schema(conn)
             conn.commit()
             after = {
                 t: _table_count(conn, t) for t in ("queue", "repos", "scans")
@@ -348,6 +376,10 @@ def migrate(path, apply=False):
             conn.close()
         except sqlite3.Error:
             pass
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 if __name__ == "__main__":

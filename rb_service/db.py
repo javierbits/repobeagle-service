@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import random
+import re
 import sqlite3
 import threading
 from datetime import UTC, datetime, timedelta
@@ -14,7 +16,7 @@ from typing import Any
 from . import specs
 from .sources import HOSTS, identity, revision
 
-LATEST_SCHEMA_VERSION = 3
+LATEST_SCHEMA_VERSION = 4
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -397,6 +399,27 @@ def apply_admission_schema(conn: sqlite3.Connection) -> None:
     )
 
 
+V4_ALTER = [
+    ("discovery_candidates", "source", "TEXT NOT NULL DEFAULT 'recent'"),
+    ("discovery_candidates", "deferred_until", "TEXT"),
+    ("discovery_checkpoints", "last_modified", "TEXT"),
+    ("approvals", "reason", "TEXT"),
+]
+
+
+def apply_operations_schema(conn: sqlite3.Connection) -> None:
+    """Add v4 columns for provenance, deferred work and restart-safe ordering."""
+    for table, column, ddl in V4_ALTER:
+        cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+    conn.execute(
+        "INSERT INTO meta(key,value) VALUES('schema_version',?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        ("4",),
+    )
+
+
 def _split_sql(script: str) -> list[str]:
     """Split simple DDL statements (no triggers in PROVENANCE_TABLES)."""
     return [part.strip() for part in script.split(";") if part.strip()]
@@ -408,6 +431,10 @@ class State:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._lock_handle = None
+        if str(self.path) != ":memory:":
+            self._lock_handle = open(str(self.path) + ".lock", "a+")
+            fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_SH)
         self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         with self._lock:
@@ -418,9 +445,14 @@ class State:
                 self.conn.executescript(SCHEMA)
                 apply_provenance_schema(self.conn)
                 apply_admission_schema(self.conn)
+                apply_operations_schema(self.conn)
                 self.conn.commit()
             elif version != LATEST_SCHEMA_VERSION:
                 self.conn.close()
+                if self._lock_handle is not None:
+                    fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+                    self._lock_handle.close()
+                    self._lock_handle = None
                 raise RuntimeError(
                     "Run python -m rb_service.migrate DATABASE --apply before opening "
                     f"state at schema version {version}"
@@ -429,11 +461,21 @@ class State:
                 violations = self.conn.execute("PRAGMA foreign_key_check").fetchall()
                 if violations:
                     self.conn.close()
+                    if self._lock_handle is not None:
+                        fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+                        self._lock_handle.close()
+                        self._lock_handle = None
                     raise RuntimeError("foreign key violation in state database")
 
     def close(self) -> None:
         with self._lock:
             self.conn.close()
+            if self._lock_handle is not None:
+                try:
+                    fcntl.flock(self._lock_handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self._lock_handle.close()
+                    self._lock_handle = None
 
     # -- meta -------------------------------------------------------------
     def get_meta(self, key: str, default: str | None = None) -> str | None:
@@ -582,111 +624,146 @@ class State:
         identity(repo)
         revision(sha)
         now = observed_at or utcnow()
-        with self._lock, self.conn:
-            rep = self._ensure_repository_locked(
-                repo,
-                visibility=visibility,
-                provider_id=provider_id,
-                now=now,
-            )
-            rid = rep["id"]
-            current_generation = int(rep["head_generation"] or 0)
-            if expected_generation is not None and current_generation != expected_generation:
-                return {
-                    "applied": False,
-                    "repo_id": rid,
-                    "previous_sha": rep["latest_observed_sha"],
-                    "observed_sha": sha,
-                    "head_generation": current_generation,
-                    "transitioned": False,
-                }
-            previous = rep["latest_observed_sha"]
-            transitioned = previous != sha
-            generation = current_generation
-            if transitioned:
-                generation += 1
-                self.conn.execute(
-                    "UPDATE repositories SET latest_observed_sha=?, head_generation=?, "
-                    "visibility=?, updated_at=?, next_due=COALESCE(?, next_due) WHERE id=?",
-                    (sha, generation, visibility, now, next_due, rid),
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if expected_generation is not None:
+                    existing = self.conn.execute(
+                        "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
+                        "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
+                        "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+                        (repo, repo),
+                    ).fetchone()
+                    if existing is None or provider_id:
+                        if existing is None and provider_id:
+                            existing = self.conn.execute(
+                                "SELECT * FROM repositories WHERE provider=? AND host=? "
+                                "AND provider_id=?",
+                                (
+                                    HOSTS[identity(repo)[0]],
+                                    identity(repo)[0],
+                                    provider_id,
+                                ),
+                            ).fetchone()
+                    if existing is None or int(existing["head_generation"] or 0) != int(
+                        expected_generation
+                    ):
+                        self.conn.rollback()
+                        return {
+                            "applied": False,
+                            "repo_id": existing["id"] if existing is not None else None,
+                            "previous_sha": existing["latest_observed_sha"]
+                            if existing is not None
+                            else None,
+                            "observed_sha": sha,
+                            "head_generation": int(existing["head_generation"] or 0)
+                            if existing is not None
+                            else None,
+                            "transitioned": False,
+                        }
+                rep = self._ensure_repository_locked(
+                    repo,
+                    visibility=visibility,
+                    provider_id=provider_id,
+                    now=now,
                 )
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO head_events(repo_id,from_sha,to_sha,observed_at,"
-                    "source,confidence,event_key) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        rid,
-                        previous,
-                        sha,
-                        now,
-                        source,
-                        "confirmed",
-                        f"{rid}:{generation}:{sha}",
-                    ),
-                )
-                self._outbox_locked(
-                    f"head:{rid}:{generation}:{sha}",
-                    "head_observed",
-                    {
-                        "repo_id": rid,
-                        "repo": repo,
-                        "from_sha": previous,
-                        "to_sha": sha,
-                        "generation": generation,
-                        "source": source,
-                        "visibility": visibility,
-                        "observed_at": now,
-                    },
-                    now,
-                )
-                invalidated = self.conn.execute(
-                    "UPDATE current_assessments SET state='pending', reason='head_changed', "
-                    "head_generation=?, updated_at=? WHERE repo_id=?",
-                    (generation, now, rid),
-                )
-                if invalidated.rowcount:
+                rid = rep["id"]
+                current_generation = int(rep["head_generation"] or 0)
+                previous = rep["latest_observed_sha"]
+                transitioned = previous != sha
+                generation = current_generation
+                if transitioned:
+                    generation += 1
+                    self.conn.execute(
+                        "UPDATE repositories SET latest_observed_sha=?, head_generation=?, "
+                        "visibility=?, updated_at=?, next_due=COALESCE(?, next_due) WHERE id=?",
+                        (sha, generation, visibility, now, next_due, rid),
+                    )
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO head_events(repo_id,from_sha,to_sha,observed_at,"
+                        "source,confidence,event_key) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            rid,
+                            previous,
+                            sha,
+                            now,
+                            source,
+                            "confirmed",
+                            f"{rid}:{generation}:{sha}",
+                        ),
+                    )
                     self._outbox_locked(
-                        f"invalidate:{rid}:{generation}:{sha}",
-                        "assessment_invalidated",
+                        f"head:{rid}:{generation}:{sha}",
+                        "head_observed",
                         {
                             "repo_id": rid,
                             "repo": repo,
-                            "sha": sha,
+                            "from_sha": previous,
+                            "to_sha": sha,
                             "generation": generation,
-                            "reason": "head_changed",
+                            "source": source,
+                            "visibility": visibility,
                             "observed_at": now,
                         },
                         now,
                     )
-            else:
+                    invalidated = self.conn.execute(
+                        "UPDATE current_assessments SET state='pending', reason='head_changed', "
+                        "head_generation=?, updated_at=? WHERE repo_id=?",
+                        (generation, now, rid),
+                    )
+                    if invalidated.rowcount:
+                        self._outbox_locked(
+                            f"invalidate:{rid}:{generation}:{sha}",
+                            "assessment_invalidated",
+                            {
+                                "repo_id": rid,
+                                "repo": repo,
+                                "sha": sha,
+                                "generation": generation,
+                                "reason": "head_changed",
+                                "observed_at": now,
+                            },
+                            now,
+                        )
+                    if previous:
+                        self._revoke_approvals_locked(
+                            rid, "head_changed", now, sha=previous
+                        )
+                else:
+                    self.conn.execute(
+                        "UPDATE repositories SET visibility=?, updated_at=?, "
+                        "next_due=COALESCE(?, next_due) WHERE id=?",
+                        (visibility, now, next_due, rid),
+                    )
+                # Legacy table kept in sync for existing publisher/poller paths.
                 self.conn.execute(
-                    "UPDATE repositories SET visibility=?, updated_at=?, "
-                    "next_due=COALESCE(?, next_due) WHERE id=?",
-                    (visibility, now, next_due, rid),
+                    "INSERT INTO repos(repo, last_seen_sha, last_modified, first_seen, updated_at) "
+                    "VALUES(?, ?, ?, ?, ?) "
+                    "ON CONFLICT(repo) DO UPDATE SET last_seen_sha = excluded.last_seen_sha, "
+                    "last_modified = excluded.last_modified, updated_at = excluded.updated_at",
+                    (repo, sha, last_modified, now, now),
                 )
-            # Legacy table kept in sync for existing publisher/poller paths.
-            self.conn.execute(
-                "INSERT INTO repos(repo, last_seen_sha, last_modified, first_seen, updated_at) "
-                "VALUES(?, ?, ?, ?, ?) "
-                "ON CONFLICT(repo) DO UPDATE SET last_seen_sha = excluded.last_seen_sha, "
-                "last_modified = excluded.last_modified, updated_at = excluded.updated_at",
-                (repo, sha, last_modified, now, now),
-            )
-            self.conn.execute(
-                "INSERT INTO revisions(repo_id,sha,first_observed,last_observed,"
-                "provider_timestamp,availability) VALUES(?,?,?,?,?,?) "
-                "ON CONFLICT(repo_id,sha) DO UPDATE SET last_observed=excluded.last_observed, "
-                "provider_timestamp=COALESCE(excluded.provider_timestamp, provider_timestamp), "
-                "availability=excluded.availability",
-                (rid, sha, now, now, last_modified, "observed"),
-            )
-            return {
-                "applied": True,
-                "repo_id": rid,
-                "previous_sha": previous,
-                "observed_sha": sha,
-                "head_generation": generation,
-                "transitioned": transitioned,
-            }
+                self.conn.execute(
+                    "INSERT INTO revisions(repo_id,sha,first_observed,last_observed,"
+                    "provider_timestamp,availability) VALUES(?,?,?,?,?,?) "
+                    "ON CONFLICT(repo_id,sha) DO UPDATE SET last_observed=excluded.last_observed, "
+                    "provider_timestamp=COALESCE(excluded.provider_timestamp, provider_timestamp), "
+                    "availability=excluded.availability",
+                    (rid, sha, now, now, last_modified, "observed"),
+                )
+                self.conn.commit()
+                return {
+                    "applied": True,
+                    "repo_id": rid,
+                    "previous_sha": previous,
+                    "observed_sha": sha,
+                    "head_generation": generation,
+                    "transitioned": transitioned,
+                }
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def upsert_repo(self, repo: str, sha: str, last_modified: str | None) -> None:
         self.record_observation(repo, sha, last_modified, source="upsert")
@@ -713,6 +790,9 @@ class State:
                     "UPDATE current_assessments SET state='withdrawn', reason=?, updated_at=? "
                     "WHERE repo_id=?",
                     (f"visibility:{visibility}", now, rid),
+                )
+                self._revoke_approvals_locked(
+                    rid, f"visibility:{visibility}", now
                 )
                 self._outbox_locked(
                     f"visibility:{rid}:{visibility}:{now}",
@@ -889,6 +969,67 @@ class State:
             )
         return fid
 
+    def attempt_bindings(self, attempt_id: int) -> dict[str, Any]:
+        """Derive immutable approval bindings from a stored attempt."""
+        with self._lock:
+            scan = self.conn.execute(
+                "SELECT * FROM scans WHERE id=?", (int(attempt_id),)
+            ).fetchone()
+            if scan is None:
+                raise ValueError("unknown attempt")
+            if scan["status"] != "completed":
+                raise ValueError("attempt is not eligible")
+            if not scan["report_digest"]:
+                raise ValueError("attempt has no report digest")
+            if not scan["action"]:
+                raise ValueError("attempt has no action")
+            scope = "repository"
+            if scan["spec_json"]:
+                try:
+                    spec_doc = json.loads(scan["spec_json"])
+                    if isinstance(spec_doc, dict) and isinstance(
+                        spec_doc.get("selection"), str
+                    ):
+                        scope = spec_doc["selection"]
+                except ValueError:
+                    pass
+            try:
+                missing = json.loads(scan["missing_checks"] or "[]")
+            except ValueError:
+                missing = []
+            coverage = json.dumps(
+                {
+                    "complete": bool(scan["complete"]),
+                    "tools_ok": bool(scan["tools_ok"]),
+                    "missing_checks": missing,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            rep = self._resolve_repository_row(scan["repo"])
+            return {
+                "repo": scan["repo"],
+                "repo_id": rep["id"] if rep else None,
+                "sha": scan["sha"],
+                "action": scan["action"],
+                "spec_hash": scan["spec"],
+                "scope": scope,
+                "coverage": coverage,
+                "raw_digest": scan["report_digest"],
+                "outcome": scan["outcome"],
+                "head_generation": int(rep["head_generation"] or 0) if rep else None,
+                "visibility": rep["visibility"] if rep else None,
+                "latest_observed_sha": rep["latest_observed_sha"] if rep else None,
+            }
+
+    def _resolve_repository_row(self, repo: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
+            "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
+            "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+            (repo, repo),
+        ).fetchone()
+
     def select_assessment(
         self,
         repo: str,
@@ -905,9 +1046,12 @@ class State:
     ) -> bool:
         """Conditionally select an attempt only if it is still the current head."""
         now = utcnow()
+        identity(repo)
         with self._lock, self.conn:
             rep = self._ensure_repository_locked(repo, now=now)
             rid = rep["id"]
+            if rep["visibility"] != "public":
+                return False
             if int(rep["head_generation"] or 0) != int(head_generation):
                 return False
             scan = self.conn.execute(
@@ -917,6 +1061,17 @@ class State:
                 return False
             if rep["latest_observed_sha"] != scan["sha"]:
                 return False
+            if scan["status"] != "completed":
+                return False
+            if scan["action"] != action or scan["spec"] != spec:
+                return False
+            if scan["outcome"] == "ALLOW":
+                try:
+                    missing = json.loads(scan["missing_checks"] or "[]")
+                except ValueError:
+                    return False
+                if not scan["complete"] or not scan["tools_ok"] or missing:
+                    return False
             self.conn.execute(
                 "INSERT INTO current_assessments(repo_id,action,policy_family,desired_spec,"
                 "head_generation,chosen_evidence_id,release_id,expiry,state,reason,updated_at) "
@@ -984,6 +1139,12 @@ class State:
                 "WHERE repo_id=?",
                 (reason, now, rid),
             )
+            self._outbox_locked(
+                f"withdrawal:{rid}:{reason}:{now}",
+                "withdrawal_published",
+                {"repo_id": rid, "repo": repo, "reason": reason, "observed_at": now},
+                now,
+            )
             return int(cur.rowcount)
 
     def record_approval(
@@ -992,7 +1153,7 @@ class State:
         attempt_id: int,
         repo: str,
         sha: str,
-        raw_digest: str,
+        raw_digest: str | None = None,
         disclosure_digest: str,
         reviewer: str,
         policy_revision: str,
@@ -1003,48 +1164,143 @@ class State:
         head_generation: int | None = None,
         spec_hash: str | None = None,
         release_policy: str | None = None,
+        reason: str | None = None,
     ) -> int:
         identity(repo)
         revision(sha)
+        if decision not in ("approved", "rejected", "revoked"):
+            raise ValueError("invalid approval decision")
+        if not reviewer or not policy_revision:
+            raise ValueError("reviewer and policy revision are required")
+        if not isinstance(disclosure_digest, str) or not re.fullmatch(
+            r"[0-9a-f]{64}", disclosure_digest
+        ):
+            raise ValueError("valid disclosure digest is required")
+        if not release_policy:
+            raise ValueError("release policy is required")
+        for field, value in (
+            ("raw_digest", raw_digest),
+            ("action", action),
+            ("scope", scope),
+            ("coverage", coverage),
+            ("head_generation", head_generation),
+            ("spec_hash", spec_hash),
+        ):
+            if value in (None, ""):
+                raise ValueError(f"{field} binding is required")
         now = utcnow()
         with self._lock, self.conn:
+            bindings = self.attempt_bindings(attempt_id)
+            if bindings["repo"] != repo or bindings["sha"] != sha:
+                raise ValueError("attempt repository or revision mismatch")
+            if raw_digest != bindings["raw_digest"]:
+                raise ValueError("raw digest does not match attempt")
+            if action != bindings["action"]:
+                raise ValueError("action does not match attempt")
+            if spec_hash != bindings["spec_hash"]:
+                raise ValueError("specification does not match attempt")
+            if scope != bindings["scope"]:
+                raise ValueError("scope does not match attempt")
+            if coverage != bindings["coverage"]:
+                raise ValueError("coverage does not match attempt")
             rep = self._ensure_repository_locked(repo, now=now)
-            rid = rep["id"]
-            scan = self.conn.execute(
-                "SELECT * FROM scans WHERE id=? AND repo=? AND sha=?",
-                (int(attempt_id), repo, sha),
-            ).fetchone()
-            if scan is None:
-                raise ValueError("unknown attempt for approval")
-            gen = (
-                int(head_generation)
-                if head_generation is not None
-                else int(rep["head_generation"] or 0)
-            )
+            if rep["latest_observed_sha"] != sha:
+                raise ValueError("attempt is not the current observed head")
+            if rep["visibility"] != "public":
+                raise ValueError("repository is not public")
+            current_generation = int(rep["head_generation"] or 0)
+            if int(head_generation) != current_generation:
+                raise ValueError("head generation mismatch")
             cur = self.conn.execute(
                 "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
                 "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
-                "reviewer,policy_revision,decision,reviewed_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "reviewer,policy_revision,decision,reviewed_at,reason) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     int(attempt_id),
-                    rid,
+                    rep["id"],
                     sha,
-                    action,
-                    scope,
-                    coverage,
-                    gen,
-                    spec_hash,
-                    raw_digest,
+                    bindings["action"],
+                    bindings["scope"],
+                    bindings["coverage"],
+                    current_generation,
+                    bindings["spec_hash"],
+                    bindings["raw_digest"],
                     disclosure_digest,
                     release_policy,
                     reviewer,
                     policy_revision,
                     decision,
                     now,
+                    reason,
                 ),
             )
             return int(cur.lastrowid)
+
+    def _revoke_approvals_locked(
+        self,
+        repo_id: str,
+        reason: str,
+        now: str,
+        *,
+        sha: str | None = None,
+        reviewer: str = "system",
+    ) -> int:
+        query = (
+            "SELECT * FROM approvals WHERE repo_id=? AND decision='approved'"
+        )
+        args: list[Any] = [repo_id]
+        if sha is not None:
+            query += " AND sha=?"
+            args.append(sha)
+        rows = self.conn.execute(query + " ORDER BY id", args).fetchall()
+        for row in rows:
+            self.conn.execute(
+                "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
+                "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
+                "reviewer,policy_revision,decision,reviewed_at,reason) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    row["attempt_id"],
+                    row["repo_id"],
+                    row["sha"],
+                    row["action"],
+                    row["scope"],
+                    row["coverage"],
+                    row["head_generation"],
+                    row["spec_hash"],
+                    row["raw_digest"],
+                    row["disclosure_digest"],
+                    row["release_policy"],
+                    reviewer,
+                    row["policy_revision"],
+                    "revoked",
+                    now,
+                    reason,
+                ),
+            )
+        return len(rows)
+
+    def revoke_approvals(
+        self, repo: str, sha: str, reason: str, *, reviewer: str = "withdrawal"
+    ) -> int:
+        """Persist revocation rows superseding prior approvals for this revision."""
+        rid = self.resolve_repository_id(repo)
+        if not rid:
+            return 0
+        now = utcnow()
+        with self._lock, self.conn:
+            count = self._revoke_approvals_locked(
+                rid, reason, now, sha=sha, reviewer=reviewer
+            )
+            if count:
+                self._outbox_locked(
+                    f"approval-revoked:{rid}:{sha}:{now}",
+                    "approval_revoked",
+                    {"repo_id": rid, "repo": repo, "sha": sha, "reason": reason},
+                    now,
+                )
+            return count
 
     def valid_approval(
         self,
@@ -1052,6 +1308,14 @@ class State:
         sha: str,
         raw_digest: str,
         disclosure_digest: str | None = None,
+        *,
+        attempt_id: int | None = None,
+        action: str | None = None,
+        spec_hash: str | None = None,
+        release_policy: str | None = None,
+        head_generation: int | None = None,
+        scope: str | None = None,
+        coverage: str | None = None,
     ) -> dict[str, Any] | None:
         rid = self.resolve_repository_id(repo)
         if not rid:
@@ -1067,17 +1331,41 @@ class State:
             ):
                 return None
             query = (
-                "SELECT * FROM approvals WHERE repo_id=? AND sha=? AND raw_digest=? "
-                "AND decision='approved' AND head_generation=?"
+                "SELECT * FROM approvals WHERE repo_id=? AND sha=? AND raw_digest=?"
             )
-            args: list[Any] = [rid, sha, raw_digest, int(rep["head_generation"] or 0)]
+            args: list[Any] = [rid, sha, raw_digest]
             if disclosure_digest is not None:
                 query += " AND disclosure_digest=?"
                 args.append(disclosure_digest)
+            if attempt_id is not None:
+                query += " AND attempt_id=?"
+                args.append(int(attempt_id))
+            if action is not None:
+                query += " AND action=?"
+                args.append(action)
+            if spec_hash is not None:
+                query += " AND spec_hash=?"
+                args.append(spec_hash)
+            if release_policy is not None:
+                query += " AND release_policy=?"
+                args.append(release_policy)
+            if scope is not None:
+                query += " AND scope=?"
+                args.append(scope)
+            if coverage is not None:
+                query += " AND coverage=?"
+                args.append(coverage)
+            if head_generation is not None:
+                query += " AND head_generation=?"
+                args.append(int(head_generation))
             row = self.conn.execute(
                 query + " ORDER BY id DESC LIMIT 1", args
             ).fetchone()
-            return dict(row) if row else None
+            if row is None or row["decision"] != "approved":
+                return None
+            if int(row["head_generation"] or 0) != int(rep["head_generation"] or 0):
+                return None
+            return dict(row)
 
     # -- queue ------------------------------------------------------------
     def enqueue(
@@ -1353,44 +1641,66 @@ class State:
         observed_at: str | None,
         event_key: str | None = None,
         now: str | None = None,
+        _in_transaction: bool = False,
     ) -> dict[str, Any]:
         identity(repo)
         revision(sha)
         now = now or utcnow()
-        with self._lock, self.conn:
+
+        def apply() -> dict[str, Any]:
             rep = self._ensure_repository_locked(repo, now=now)
-            cur = self.conn.execute(
-                "INSERT OR IGNORE INTO admission_decisions(repo_id,repo,sha,spec,action,"
-                "decision,reason,priority,earliest_eligible,estimated_cost,provider,"
-                "observed_at,created_at,event_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    rep["id"],
-                    repo,
-                    sha,
-                    spec,
-                    action,
-                    decision,
-                    reason,
-                    int(priority),
-                    earliest_eligible,
-                    estimated_cost,
-                    provider,
-                    observed_at,
-                    now,
-                    event_key,
-                ),
-            )
-            decision_id = (
-                int(cur.lastrowid)
-                if cur.rowcount
-                else self.conn.execute(
-                    "SELECT id FROM admission_decisions WHERE event_key=?", (event_key,)
-                ).fetchone()["id"]
+            existing = (
+                self.conn.execute(
+                    "SELECT * FROM admission_decisions WHERE event_key=?",
+                    (event_key,),
+                ).fetchone()
                 if event_key
                 else None
             )
+            previous_decision = existing["decision"] if existing is not None else None
+            if existing is None:
+                cur = self.conn.execute(
+                    "INSERT INTO admission_decisions(repo_id,repo,sha,spec,action,"
+                    "decision,reason,priority,earliest_eligible,estimated_cost,provider,"
+                    "observed_at,created_at,event_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        rep["id"],
+                        repo,
+                        sha,
+                        spec,
+                        action,
+                        decision,
+                        reason,
+                        int(priority),
+                        earliest_eligible,
+                        estimated_cost,
+                        provider,
+                        observed_at,
+                        now,
+                        event_key,
+                    ),
+                )
+                decision_id = int(cur.lastrowid)
+                changed = True
+            else:
+                decision_id = int(existing["id"])
+                changed = previous_decision != decision
+                if changed or existing["reason"] != reason or existing["earliest_eligible"] != earliest_eligible:
+                    self.conn.execute(
+                        "UPDATE admission_decisions SET decision=?,reason=?,priority=?,"
+                        "earliest_eligible=?,estimated_cost=?,observed_at=? WHERE id=?",
+                        (
+                            decision,
+                            reason,
+                            int(priority),
+                            earliest_eligible,
+                            estimated_cost,
+                            observed_at,
+                            decision_id,
+                        ),
+                    )
             enqueued = False
-            if decision in ("enqueue", "repair") and cur.rowcount:
+            if decision in ("enqueue", "repair") and changed:
                 generation = int(rep["head_generation"] or 0)
                 inserted = self.conn.execute(
                     "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
@@ -1425,6 +1735,11 @@ class State:
                     )
             return {"decision_id": decision_id, "enqueued": enqueued}
 
+        if _in_transaction:
+            return apply()
+        with self._lock, self.conn:
+            return apply()
+
     def admission_decisions(self, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
@@ -1458,6 +1773,7 @@ class State:
         expected_sweep_id: Any = None,
         check_expected: bool = False,
         now: str | None = None,
+        last_modified: str | None = None,
     ) -> bool:
         now = now or utcnow()
         with self._lock, self.conn:
@@ -1474,6 +1790,7 @@ class State:
                 expected_sweep_id=expected_sweep_id,
                 check_expected=check_expected,
                 now=now,
+                last_modified=last_modified,
             )
 
     def _save_checkpoint_locked(
@@ -1491,28 +1808,52 @@ class State:
         expected_sweep_id: Any,
         check_expected: bool,
         now: str,
+        last_modified: str | None = None,
     ) -> bool:
-        existing = self.conn.execute(
-            "SELECT * FROM discovery_checkpoints WHERE provider=? AND stream=?",
-            (provider, stream),
-        ).fetchone()
         if check_expected:
-            if existing is None:
-                if expected_cursor is not None or expected_sweep_id is not None:
-                    return False
-            else:
-                if existing["cursor"] != expected_cursor:
-                    return False
-                if existing["sweep_id"] != expected_sweep_id:
-                    return False
-        if existing is None:
-            self.conn.execute(
-                "INSERT INTO discovery_checkpoints(provider,stream,cursor,"
-                "complete_watermark,sweep_id,sweep_started,status,reason,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?)",
+            if expected_cursor is None and expected_sweep_id is None:
+                cur = self.conn.execute(
+                    "UPDATE discovery_checkpoints SET cursor=?,complete_watermark=?,"
+                    "sweep_id=?,sweep_started=?,status=?,reason=?,updated_at=?,last_modified=? "
+                    "WHERE provider=? AND stream=? AND cursor IS NULL AND sweep_id IS NULL",
+                    (
+                        cursor,
+                        complete_watermark,
+                        sweep_id,
+                        sweep_started,
+                        status,
+                        reason,
+                        now,
+                        last_modified,
+                        provider,
+                        stream,
+                    ),
+                )
+                if cur.rowcount:
+                    return True
+                cur = self.conn.execute(
+                    "INSERT OR IGNORE INTO discovery_checkpoints(provider,stream,cursor,"
+                    "complete_watermark,sweep_id,sweep_started,status,reason,updated_at,last_modified) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        provider,
+                        stream,
+                        cursor,
+                        complete_watermark,
+                        sweep_id,
+                        sweep_started,
+                        status,
+                        reason,
+                        now,
+                        last_modified,
+                    ),
+                )
+                return cur.rowcount > 0
+            cur = self.conn.execute(
+                "UPDATE discovery_checkpoints SET cursor=?,complete_watermark=?,sweep_id=?,"
+                "sweep_started=?,status=?,reason=?,updated_at=?,last_modified=? "
+                "WHERE provider=? AND stream=? AND cursor IS ? AND sweep_id IS ?",
                 (
-                    provider,
-                    stream,
                     cursor,
                     complete_watermark,
                     sweep_id,
@@ -1520,25 +1861,35 @@ class State:
                     status,
                     reason,
                     now,
-                ),
-            )
-        else:
-            self.conn.execute(
-                "UPDATE discovery_checkpoints SET cursor=?, complete_watermark=?, "
-                "sweep_id=?, sweep_started=?, status=?, reason=?, updated_at=? "
-                "WHERE provider=? AND stream=?",
-                (
-                    cursor,
-                    complete_watermark,
-                    sweep_id,
-                    sweep_started,
-                    status,
-                    reason,
-                    now,
+                    last_modified,
                     provider,
                     stream,
+                    expected_cursor,
+                    expected_sweep_id,
                 ),
             )
+            return cur.rowcount > 0
+        self.conn.execute(
+            "INSERT INTO discovery_checkpoints(provider,stream,cursor,complete_watermark,"
+            "sweep_id,sweep_started,status,reason,updated_at,last_modified) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(provider,stream) DO UPDATE SET "
+            "cursor=excluded.cursor,complete_watermark=excluded.complete_watermark,"
+            "sweep_id=excluded.sweep_id,sweep_started=excluded.sweep_started,"
+            "status=excluded.status,reason=excluded.reason,updated_at=excluded.updated_at,"
+            "last_modified=excluded.last_modified",
+            (
+                provider,
+                stream,
+                cursor,
+                complete_watermark,
+                sweep_id,
+                sweep_started,
+                status,
+                reason,
+                now,
+                last_modified,
+            ),
+        )
         return True
 
     def record_discovery_page(
@@ -1557,6 +1908,7 @@ class State:
         expected_sweep_id: Any = None,
         check_expected: bool = False,
         now: str | None = None,
+        last_modified: str | None = None,
     ) -> dict[str, Any]:
         """Persist one page's candidates and checkpoint in one transaction."""
         now = now or utcnow()
@@ -1574,6 +1926,7 @@ class State:
                 expected_sweep_id=expected_sweep_id,
                 check_expected=check_expected,
                 now=now,
+                last_modified=last_modified,
             )
             if not saved:
                 return {"saved": False, "inserted": 0, "inserted_candidates": 0}
@@ -1583,8 +1936,8 @@ class State:
                 cur = self.conn.execute(
                     "INSERT OR IGNORE INTO discovery_candidates(provider,host,repo,sha,"
                     "modified_at,created_at,visibility,future,first_observed,sweep_id,"
-                    "cursor_digest,row_identity,event_key,state) "
-                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "cursor_digest,row_identity,event_key,state,source) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         row["provider"],
                         row["host"],
@@ -1600,6 +1953,7 @@ class State:
                         row["row_identity"],
                         row["event_key"],
                         row.get("state", "candidate"),
+                        row.get("source", "recent"),
                     ),
                 )
                 if cur.rowcount > 0:
@@ -1617,17 +1971,82 @@ class State:
     ) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM discovery_candidates WHERE state=? ORDER BY id LIMIT ?",
+                "SELECT * FROM discovery_candidates WHERE state=? "
+                "ORDER BY CASE WHEN source='curated' THEN 0 ELSE 1 END, id LIMIT ?",
                 (state, int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def mark_candidate_state(self, candidate_id: int, state: str) -> None:
+    def list_admission_candidates(
+        self, *, now: str | None = None, limit: int = 100
+    ) -> list[dict[str, Any]]:
+        now = now or utcnow()
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM discovery_candidates WHERE state='candidate' "
+                "OR (state='deferred' AND (deferred_until IS NULL OR deferred_until<=?)) "
+                "ORDER BY CASE WHEN source='curated' THEN 0 ELSE 1 END, "
+                "CASE WHEN state='deferred' THEN 0 ELSE 1 END, id LIMIT ?",
+                (now, int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def mark_candidate_state(
+        self, candidate_id: int, state: str, *, deferred_until: str | None = None
+    ) -> None:
         with self._lock, self.conn:
             self.conn.execute(
-                "UPDATE discovery_candidates SET state=? WHERE id=?",
-                (state, int(candidate_id)),
+                "UPDATE discovery_candidates SET state=?,deferred_until=? WHERE id=?",
+                (state, deferred_until, int(candidate_id)),
             )
+
+    def add_candidate(
+        self,
+        *,
+        provider: str,
+        host: str,
+        repo: str,
+        sha: str,
+        source: str,
+        visibility: str = "public",
+        observed_at: str | None = None,
+        sweep_id: str | None = None,
+        event_key: str | None = None,
+    ) -> int:
+        identity(repo)
+        revision(sha)
+        now = observed_at or utcnow()
+        sweep_id = sweep_id or f"curated:{source}"
+        row_identity = hashlib.sha256(
+            f"{repo}\x00{sha}\x00{source}\x00{now}".encode("utf-8")
+        ).hexdigest()[:32]
+        event_key = event_key or hashlib.sha256(
+            f"{provider}\x00{repo}\x00{sha}\x00{sweep_id}\x00{now}\x00{row_identity}".encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO discovery_candidates(provider,host,repo,sha,"
+                "modified_at,created_at,visibility,future,first_observed,sweep_id,"
+                "cursor_digest,row_identity,event_key,state,source) "
+                "VALUES(?,?,?,?,NULL,NULL,?,0,?,?,?,?,?,?,?)",
+                (
+                    provider,
+                    host,
+                    repo,
+                    sha,
+                    visibility,
+                    now,
+                    sweep_id,
+                    "curated",
+                    row_identity,
+                    event_key,
+                    "candidate",
+                    source,
+                ),
+            )
+            return int(cur.lastrowid) if cur.rowcount else 0
 
     def apply_curated_import(
         self,
