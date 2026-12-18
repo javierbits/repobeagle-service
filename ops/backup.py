@@ -66,6 +66,7 @@ def backup(
     observer_dir: Path | None = None,
     source_commit: str | None = None,
     now: str | None = None,
+    reserve_gib: int = 32,
 ) -> dict:
     data_dir = data_dir.resolve()
     dest = dest.resolve()
@@ -84,7 +85,7 @@ def backup(
     try:
         need = usage(data_dir) if data_dir.is_dir() else 0
         free = shutil.disk_usage(dest).free
-        if free < need + 32 * GIB:
+        if free < need + max(0, int(reserve_gib)) * GIB:
             raise RuntimeError("insufficient space for backup and reserve")
         out = Path(tempfile.mkdtemp(prefix="repobeagle-backup-", dir=dest))
         databases = {}
@@ -161,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--observer-dir", type=Path)
     parser.add_argument("--commit")
     parser.add_argument("--now")
+    parser.add_argument("--reserve-gib", type=int, default=32)
     args = parser.parse_args(argv)
     print(
         json.dumps(
@@ -170,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                 observer_dir=args.observer_dir,
                 source_commit=args.commit,
                 now=args.now,
+                reserve_gib=args.reserve_gib,
             ),
             sort_keys=True,
             indent=2,
