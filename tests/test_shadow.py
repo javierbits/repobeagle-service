@@ -663,6 +663,84 @@ class ShadowTests(unittest.TestCase):
         )
         self.assertFalse(inflated_result["ready"])
         self.assertIn("refresh_coverage", inflated_result["blockers"])
+        low_unique = json.loads(json.dumps(report))
+        low_unique["post_refresh"]["unique"] = 1
+        low_unique["summary"]["post_refresh_unique"] = 1
+        low_unique_result = shadow.evaluate_release_gates(
+            low_unique, evidence, now="2026-12-17T12:00:00Z"
+        )
+        self.assertFalse(low_unique_result["ready"])
+        self.assertIn("refresh_coverage", low_unique_result["blockers"])
+        float_unique = json.loads(json.dumps(report))
+        float_unique["post_refresh"]["unique"] = 3.0
+        self.assertFalse(
+            shadow.evaluate_release_gates(float_unique, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        missing_unique = json.loads(json.dumps(report))
+        missing_unique["post_refresh"].pop("unique")
+        self.assertFalse(
+            shadow.evaluate_release_gates(missing_unique, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        false_parse = json.loads(json.dumps(report))
+        false_parse["post_refresh"]["parse_errors"] = False
+        self.assertFalse(
+            shadow.evaluate_release_gates(false_parse, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        string_candidate = json.loads(json.dumps(report))
+        string_candidate["summary"]["candidate_reports"] = "3"
+        string_candidate_result = shadow.evaluate_release_gates(
+            string_candidate, evidence, now="2026-12-17T12:00:00Z"
+        )
+        self.assertFalse(string_candidate_result["ready"])
+        bad_list_id = json.loads(json.dumps(report))
+        bad_list_id["discrepancies"] = [
+            {
+                "id": [],
+                "status": "resolved",
+                "owner": "operator",
+                "resolution": "reviewed",
+            }
+        ]
+        bad_list_id["summary"]["discrepancies"] = 1
+        bad_list_id["summary"]["open_discrepancies"] = 0
+        self.assertFalse(
+            shadow.evaluate_release_gates(bad_list_id, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        contradictory_mapping = json.loads(json.dumps(report))
+        contradictory_mapping["discrepancies"] = [
+            {
+                "id": "0123456789ab",
+                "status": "resolved",
+                "owner": "operator",
+                "resolution": "reviewed",
+            }
+        ]
+        contradictory_mapping["summary"]["discrepancies"] = 1
+        contradictory_mapping["summary"]["open_discrepancies"] = 0
+        contradictory_evidence = json.loads(json.dumps(evidence))
+        contradictory_evidence["resolutions"] = {
+            "0123456789ab": {
+                "id": "ffffffffffff",
+                "status": "resolved",
+                "owner": "operator",
+                "resolution": "reviewed",
+            }
+        }
+        self.assertFalse(
+            shadow.evaluate_release_gates(
+                contradictory_mapping,
+                contradictory_evidence,
+                now="2026-12-17T12:00:00Z",
+            )["ready"]
+        )
         open_discrepancy = json.loads(json.dumps(report))
         open_discrepancy["discrepancies"] = [
             {
@@ -982,6 +1060,38 @@ class ShadowTests(unittest.TestCase):
             {item["kind"] for item in two["discrepancies"]},
         )
         self.assertFalse(shadow.go_no_go(two, self._all_evidence())["ready"])
+        # Exact execute match must be reserved before considering the
+        # download assessment's fallback or mismatch diagnostics.
+        candidate3 = self.root / "conflict-cand-execute"
+        execute_candidate = report(repo=REPO, sha=A, outcome="BLOCK", risk="RED")
+        execute_candidate["action"] = "execute"
+        execute_candidate["decision"]["action"] = "execute"
+        execute_candidate["meta"]["action"] = "execute"
+        write_report(
+            candidate3,
+            f"evidence/owner/model/{A}/execute.json",
+            execute_candidate,
+        )
+        manifest3 = self._generated_manifest(candidate3)
+        comp = shadow.compare_generations(
+            post_two,
+            candidate3,
+            post_refresh_dir=post_two,
+            generated_manifest=manifest3,
+        )
+        self.assertEqual(comp["summary"]["matched_generated_in_refresh"], 1)
+        comp_kinds = {item["kind"] for item in comp["discrepancies"]}
+        self.assertNotIn("post_refresh_action_mismatch", comp_kinds)
+        self.assertNotIn("post_refresh_outcome_mismatch", comp_kinds)
+        self.assertNotIn("post_refresh_risk_mismatch", comp_kinds)
+        self.assertIn("post_refresh_unaccounted", comp_kinds)
+        self.assertTrue(
+            any(
+                item["kind"] == "post_refresh_unaccounted" and item["action"] == "download"
+                for item in comp["discrepancies"]
+            )
+        )
+        self.assertFalse(shadow.go_no_go(comp, self._all_evidence())["ready"])
 
     def test_copied_history_does_not_satisfy_generated_coverage(self):
         baseline = self.root / "copied-base"

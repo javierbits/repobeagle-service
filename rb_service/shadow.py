@@ -749,8 +749,57 @@ def compare_generations(
                 (report["provider"], report["repository"], report["sha"]), []
             ).append((ckey, report))
     reconciled_generated_keys: set[tuple[str, str, str, str]] = set()
+
+    def reconcile_post(
+        old: dict[str, Any], new: dict[str, Any], new_key: tuple[str, str, str, str]
+    ):
+        conflict = False
+        old_action = old.get("action") or "advisory"
+        new_action = new.get("action") or "advisory"
+        if old_action != new_action:
+            add(
+                "post_refresh_action_mismatch",
+                new_key,
+                post_refresh_action=old.get("action"),
+                candidate_action=new.get("action"),
+            )
+            conflict = True
+        if old.get("outcome") is not None and new.get("outcome") != old.get("outcome"):
+            add(
+                "post_refresh_outcome_mismatch",
+                new_key,
+                post_refresh_outcome=old.get("outcome"),
+                candidate_outcome=new.get("outcome"),
+            )
+            conflict = True
+        if old.get("risk") != new.get("risk"):
+            add(
+                "post_refresh_risk_mismatch",
+                new_key,
+                post_refresh_risk=old.get("risk"),
+                candidate_risk=new.get("risk"),
+            )
+            conflict = True
+        if (
+            old.get("tool_gaps") != new.get("tool_gaps")
+            or old.get("complete") != new.get("complete")
+            or old.get("missing_checks") != new.get("missing_checks")
+        ):
+            add(
+                "post_refresh_coverage_difference",
+                new_key,
+                post_refresh_gaps=old.get("tool_gaps"),
+                candidate_gaps=new.get("tool_gaps"),
+                post_refresh_complete=old.get("complete"),
+                candidate_complete=new.get("complete"),
+            )
+            conflict = True
+        if not conflict:
+            reconciled_generated_keys.add(new_key)
+
     for pkey, olds in sorted(post_refresh_by_sha.items()):
         unused = list(candidate_generated_by_sha.get(pkey, []))
+        remaining: list[tuple[dict[str, Any], tuple[str, str, str, str]]] = []
         for old in sorted(
             olds,
             key=lambda item: (
@@ -760,67 +809,25 @@ def compare_generations(
             ),
         ):
             old_key = (pkey[0], pkey[1], pkey[2], old.get("action") or "advisory")
-            chosen = None
-            for index, (ckey, creport) in enumerate(unused):
-                if ckey == old_key:
-                    chosen = (index, ckey, creport)
-                    break
-            if chosen is None and old.get("action") == "advisory" and len(unused) == 1:
-                chosen = (0, unused[0][0], unused[0][1])
-            if chosen is None and len(unused) == 1:
-                chosen = (0, unused[0][0], unused[0][1])
-            if chosen is None:
+            exact_index = next(
+                (index for index, (ckey, _report) in enumerate(unused) if ckey == old_key),
+                None,
+            )
+            if exact_index is None:
+                remaining.append((old, old_key))
+                continue
+            new_key, new = unused.pop(exact_index)
+            reconcile_post(old, new, new_key)
+        for old, old_key in remaining:
+            if len(unused) != 1:
                 add(
                     "post_refresh_unaccounted",
                     old_key,
                     post_refresh_path=old.get("path"),
                 )
                 continue
-            index, new_key, new = chosen
-            unused.pop(index)
-            conflict = False
-            if old.get("action") not in (None, "advisory") and new.get("action") != old.get(
-                "action"
-            ):
-                add(
-                    "post_refresh_action_mismatch",
-                    new_key,
-                    post_refresh_action=old.get("action"),
-                    candidate_action=new.get("action"),
-                )
-                conflict = True
-            if old.get("outcome") is not None and new.get("outcome") != old.get("outcome"):
-                add(
-                    "post_refresh_outcome_mismatch",
-                    new_key,
-                    post_refresh_outcome=old.get("outcome"),
-                    candidate_outcome=new.get("outcome"),
-                )
-                conflict = True
-            if old.get("risk") != new.get("risk"):
-                add(
-                    "post_refresh_risk_mismatch",
-                    new_key,
-                    post_refresh_risk=old.get("risk"),
-                    candidate_risk=new.get("risk"),
-                )
-                conflict = True
-            if (
-                old.get("tool_gaps") != new.get("tool_gaps")
-                or old.get("complete") != new.get("complete")
-                or old.get("missing_checks") != new.get("missing_checks")
-            ):
-                add(
-                    "post_refresh_coverage_difference",
-                    new_key,
-                    post_refresh_gaps=old.get("tool_gaps"),
-                    candidate_gaps=new.get("tool_gaps"),
-                    post_refresh_complete=old.get("complete"),
-                    candidate_complete=new.get("complete"),
-                )
-                conflict = True
-            if not conflict:
-                reconciled_generated_keys.add(new_key)
+            new_key, new = unused.pop(0)
+            reconcile_post(old, new, new_key)
         for ckey, creport in unused:
             add(
                 "post_refresh_unaccounted",
@@ -1377,6 +1384,7 @@ def go_no_go(
     candidate_imported = summary.get("candidate_imported")
     candidate_unknown = summary.get("candidate_unknown")
     candidate_unique = summary.get("candidate_unique")
+    candidate_reports = summary.get("candidate_reports")
     generated_manifest_attempts = summary.get("generated_manifest_attempts")
     post_refresh_reports = summary.get("post_refresh_reports")
     post_refresh_unique = summary.get("post_refresh_unique")
@@ -1407,6 +1415,7 @@ def go_no_go(
             candidate_imported,
             candidate_unknown,
             candidate_unique,
+            candidate_reports,
             generated_manifest_attempts,
             post_refresh_reports,
             post_refresh_unique,
@@ -1445,11 +1454,12 @@ def go_no_go(
                 and per_provider_consistent
                 and generated_in_refresh <= generated_matched
                 and generated_in_refresh <= post_refresh_reports
+                and generated_in_refresh <= post_refresh_unique
                 and generated_matched <= candidate_generated
                 and candidate_generated <= generated_manifest_attempts
                 and candidate_generated + candidate_imported + candidate_unknown == candidate_unique
                 and candidate_unique > 0
-                and candidate_unique <= summary.get("candidate_reports", 0)
+                and candidate_unique <= candidate_reports
                 and generated_manifest_attempts > 0
                 and generated_manifest_attempts >= generated_matched
                 and post_refresh_unique > 0
@@ -1715,28 +1725,31 @@ def validate_evidence(
         errors.append("report has no post_refresh inventory")
     else:
         reports_count = post_refresh.get("reports")
-        if (
-            not isinstance(reports_count, int)
-            or isinstance(reports_count, bool)
-            or reports_count <= 0
-        ):
+        reports_valid = (
+            isinstance(reports_count, int)
+            and not isinstance(reports_count, bool)
+            and reports_count > 0
+        )
+        if not reports_valid:
             errors.append("post_refresh inventory is empty or invalid")
-        if post_refresh.get("parse_errors") != 0:
+        parse_errors = post_refresh.get("parse_errors")
+        if not isinstance(parse_errors, int) or isinstance(parse_errors, bool) or parse_errors != 0:
             errors.append("post_refresh inventory has parse errors")
-        if (
-            summary.get("post_refresh_reports") is not None
-            and summary.get("post_refresh_reports") != reports_count
-        ):
+        unique_count = post_refresh.get("unique")
+        unique_valid = (
+            isinstance(unique_count, int)
+            and not isinstance(unique_count, bool)
+            and unique_count > 0
+        )
+        if not unique_valid:
+            errors.append("post_refresh inventory unique is missing or invalid")
+        elif reports_valid and unique_count > reports_count:
+            errors.append("post_refresh unique exceeds reports")
+        if summary.get("post_refresh_reports") != reports_count:
             errors.append("summary post_refresh_reports does not match report")
-        if summary.get("post_refresh_parse_errors") is not None and summary.get(
-            "post_refresh_parse_errors"
-        ) != post_refresh.get("parse_errors"):
+        if summary.get("post_refresh_parse_errors") != parse_errors:
             errors.append("summary post_refresh_parse_errors does not match report")
-        if (
-            post_refresh.get("unique") is not None
-            and summary.get("post_refresh_unique") is not None
-            and summary.get("post_refresh_unique") != post_refresh.get("unique")
-        ):
+        if summary.get("post_refresh_unique") != unique_count:
             errors.append("summary post_refresh_unique does not match report")
     candidate_info = report.get("candidate")
     if isinstance(candidate_info, dict):
@@ -1752,6 +1765,10 @@ def validate_evidence(
             and summary.get("candidate_unique") != candidate_info.get("unique")
         ):
             errors.append("summary candidate_unique does not match report")
+
+    def valid_discrepancy_id(value: Any) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{12}", value) is not None
+
     discrepancies_info = report.get("discrepancies")
     if not isinstance(discrepancies_info, list):
         errors.append("report discrepancies must be a list")
@@ -1763,8 +1780,8 @@ def validate_evidence(
                 errors.append("invalid discrepancy entry")
                 continue
             rid = item.get("id")
-            if not isinstance(rid, str) or not rid.strip():
-                errors.append("discrepancy missing id")
+            if not valid_discrepancy_id(rid):
+                errors.append("invalid or missing discrepancy id")
             elif rid in seen_ids:
                 errors.append("duplicate discrepancy id: " + rid)
             else:
@@ -1892,10 +1909,19 @@ def validate_evidence(
                 if not isinstance(entry, dict):
                     errors.append(f"invalid resolution at index {index}")
                     continue
-                rid = key if is_mapping else entry.get("id")
-                if not isinstance(rid, str) or not rid.strip():
-                    errors.append(f"resolution missing id at index {index}")
-                    continue
+                if is_mapping:
+                    if not valid_discrepancy_id(key):
+                        errors.append(f"invalid resolution id at index {index}")
+                        continue
+                    rid = key
+                    if "id" in entry and entry.get("id") != rid:
+                        errors.append(f"resolution embedded id does not match key: {rid}")
+                        continue
+                else:
+                    rid = entry.get("id")
+                    if not valid_discrepancy_id(rid):
+                        errors.append(f"invalid resolution id at index {index}")
+                        continue
                 if rid in resolution_map:
                     errors.append(f"duplicate resolution id: {rid}")
                     continue
@@ -1910,13 +1936,15 @@ def validate_evidence(
                 discrepancy_ids = {
                     d.get("id")
                     for d in report_discrepancies
-                    if isinstance(d, dict) and isinstance(d.get("id"), str)
+                    if isinstance(d, dict) and valid_discrepancy_id(d.get("id"))
                 }
                 for discrepancy in report_discrepancies:
                     if not isinstance(discrepancy, dict):
                         continue
                     if discrepancy.get("status") == "resolved":
                         rid = discrepancy.get("id")
+                        if not valid_discrepancy_id(rid):
+                            continue
                         if rid not in resolution_map:
                             errors.append(f"resolved discrepancy missing resolution: {rid}")
                         else:
@@ -1930,7 +1958,9 @@ def validate_evidence(
                 resolved_ids = {
                     d.get("id")
                     for d in report_discrepancies
-                    if isinstance(d, dict) and d.get("status") == "resolved"
+                    if isinstance(d, dict)
+                    and d.get("status") == "resolved"
+                    and valid_discrepancy_id(d.get("id"))
                 }
                 for rid in resolution_map:
                     if rid not in discrepancy_ids:
