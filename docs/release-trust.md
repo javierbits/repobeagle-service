@@ -1,0 +1,107 @@
+# Signed history, disclosure and release trust boundary (PR F)
+
+## Historical archive (`archive.py`)
+
+- Import remains idempotent and never rewrites original report or bundle
+  bytes. Every input file is accounted for in `manifest.accounting`
+  (`files`, `reports`, `verified`, `quarantined`, `orphans`, `excluded`,
+  `unaccounted` must be empty).
+- Quarantine entries carry machine-readable `reasons`:
+  `missing_bundle`, `case_conflict`, `ambiguous_identity`,
+  `unexpected_binary`, `invalid_report`, `provenance_mismatch`,
+  `signature_failed`, `invalid_bundle`, `path_traversal`, `orphan_bundle`,
+  `orphan_report`.
+- Verification cache keys bind **path, report digest, bundle digest, trust
+  root digest, signer identity, issuer and verifier version**. Changing any
+  binding re-verifies. The pinned signer remains
+  `https://github.com/javierbits/repobeagle/.github/workflows/index.yml@refs/heads/main`
+  with issuer `https://token.actions.githubusercontent.com`.
+- Symlinks are rejected; traversal, case-conflicting report paths, ambiguous
+  legacy aliases (for example Hugging Face `owner/model` and GitHub
+  `owner@github.com/model`) and duplicate destinations are quarantined rather
+  than silently merged.
+- An interrupted import leaves no verification cache success; retry resumes
+  and verifies normally.
+
+## Public disclosure projection (`disclosure.py`)
+
+- `project_report` produces a versioned `public-assessment` (schema v1)
+  allowlist: provenance, provider/host/repository, observed SHA/time, action,
+  outcome, risk/verdict, numeric counts, allowlisted finding fields, coverage
+  summary and fixed limitations. Unknown fields are dropped.
+- `sensitive_field_scan` detects forbidden field names (`token`, `password`,
+  `secret`, `api_key`, `authorization`, `private_key`, `cookie`, `session`,
+  `credential`, …) and secret patterns (GitHub/HF/AWS/OpenAI-style tokens,
+  private key blocks, bearer tokens) without echoing secret values. Findings
+  are de-duplicated by location and kind.
+- Public strings strip control characters, replace absolute home paths with
+  `<path>`, redact secret patterns and are length-bounded.
+- `disclosure_check` returns the exact deterministic public bytes, their
+  digest, the raw digest, issue locations and whether redaction occurred. The
+  public derivative always records `provenance.derivative_of_raw_digest`.
+- `verify_disclosure(raw, public_bytes)` confirms exact projection match and
+  that the public bytes contain no sensitive issues. Approval binds both the
+  raw digest and public digest; a changed byte set requires its own signed
+  derivative. `Publisher.approve` refuses raw reports with sensitive fields.
+
+## Signed release generations (`release.py`)
+
+- `build_manifest` creates a deterministic canonical manifest with schema,
+  generation, parent digest, issued/expires times, freshness policy, snapshot
+  ID, UI version, authority, writer fencing token, immutable object digest
+  pairs (path, public digest, raw report digest, bundle digest), shard
+  digests, withdrawals and optional recovery reference.
+- `verify_manifest` requires a valid signature, matching authority and writer
+  fencing token, valid freshness/expiry, well-formed objects/shards, monotonic
+  generation (`previous + 1`), matching parent digest, and rejects rollback or
+  freeze. A designated recovery may publish a **new forward-moving** generation
+  whose `recovery.references_digest` points at old verified content; it cannot
+  reuse an old generation or freeze.
+- `CosignSigner` uses an explicit key pair and pins the public key identity
+  (`key:<sha256 prefix>`). Keyless OIDC verification remains a separate
+  identity path; no wildcard owner or workflow trust is added here.
+- `publish_release` requires valid, current approval bindings, signs public
+  bytes, verifies from the destination, builds/signs/verifies the manifest,
+  rechecks approvals and heads immediately before selection, then performs a
+  compare-and-swap pointer update. Any failure before the pointer leaves the
+  previous generation serving. Retries are idempotent because immutable object
+  writes verify existing bytes.
+- `publish_withdrawal` publishes a signed forward generation removing the
+  revoked repo/SHA from current objects, records the withdrawal with a
+  reference to the prior manifest digest, updates the pointer, invalidates the
+  assessment and records an outbox event.
+- `origin.LocalOrigin` provides the provider-neutral operations needed later
+  for object storage/CDN: immutable put with read-back verification, get,
+  metadata, audit listing, atomic generation pointer CAS and operator rollback.
+
+## Production identity coordination (CLI #206)
+
+Two candidate signing identities:
+
+| Option | Pros | Constraints |
+| --- | --- | --- |
+| Release-only GitHub OIDC workflow | Short-lived keyless identity, no long-lived key | Requires CLI verifier support for the new workflow/ref identity, dual-read release before use, and strict ref/environment protection |
+| Dedicated managed key | Offline verifiable with pinned public key, simple rotation | Key custody, rotation, revocation and signing-service isolation required |
+
+Required before any production publication:
+
+1. Record issuer, exact identity/key constraints, trust roots, revocation and
+   rotation plan, transparency-log policy and offline verification behavior.
+2. Release dual-read support for the old historical identity and the approved
+   new identity in the CLI before signing anything under the new identity.
+3. Test wrong identity, tampered bytes, substituted bundle, expired evidence,
+   mix-and-match revisions and replay. No wildcard owner or workflow trust.
+4. Keep signing secrets out of workers and out of any component that processes
+   target content; accept only a minimal validated immutable envelope.
+
+Current status: local cosign key pairs are for rehearsal only and do not
+establish production trust. No production signing material is used and no
+domain or origin has been switched.
+
+## Rollback
+
+Stop the publisher before changing anything. The previous signed generation
+and pointer remain on the origin; `LocalOrigin.rollback` restores a retained
+verified manifest. If trust is in doubt, publish a signed withdrawal/outage
+generation and invalidate mutable caches. Preserve queue and immutable
+evidence for diagnosis.

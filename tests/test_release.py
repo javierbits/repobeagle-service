@@ -1,0 +1,739 @@
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from rb_service import archive, disclosure, origin, release
+from rb_service.db import State
+from rb_service.origin import LocalOrigin
+from rb_service.release import (
+    CosignSigner,
+    ReleaseError,
+    build_manifest,
+    publish_release,
+    publish_withdrawal,
+    verify_manifest,
+)
+from rb_service.sources import target
+
+REPO = "owner/model"
+REPO2 = "owner/other"
+A = "a" * 40
+B = "b" * 40
+TS = "2026-12-17T10:00:00Z"
+NOW = 1797501900.0  # 2026-12-17T10:05:00Z
+AUTHORITY = "repobeagle-release-test"
+TOKEN = "writer-token-1"
+
+
+def raw_report(*, repo=REPO, sha=A, findings=None, action="load"):
+    return {
+        "schema": "report",
+        "schema_version": 2,
+        "version": "9.9.9",
+        "verdict": "YELLOW",
+        "risk": "YELLOW",
+        "action": action,
+        "counts": {"critical": 0, "high": 0, "medium": 1, "low": 0},
+        "findings": findings
+        if findings is not None
+        else [
+            {
+                "rule": "secret-rule",
+                "severity": "medium",
+                "title": "test",
+                "file": "model.py",
+                "line": 3,
+                "message": "found something",
+            }
+        ],
+        "meta": {
+            "target": target(repo),
+            "commit": sha,
+            "scanned_at": TS,
+            "complete": True,
+            "ruleset": "r",
+            "ruleset_version": "1.0.0",
+            "profile": "balanced",
+            "pii_redacted": True,
+            "tools": {"agent": {"ok": True}},
+            "action": action,
+            "outcome": "REVIEW",
+        },
+        "decision": {
+            "schema": "decision",
+            "schema_version": 1,
+            "action": action,
+            "outcome": "REVIEW",
+            "missing_checks": [],
+        },
+    }
+
+
+class DisclosureTests(unittest.TestCase):
+    def test_projection_allowlist_redaction_and_provenance(self):
+        raw = raw_report(
+            findings=[
+                {
+                    "rule": "r",
+                    "severity": "high",
+                    "title": "token leak",
+                    "file": "/home/alice/secret.py",
+                    "line": 7,
+                    "message": "token ghp_" + "a" * 24,
+                    "unexpected": "drop me",
+                }
+            ]
+        )
+        raw["meta"]["token"] = "hf_" + "b" * 24
+        raw_bytes = json.dumps(raw).encode()
+        issues = disclosure.sensitive_field_scan(raw_bytes)
+        kinds = {i["kind"] for i in issues}
+        self.assertIn("sensitive_field", kinds)
+        self.assertIn("secret_pattern", kinds)
+        self.assertTrue(all("ghp_" not in json.dumps(i) and "hf_" not in json.dumps(i) for i in issues))
+        check = disclosure.disclosure_check(raw_bytes)
+        self.assertFalse(check["ok"])
+        public = json.loads(check["public_bytes"])
+        self.assertEqual(public["schema"], "public-assessment")
+        self.assertEqual(public["schema_version"], 1)
+        self.assertEqual(public["provenance"]["derivative_of_raw_digest"], hashlib.sha256(raw_bytes).hexdigest())
+        self.assertTrue(public["provenance"]["redacted"])
+        self.assertEqual(public["provider"], "huggingface")
+        self.assertEqual(public["repository"], REPO)
+        text = check["public_bytes"].decode()
+        self.assertNotIn("ghp_", text)
+        self.assertNotIn("hf_", text)
+        self.assertNotIn("/home/alice", text)
+        self.assertNotIn("drop me", text)
+        self.assertNotIn('"token"', text)
+        self.assertEqual(public["findings"][0]["file"], "<path>")
+        self.assertIn("cannot establish", " ".join(public["limitations"]))
+        self.assertEqual(check["public_issues"], [])
+        verified = disclosure.verify_disclosure(raw_bytes, check["public_bytes"])
+        self.assertTrue(verified["ok"])
+        tampered = check["public_bytes"].replace(b"medium", b"high", 1)
+        self.assertFalse(disclosure.verify_disclosure(raw_bytes, tampered)["ok"])
+        # Clean raw report has no issues.
+        clean = json.dumps(raw_report()).encode()
+        self.assertEqual(disclosure.sensitive_field_scan(clean), [])
+        self.assertTrue(disclosure.disclosure_check(clean)["ok"])
+
+
+class OriginTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+
+    def test_immutable_put_cas_pointer_listing_and_rollback(self):
+        origin = LocalOrigin(self.root)
+        digest = origin.put("objects/a.json", b"one")
+        self.assertEqual(origin.put("objects/a.json", b"one"), digest)
+        with self.assertRaises(ValueError):
+            origin.put("objects/a.json", b"two")
+        self.assertEqual(origin.get("objects/a.json"), b"one")
+        self.assertEqual(origin.metadata("objects/a.json")["size"], 3)
+        with self.assertRaises(ValueError):
+            origin.put("../escape", b"x")
+        self.assertIsNone(origin.pointer())
+        self.assertTrue(origin.atomic_pointer(b"gen1", None))
+        self.assertFalse(origin.atomic_pointer(b"gen2", None))
+        self.assertTrue(origin.atomic_pointer(b"gen2", hashlib.sha256(b"gen1").hexdigest()))
+        self.assertEqual(origin.pointer(), b"gen2")
+        listing = origin.audit_listing()
+        self.assertEqual({r["path"] for r in listing}, {"objects/a.json", "manifest.json"})
+        origin.rollback(b"gen1")
+        self.assertEqual(origin.pointer(), b"gen1")
+
+
+@unittest.skipUnless(shutil.which("cosign"), "requires local cosign")
+class ReleaseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.keydir = tempfile.TemporaryDirectory()
+        env = {**os.environ, "COSIGN_PASSWORD": ""}
+        subprocess.run(
+            ["cosign", "generate-key-pair"],
+            cwd=cls.keydir.name,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        cls.key = Path(cls.keydir.name) / "cosign.key"
+        cls.pub = Path(cls.keydir.name) / "cosign.pub"
+        # Second key pair for wrong-identity checks.
+        cls.keydir2 = tempfile.TemporaryDirectory()
+        subprocess.run(
+            ["cosign", "generate-key-pair"],
+            cwd=cls.keydir2.name,
+            check=True,
+            capture_output=True,
+            env=env,
+        )
+        cls.wrong_pub = Path(cls.keydir2.name) / "cosign.pub"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.keydir.cleanup()
+        cls.keydir2.cleanup()
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
+        self.origin = LocalOrigin(self.root / "origin")
+        self.signer = CosignSigner(self.key, self.pub)
+        self.verifier = self.signer
+
+    def approve_entry(self, *, repo=REPO, sha=A, raw_bytes=None, action="load", head_generation=1):
+        raw_bytes = raw_bytes or json.dumps(raw_report(repo=repo, sha=sha, action=action)).encode()
+        check = disclosure.disclosure_check(raw_bytes)
+        self.state.record_observation(repo, sha, observed_at=TS)
+        attempt = self.state.record_scan(
+            repo=repo,
+            sha=sha,
+            scanned_at=TS,
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "scanned_sha": sha,
+                "report_digest": check["raw_digest"],
+                "action": action,
+                "outcome": "REVIEW",
+            },
+            verdict="YELLOW",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/x.json",
+        )
+        self.state.record_approval(
+            attempt_id=attempt,
+            repo=repo,
+            sha=sha,
+            raw_digest=check["raw_digest"],
+            disclosure_digest=check["public_digest"],
+            reviewer="reviewer",
+            policy_revision="policy-1",
+            decision="approved",
+            action=action,
+            scope="repository",
+            coverage="complete",
+            head_generation=head_generation,
+            spec_hash="s" * 64,
+            release_policy="release-1",
+        )
+        return {
+            "attempt_id": attempt,
+            "repo": repo,
+            "sha": sha,
+            "action": action,
+            "head_generation": head_generation,
+            "scope": "repository",
+            "coverage": "complete",
+            "spec_hash": "s" * 64,
+            "release_policy": "release-1",
+            "raw_bytes": raw_bytes,
+            "disclosure_digest": check["public_digest"],
+            "raw_digest": check["raw_digest"],
+            "reviewer": "reviewer",
+            "policy_revision": "policy-1",
+        }
+
+    def publish(self, entries, **kwargs):
+        return publish_release(
+            self.state,
+            self.origin,
+            self.signer,
+            self.verifier,
+            authority=AUTHORITY,
+            fencing_token=TOKEN,
+            entries=entries,
+            now=NOW,
+            **kwargs,
+        )
+
+    def test_publish_verify_incremental_and_seeded_secret_derivative(self):
+        raw = raw_report(
+            findings=[
+                {
+                    "rule": "r",
+                    "severity": "high",
+                    "message": "token ghp_" + "a" * 24,
+                }
+            ]
+        )
+        entry = self.approve_entry(raw_bytes=json.dumps(raw).encode())
+        receipt = self.publish([entry])
+        self.assertEqual(receipt["generation"], 1)
+        self.assertEqual(receipt["parent_digest"], None)
+        self.assertEqual(receipt["status"], "published")
+        pointer = json.loads(self.origin.pointer())
+        self.assertEqual(pointer["manifest_digest"], receipt["manifest_digest"])
+        manifest_bytes = self.origin.get(pointer["manifest_path"])
+        bundle = self.origin.get(pointer["bundle_path"])
+        verified = verify_manifest(
+            manifest_bytes,
+            bundle,
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(verified["generation"], 1)
+        self.assertEqual(len(verified["objects"]), 1)
+        obj = verified["objects"][0]
+        self.assertTrue(obj["derivative"])
+        self.assertEqual(obj["report_digest"], entry["raw_digest"])
+        public_bytes = self.origin.get(obj["path"])
+        self.assertNotIn(b"ghp_", public_bytes)
+        self.assertTrue(
+            self.verifier.verify(public_bytes, self.origin.get(obj["bundle_path"]))
+        )
+        # A second repo increments generation and carries the previous object.
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        receipt2 = self.publish(
+            [entry2], expected_previous_digest=self.origin.pointer_digest()
+        )
+        self.assertEqual(receipt2["generation"], 2)
+        self.assertEqual(receipt2["parent_digest"], receipt["manifest_digest"])
+        pointer2 = json.loads(self.origin.pointer())
+        manifest2 = verify_manifest(
+            self.origin.get(pointer2["manifest_path"]),
+            self.origin.get(pointer2["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            previous_manifest=manifest_bytes,
+            previous_digest=receipt["manifest_digest"],
+            now=NOW,
+        )
+        self.assertEqual(len(manifest2["objects"]), 2)
+        # Audit receipt stored.
+        self.assertTrue(
+            self.origin.exists(f"releases/2/{receipt2['manifest_digest']}.json")
+        )
+
+    def test_manifest_verification_tamper_identity_expiry_rollback_and_recovery(self):
+        manifest = build_manifest(
+            generation=1,
+            parent_digest=None,
+            issued_at="2026-12-17T10:00:00Z",
+            expires_at="2026-12-17T11:00:00Z",
+            freshness_policy={"max_age_seconds": 3600},
+            snapshot_id="s1",
+            ui_version="1",
+            authority=AUTHORITY,
+            writer_fencing_token=TOKEN,
+            objects=[
+                {
+                    "path": "evidence/x.json",
+                    "digest": "1" * 64,
+                    "bundle_path": "evidence/x.sigstore.json",
+                    "bundle_digest": "2" * 64,
+                }
+            ],
+        )
+        bundle = self.signer.sign(manifest)
+        doc = verify_manifest(
+            manifest,
+            bundle,
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(doc["manifest_digest"], hashlib.sha256(manifest).hexdigest())
+        # Tamper, wrong verifier, wrong authority/token, expired, substituted bundle.
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                manifest + b" ",
+                bundle,
+                self.verifier,
+                expected_authority=AUTHORITY,
+                expected_fencing_token=TOKEN,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "invalid_signature")
+        wrong = CosignSigner(self.key, self.wrong_pub)
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                manifest,
+                bundle,
+                wrong,
+                expected_authority=AUTHORITY,
+                expected_fencing_token=TOKEN,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "invalid_signature")
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                manifest,
+                bundle,
+                self.verifier,
+                expected_authority="other-authority",
+                expected_fencing_token=TOKEN,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "authority_mismatch")
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                manifest,
+                bundle,
+                self.verifier,
+                expected_authority=AUTHORITY,
+                expected_fencing_token="wrong-token",
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "fencing_token_mismatch")
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                manifest,
+                bundle,
+                self.verifier,
+                expected_authority=AUTHORITY,
+                expected_fencing_token=TOKEN,
+                now=NOW + 7200,
+            )
+        self.assertEqual(ctx.exception.code, "expired")
+        # Rollback / freeze rejected; recovery must move forward referencing old content.
+        next_manifest = build_manifest(
+            generation=2,
+            parent_digest=hashlib.sha256(manifest).hexdigest(),
+            issued_at="2026-12-17T10:05:00Z",
+            expires_at="2026-12-17T11:05:00Z",
+            freshness_policy={"max_age_seconds": 3600},
+            snapshot_id="s2",
+            ui_version="1",
+            authority=AUTHORITY,
+            writer_fencing_token=TOKEN,
+            objects=[],
+        )
+        next_bundle = self.signer.sign(next_manifest)
+        verify_manifest(
+            next_manifest,
+            next_bundle,
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            previous_manifest=manifest,
+            previous_digest=hashlib.sha256(manifest).hexdigest(),
+            now=NOW,
+        )
+        freeze = build_manifest(
+            generation=1,
+            parent_digest=None,
+            issued_at="2026-12-17T10:05:00Z",
+            expires_at="2026-12-17T11:05:00Z",
+            freshness_policy={"max_age_seconds": 3600},
+            snapshot_id="s2",
+            ui_version="1",
+            authority=AUTHORITY,
+            writer_fencing_token=TOKEN,
+            objects=[],
+        )
+        freeze_bundle = self.signer.sign(freeze)
+        with self.assertRaises(ReleaseError) as ctx:
+            verify_manifest(
+                freeze,
+                freeze_bundle,
+                self.verifier,
+                expected_authority=AUTHORITY,
+                expected_fencing_token=TOKEN,
+                previous_manifest=next_manifest,
+                previous_digest=hashlib.sha256(next_manifest).hexdigest(),
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "rollback_or_freeze_rejected")
+        recovery = {
+            "authorized": True,
+            "references_digest": hashlib.sha256(manifest).hexdigest(),
+            "reason": "restore verified content",
+        }
+        recovered = build_manifest(
+            generation=3,
+            parent_digest=recovery["references_digest"],
+            issued_at="2026-12-17T10:06:00Z",
+            expires_at="2026-12-17T11:06:00Z",
+            freshness_policy={"max_age_seconds": 3600},
+            snapshot_id="s3",
+            ui_version="1",
+            authority=AUTHORITY,
+            writer_fencing_token=TOKEN,
+            objects=[],
+            recovery=recovery,
+        )
+        recovered_bundle = self.signer.sign(recovered)
+        with self.assertRaises(ReleaseError):
+            verify_manifest(
+                recovered,
+                recovered_bundle,
+                self.verifier,
+                expected_authority=AUTHORITY,
+                expected_fencing_token=TOKEN,
+                previous_manifest=next_manifest,
+                previous_digest=hashlib.sha256(next_manifest).hexdigest(),
+                now=NOW,
+            )
+        verify_manifest(
+            recovered,
+            recovered_bundle,
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            previous_manifest=next_manifest,
+            previous_digest=hashlib.sha256(next_manifest).hexdigest(),
+            now=NOW,
+            recovery=recovery,
+        )
+
+    def test_changed_head_during_approval_blocks_pointer(self):
+        entry = self.approve_entry()
+        receipt = self.publish([entry])
+        previous_pointer = self.origin.pointer()
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        entry2["head_generation"] = 1
+
+        def change_head():
+            self.state.record_observation(REPO2, "c" * 40, observed_at="2026-12-17T12:00:00Z")
+
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish(
+                [entry2],
+                expected_previous_digest=self.origin.pointer_digest(),
+                before_pointer=change_head,
+            )
+        self.assertEqual(ctx.exception.code, "head_changed_before_pointer")
+        self.assertEqual(self.origin.pointer(), previous_pointer)
+        pointer = json.loads(self.origin.pointer())
+        self.assertEqual(pointer["generation"], 1)
+
+    def test_interrupted_upload_and_failed_pointer_leave_previous_intact(self):
+        class FailingPut(LocalOrigin):
+            fail_on = 2
+
+            def __init__(self, root):
+                super().__init__(root)
+                self.calls = 0
+
+            def put(self, path, data):
+                self.calls += 1
+                if self.calls == self.fail_on:
+                    raise OSError("disk full")
+                return super().put(path, data)
+
+        entry = self.approve_entry()
+        failing = FailingPut(self.root / "origin-fail")
+        with self.assertRaises(OSError):
+            publish_release(
+                self.state, failing, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+            )
+        self.assertIsNone(failing.pointer())
+        # Retry on the same origin is idempotent and succeeds.
+        receipt = publish_release(
+            self.state, failing, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 1)
+
+        class FailingPointer(LocalOrigin):
+            def atomic_pointer(self, data, expected_previous_digest):
+                return False
+
+        failing_pointer = FailingPointer(self.root / "origin-pointer")
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, failing_pointer, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "pointer_cas_failed")
+        self.assertIsNone(failing_pointer.pointer())
+
+    def test_withdrawal_publishes_signed_record_and_removes_current_object(self):
+        entry = self.approve_entry()
+        receipt = self.publish([entry])
+        self.state.select_assessment(
+            REPO,
+            action="load",
+            policy_family="builtin",
+            attempt_id=entry["attempt_id"],
+            spec="legacy",
+            head_generation=1,
+        )
+        withdrawn = publish_withdrawal(
+            self.state,
+            self.origin,
+            self.signer,
+            self.verifier,
+            repo=REPO,
+            sha=A,
+            reason="publisher request",
+            authority=AUTHORITY,
+            fencing_token=TOKEN,
+            expected_previous_digest=self.origin.pointer_digest(),
+            now=NOW,
+        )
+        self.assertEqual(withdrawn["generation"], 2)
+        self.assertEqual(withdrawn["objects"], [])
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(manifest["objects"], [])
+        self.assertEqual(manifest["withdrawals"][0]["reason"], "publisher request")
+        self.assertEqual(
+            manifest["withdrawals"][0]["reference_digest"], receipt["manifest_digest"]
+        )
+        assessment = self.state.current_assessment(REPO, "load", "builtin")
+        self.assertEqual(assessment["state"], "withdrawn")
+        self.assertIn("withdrawn", assessment["reason"])
+
+    def test_missing_or_stale_approval_rejected(self):
+        entry = self.approve_entry()
+        self.state.record_observation(REPO, B, observed_at="2026-12-17T11:00:00Z")
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish([entry])
+        self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
+        self.assertIsNone(self.origin.pointer())
+
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+
+    def report(self, repo=REPO, sha=A, mode="huggingface"):
+        doc = raw_report(repo=repo, sha=sha)
+        legacy_repo = archive.legacy(repo)
+        doc["meta"].update(
+            scanned_sha=sha,
+            scanned_repo=legacy_repo,
+            index={"mode": mode},
+        )
+        return doc
+
+    def write_snapshot(self, folder, files):
+        folder.mkdir(parents=True, exist_ok=True)
+        for rel, data in files.items():
+            path = folder / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    def test_verification_cache_bindings_and_reconciliation(self):
+        folder = self.root / "snapshot"
+        root = self.root / "trust"
+        root.write_bytes(b"fixture-root")
+        rel = f"results/{REPO}@{A}.json"
+        raw = json.dumps(self.report()).encode()
+        self.write_snapshot(
+            folder, {rel: raw, rel[:-5] + ".sigstore.json": b"bundle", "CNAME": b"example"}
+        )
+        vault = self.root / "vault"
+        with mock.patch.object(archive, "verify") as verify, mock.patch.object(
+            archive, "verifier_version", return_value="cosign-test"
+        ):
+            first = archive.ingest(folder, vault, root, jobs=1)
+            self.assertEqual(first["quarantined"], 0)
+            manifest = json.loads(
+                (vault / "imports" / (first["manifest"] + ".json")).read_bytes()
+            )
+            self.assertEqual(manifest["accounting"]["unaccounted"], [])
+            self.assertEqual(manifest["quarantine"], [])
+            self.assertEqual(manifest["verifier_version"], "cosign-test")
+            self.assertEqual(manifest["signer"], archive.SIGNER)
+            self.assertEqual(manifest["issuer"], archive.ISSUER)
+            second = archive.ingest(folder, vault, root, jobs=1)
+            self.assertEqual(first, second)
+            self.assertEqual(verify.call_count, 1)
+            # Trust root change invalidates the cache binding.
+            root.write_bytes(b"other-root")
+            archive.ingest(folder, vault, root, jobs=1)
+            self.assertEqual(verify.call_count, 2)
+
+    def test_quarantine_reasons_case_ambiguity_orphan_binary_and_resume(self):
+        folder = self.root / "snapshot"
+        root = self.root / "trust"
+        root.write_bytes(b"fixture-root")
+        rel = f"results/{REPO}@{A}.json"
+        raw = json.dumps(self.report()).encode()
+        # Case conflict pair on a separate repository.
+        other_raw = json.dumps(self.report(repo="owner/other", sha=A)).encode()
+        case_a = f"results/owner/other@{A}.json"
+        case_b = f"results/Owner/Other@{A}.json"
+        # Ambiguous legacy alias: Hugging Face and GitHub share legacy owner/model.
+        hf_rel = f"results/owner/model@{A}.json"
+        gh_rel = f"results/owner/model@{B}.json"
+        gh_report = json.dumps(
+            self.report(repo="owner@github.com/model", sha=B, mode="github")
+        ).encode()
+        orphan = "results/orphan/model.sigstore.json"
+        binary = f"results/binary/model@{B}.json"
+        self.write_snapshot(
+            folder,
+            {
+                hf_rel: raw,
+                hf_rel[:-5] + ".sigstore.json": b"b",
+                case_a: other_raw,
+                case_a[:-5] + ".sigstore.json": b"b",
+                case_b: other_raw,
+                case_b[:-5] + ".sigstore.json": b"b",
+                gh_rel: gh_report,
+                gh_rel[:-5] + ".sigstore.json": b"b",
+                orphan: b"orphan",
+                binary: b"\x89PNG\r\n\x1a\n" + b"\x00" * 10,
+                binary[:-5] + ".sigstore.json": b"b",
+            },
+        )
+        vault = self.root / "vault"
+        with mock.patch.object(archive, "verify"), mock.patch.object(
+            archive, "verifier_version", return_value="cosign-test"
+        ):
+            result = archive.ingest(folder, vault, root, jobs=1)
+        manifest = json.loads(
+            (vault / "imports" / (result["manifest"] + ".json")).read_bytes()
+        )
+        reasons = {
+            q["path"]: q["reasons"] for q in manifest["quarantine"]
+        }
+        self.assertIn("case_conflict", reasons[case_a])
+        self.assertIn("case_conflict", reasons[case_b])
+        self.assertIn("ambiguous_identity", reasons[hf_rel])
+        self.assertIn("ambiguous_identity", reasons[gh_rel])
+        self.assertIn("orphan_bundle", reasons[orphan])
+        self.assertIn("unexpected_binary", reasons[binary])
+        self.assertEqual(manifest["accounting"]["unaccounted"], [])
+        # Interrupted verification does not pollute the cache; retry succeeds.
+        folder2 = self.root / "snapshot2"
+        rel2 = f"results/{REPO}@{A}.json"
+        self.write_snapshot(
+            folder2, {rel2: raw, rel2[:-5] + ".sigstore.json": b"bundle"}
+        )
+        vault2 = self.root / "vault2"
+        with mock.patch.object(archive, "verify", side_effect=RuntimeError("crash")):
+            with self.assertRaises(RuntimeError):
+                archive.ingest(folder2, vault2, root, jobs=1)
+        with mock.patch.object(archive, "verify") as verify:
+            resumed = archive.ingest(folder2, vault2, root, jobs=1)
+            self.assertEqual(resumed["quarantined"], 0)
+            self.assertEqual(verify.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
