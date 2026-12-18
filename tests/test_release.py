@@ -3111,6 +3111,66 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertEqual([o["repo"] for o in receipt["objects"]], [REPO2])
 
+    def test_submitted_report_read_failure_during_post_filter_aborts(self):
+        entry = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        origin = LocalOrigin(self.root / "origin-report-read-failure")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_get = origin.get
+        reads = []
+        active = {"on": False}
+        target_suffix = entry_b["disclosure_digest"] + ".json"
+
+        def get_hook(path):
+            if active["on"] and path.endswith(target_suffix):
+                reads.append(path)
+                if len(reads) == 3:
+                    raise OSError("transient report read failure")
+            return real_get(path)
+
+        def before_pointer():
+            active["on"] = True
+            origin.get = get_hook
+
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                expected_previous_digest=pointer1, before_pointer=before_pointer,
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "destination_object_mismatch")
+        self.assertEqual(origin.pointer_digest(), pointer1)
+
+    def test_fractional_submitted_attempt_id_rejected(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-fractional-submitted")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        changed = dict(entry)
+        changed["attempt_id"] = 1.5
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[changed],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "missing_approval_binding")
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[changed],
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])
