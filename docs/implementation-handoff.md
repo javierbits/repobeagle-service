@@ -2,7 +2,7 @@
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
 Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#53
-(issues #43–#45 closed) are on main; main has 303 offline tests passing on
+(issues #43–#45 closed) are on main; main has 306 offline tests passing on
 Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
 cutover, DNS/TLS change, paid infrastructure or live notification channel was
 performed; the service host
@@ -288,6 +288,16 @@ branches before this handback:
 - **Twenty-ninth Codex review findings:** `select_assessment` rejects
   fractional or non-integer attempt IDs and head generations without persisting
   selected evidence.
+- **Final review hardening (18 December 2026):** public finding projection
+  redacts generic credential assignments, email addresses and absolute/file
+  URI paths; search-index validation checks document shape, shard paths and
+  shard JSON before incremental rebuilds, repairs corrupt unaffected shards
+  and omits assessment fields from stale search entries; upgrade tolerates
+  not-loaded systemd units, pins and revalidates the verified release
+  directory, rejects symlinked runtime destinations, copies atomically and
+  removes created curated/tool files on failure; install resolves its
+  repository root; mobile smoke rejects option-like targets and supports
+  disabling the Chromium sandbox.
 
 ## 3. Test results and CI status
 
@@ -327,7 +337,7 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 ### Original offline snapshot
 
-- Local full suite after final edits: **303 tests passed on main on Python 3.11
+- Local full suite after final edits: **306 tests passed on Python 3.11
   and 3.12** after PRs #46–#53 (original stack snapshot: 272 tests;
   `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall

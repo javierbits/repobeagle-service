@@ -873,12 +873,17 @@ class DeployTests(unittest.TestCase):
             "cmd=$1; unit=$2\n"
             f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
             'case "$cmd" in\n'
+            "  show)\n"
+            '    case "$unit" in repobeagle-pilot.timer|repobeagle-pilot.service) echo loaded;; *) echo not-found;; esac\n'
+            "    exit 0;;\n"
+            "  stop)\n"
+            '    case "$unit" in repobeagle-pilot.timer|repobeagle-pilot.service) exit 0;; *) echo "Unit $unit not loaded." >&2; exit 5;; esac;;\n'
             "  is-active)\n"
             f'    if [ -f {bad_active} ]; then case "$unit" in *.service) cat {bad_active}; exit 0;; esac; fi\n'
             '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
             "    ;;\n"
             "  is-enabled)\n"
-            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            '    case "$unit" in repobeagle-pilot.timer) echo enabled;; repobeagle-pilot.service) echo static;; *) echo not-found;; esac\n'
             "    ;;\n"
             "esac\n"
             "exit 0\n"
@@ -934,6 +939,95 @@ class DeployTests(unittest.TestCase):
         previous = data / "releases" / "r1"
         deploy.stage_release(checkout, previous, commit=commit, allow_unverified=True)
         deploy.switch_release(data, "r1")
+        fail_switch = work / "fail-switch"
+        real_python = shutil.which("python3")
+        wrapper = fakebin / "python3"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "-m" ] && [ "$2" = "rb_service.deploy" ] && [ "$3" = "switch" ] && [ -f "{fail_switch}" ]; then exit 1; fi\n'
+            f'exec "{real_python}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        outside_target = work / "outside-target"
+        os.symlink(outside_target, data / "curated.commit")
+        symlink_curated = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-symlink",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(symlink_curated.returncode, 0)
+        self.assertIn("curated.commit must not be a symlink", symlink_curated.stderr)
+        self.assertFalse(outside_target.exists())
+        os.unlink(data / "curated.commit")
+        outside_list = work / "outside-list.txt"
+        outside_list.write_text("keep\n")
+        os.symlink(outside_list, data / "tools" / "index-huggingface.txt")
+        symlink_tool = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-symlink-tool",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(symlink_tool.returncode, 0)
+        self.assertIn("unsafe destination", symlink_tool.stderr)
+        self.assertEqual(outside_list.read_text(), "keep\n")
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        (data / "tools" / "index-huggingface.txt").unlink()
+        fail_switch.write_text("1")
+        failed_switch = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-clean-fail",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed_switch.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertFalse((data / "modes.json").exists())
+        self.assertFalse((data / "curated.commit").exists())
+        self.assertFalse((data / "tools" / "index-huggingface.txt").exists())
+        self.assertFalse((data / "tools" / "index-modelscope.txt").exists())
+        self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
+        fail_switch.unlink()
         upgraded = subprocess.run(
             [
                 "bash",
@@ -1052,7 +1146,7 @@ class DeployTests(unittest.TestCase):
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
         result = subprocess.run(
             ["bash", str(repo / "ops" / "install.sh")],
-            cwd=repo,
+            cwd=work,
             env=env,
             capture_output=True,
             text=True,
@@ -1098,6 +1192,7 @@ class DeployTests(unittest.TestCase):
         fakebin.mkdir()
         swap_flag = work / "swap"
         fail_flag = work / "fail"
+        verify_flag = work / "verify-swap"
         real_python = shutil.which("python3")
         wrapper = fakebin / "python3"
         wrapper.write_text(
@@ -1107,6 +1202,13 @@ class DeployTests(unittest.TestCase):
             f'  mv "{data}/releases" "{data}/orig"\n'
             f'  ln -s "{external}" "{data}/releases"\n'
             f'  if [ -f "{fail_flag}" ]; then exit 1; fi\n'
+            "fi\n"
+            f'if [ "$1" = "-m" ] && [ "$2" = "rb_service.deploy" ] && [ "$3" = "verify" ] && [ -f "{verify_flag}" ]; then\n'
+            f'  rm -f "{verify_flag}"\n'
+            f'  "{real_python}" "$@" || exit $?\n'
+            f'  mv "{data}/releases/r1" "{data}/releases-real"\n'
+            f'  ln -s "{external}/r1" "{data}/releases/r1"\n'
+            "  exit 0\n"
             "fi\n"
             f'exec "{real_python}" "$@"\n'
         )
@@ -1155,6 +1257,39 @@ class DeployTests(unittest.TestCase):
             self.assertFalse((external / "r1").exists())
             self.assertFalse((external / ".r1.tmp").exists())
             self.assertEqual(list(data.glob(".release-stage-*")), [])
+        if (data / "releases").is_symlink():
+            (data / "releases").unlink()
+        if (data / "orig").exists():
+            shutil.rmtree(data / "orig")
+        if (data / "releases-real").exists():
+            shutil.rmtree(data / "releases-real")
+        if (data / "releases").exists():
+            shutil.rmtree(data / "releases")
+        (data / "releases").mkdir()
+        verify_flag.write_text("1")
+        verify_result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r1",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(verify_result.returncode, 0)
+        self.assertIn("release directory changed during validation", verify_result.stderr)
+        self.assertFalse((external / "r1").exists())
+        self.assertEqual(sentinel.read_text(), "keep")
 
     def test_install_units_transaction_and_symlink_validation(self):
         ops = self.src / "ops"

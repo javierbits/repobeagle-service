@@ -36,8 +36,9 @@
   `credential`, …) and secret patterns (GitHub/HF/AWS/OpenAI-style tokens,
   private key blocks, bearer tokens) without echoing secret values. Findings
   are de-duplicated by location and kind.
-- Public strings strip control characters, replace absolute home paths with
-  `<path>`, redact secret patterns and are length-bounded. The allowlist now
+- Public strings strip control characters, replace absolute/file URI paths with
+  `<path>`, redact emails and secret patterns (including generic credential
+  assignments) and are length-bounded. The allowlist now
   also carries the sanitized weight summary; nested parsed metadata is filtered
   to an allowlist of safe scalar model metadata keys/values, never arbitrary
   dictionaries, JSON-object strings, lists or unknown `key=value` pairs. The

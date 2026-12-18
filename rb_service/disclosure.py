@@ -39,8 +39,17 @@ SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
+    re.compile(
+        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|"
+        r"aws_secret_access_key|access_key|private[_-]?key)\s*[:=]\s*[^\s,;\"']+"
+    ),
 ]
-ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
+ABSOLUTE_PATH = re.compile(
+    r"(?:file://[^\s\"'`]+|"
+    r"(?:/home/|/Users/|/root/|/(?:etc|var|tmp|proc|sys|dev|opt|srv|mnt)/)"
+    r"[^\s\"'`]*)",
+    re.IGNORECASE,
+)
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -161,6 +170,7 @@ def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
         return None
     text = CONTROL.sub(" ", str(value))
     text = ABSOLUTE_PATH.sub("<path>", text)
+    text = EMAIL_PATTERN.sub("<email>", text)
     for pattern in SECRET_PATTERNS:
         text = pattern.sub("<redacted>", text)
     if len(text) > max_length:
@@ -175,9 +185,7 @@ def coverage_token(value: Any) -> str | None:
     text = value.strip()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", text):
         return None
-    if EMAIL_PATTERN.search(text) or any(
-        pattern.search(text) for pattern in SECRET_PATTERNS
-    ):
+    if EMAIL_PATTERN.search(text) or any(pattern.search(text) for pattern in SECRET_PATTERNS):
         return None
     return text
 
@@ -256,9 +264,7 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
                 if clean is not None:
                     out[key] = clean
             return (
-                ", ".join(f"{key}={value}" for key, value in sorted(out.items()))
-                if out
-                else None
+                ", ".join(f"{key}={value}" for key, value in sorted(out.items())) if out else None
             )
         if isinstance(value, dict):
             out = {}
@@ -268,11 +274,7 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
                 clean = safe_metadata_scalar(value[key])
                 if clean is not None:
                     out[str(key)] = clean
-            return (
-                json.dumps(out, sort_keys=True, separators=(",", ":"))
-                if out
-                else None
-            )
+            return json.dumps(out, sort_keys=True, separators=(",", ":")) if out else None
         return None
 
     def pick(*keys: str, allow_metadata: bool = False) -> str | None:
@@ -339,21 +341,16 @@ def project_report(
     if len(outcomes) > 1:
         raise ValueError("conflicting report outcome")
     safety = meta.get("safety") if isinstance(meta.get("safety"), dict) else {}
-    safety_identity = (
-        safety.get("identity") if isinstance(safety.get("identity"), dict) else {}
-    )
-    if safety_identity.get("commit") not in (None, commit) or safety_identity.get(
-        "target"
-    ) not in (None, target):
+    safety_identity = safety.get("identity") if isinstance(safety.get("identity"), dict) else {}
+    if safety_identity.get("commit") not in (None, commit) or safety_identity.get("target") not in (
+        None,
+        target,
+    ):
         raise ValueError("conflicting safety identity")
-    safety_request = (
-        safety.get("request") if isinstance(safety.get("request"), dict) else {}
-    )
+    safety_request = safety.get("request") if isinstance(safety.get("request"), dict) else {}
     if actions and safety_request.get("action") not in (None, next(iter(actions))):
         raise ValueError("conflicting report action")
-    safety_decisions = (
-        safety.get("decisions") if isinstance(safety.get("decisions"), dict) else {}
-    )
+    safety_decisions = safety.get("decisions") if isinstance(safety.get("decisions"), dict) else {}
     expected_subject = "git-sha1:" + commit
     outer_missing = decision.get("missing_checks")
     if "missing_checks" in decision and not isinstance(outer_missing, list):
@@ -362,9 +359,7 @@ def project_report(
     outer_required = decision.get("required_checks")
     if "required_checks" in decision and not isinstance(outer_required, list):
         raise ValueError("unsafe coverage metadata")
-    merged_required = (
-        list(outer_required) if isinstance(outer_required, list) else []
-    )
+    merged_required = list(outer_required) if isinstance(outer_required, list) else []
     meta_required = meta.get("required_checks")
     if isinstance(meta_required, list):
         for item in meta_required:
@@ -408,9 +403,7 @@ def project_report(
             safety_required_present = True
             merged_required.extend(safety_required)
         risk_value = safety_decision.get("risk")
-        if risk_value is not None and risk_value != (
-            doc.get("risk") or doc.get("verdict")
-        ):
+        if risk_value is not None and risk_value != (doc.get("risk") or doc.get("verdict")):
             raise ValueError("conflicting safety decision")
     clean_missing: list[str] = []
     for item in merged_missing:
@@ -489,9 +482,7 @@ def project_report(
             "ruleset_version": sanitize_text(meta.get("ruleset_version")),
             "profile": sanitize_text(meta.get("profile")),
             "scanner_version": sanitize_text(
-                doc.get("version")
-                or meta.get("scanner_version")
-                or meta.get("version")
+                doc.get("version") or meta.get("scanner_version") or meta.get("version")
             ),
             "schema_version": sanitize_text(doc.get("schema_version")),
         },
