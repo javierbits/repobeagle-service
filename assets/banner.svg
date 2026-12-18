@@ -1,0 +1,197 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2243" height="701" viewBox="0 0 2243 701">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#061614"/>
+      <stop offset="0.52" stop-color="#08211D"/>
+      <stop offset="1" stop-color="#04100F"/>
+    </linearGradient>
+    <radialGradient id="leftGlow" cx="0.16" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#18B889" stop-opacity="0.28"/>
+      <stop offset="0.55" stop-color="#0E6B56" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#061614" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rightGlow" cx="0.86" cy="0.18" r="0.55">
+      <stop offset="0" stop-color="#FFB454" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#061614" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sweep" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2DE2A6" stop-opacity="0.42"/>
+      <stop offset="0.65" stop-color="#2DE2A6" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#2DE2A6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="scanLine" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#FFB454" stop-opacity="0"/>
+      <stop offset="0.18" stop-color="#FFB454" stop-opacity="0.9"/>
+      <stop offset="0.82" stop-color="#FFB454" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#FFB454" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="titleFade" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#F7FCFA"/>
+      <stop offset="1" stop-color="#D8F5EA"/>
+    </linearGradient>
+    <pattern id="dots" width="34" height="34" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.1" fill="#1C5147" opacity="0.42"/>
+    </pattern>
+    <pattern id="scanlines" width="8" height="8" patternUnits="userSpaceOnUse">
+      <rect width="8" height="1" fill="#FFFFFF" opacity="0.025"/>
+    </pattern>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+    <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3"/>
+    </filter>
+    <path id="ear" d="M -82 -122 C -148 -152 -207 -91 -207 20 C -207 121 -161 196 -108 179 C -76 168 -78 112 -88 62 C -98 12 -84 -55 -82 -122 Z"/>
+  </defs>
+
+  <rect width="2243" height="701" fill="url(#bg)"/>
+  <rect width="2243" height="701" fill="url(#dots)"/>
+  <rect width="2243" height="701" fill="url(#leftGlow)"/>
+  <rect width="2243" height="701" fill="url(#rightGlow)"/>
+  <rect width="2243" height="701" fill="url(#scanlines)"/>
+
+  <!-- faint background signal arcs -->
+  <g fill="none" stroke="#2DE2A6" opacity="0.08">
+    <circle cx="2075" cy="110" r="270" stroke-width="2"/>
+    <circle cx="2075" cy="110" r="330" stroke-width="1.5" stroke-dasharray="5 16"/>
+    <circle cx="2045" cy="640" r="220" stroke-width="2"/>
+    <circle cx="2045" cy="640" r="285" stroke-width="1.5" stroke-dasharray="4 14"/>
+  </g>
+
+  <!-- scanner -->
+  <g transform="translate(366 350)">
+    <circle r="292" fill="none" stroke="#173F37" stroke-width="2"/>
+    <circle r="268" fill="none" stroke="#2DE2A6" stroke-width="2.5" opacity="0.42"/>
+    <circle r="246" fill="none" stroke="#2DE2A6" stroke-width="1.5" opacity="0.3" stroke-dasharray="4 12"/>
+    <circle r="196" fill="none" stroke="#2DE2A6" stroke-width="1.5" opacity="0.18"/>
+    <circle r="132" fill="none" stroke="#2DE2A6" stroke-width="1.5" opacity="0.12" stroke-dasharray="2 10"/>
+
+    <!-- radar ticks -->
+    <g stroke="#2DE2A6" opacity="0.5">
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(0)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(15)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(30)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(45)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(60)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(75)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(90)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(105)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(120)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(135)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(150)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(165)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(180)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(195)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(210)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(225)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(240)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(255)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(270)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(285)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(300)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(315)" stroke-width="1.5"/>
+      <line x1="0" y1="-268" x2="0" y2="-250" transform="rotate(330)" stroke-width="2"/>
+      <line x1="0" y1="-268" x2="0" y2="-254" transform="rotate(345)" stroke-width="1.5"/>
+    </g>
+
+    <line x1="-284" y1="0" x2="284" y2="0" stroke="#2DE2A6" stroke-width="1.5" opacity="0.2" stroke-dasharray="8 12"/>
+    <line x1="0" y1="-284" x2="0" y2="284" stroke="#2DE2A6" stroke-width="1.5" opacity="0.2" stroke-dasharray="8 12"/>
+
+    <!-- radar sweep -->
+    <path d="M 0 0 L 104 -242 A 263 263 0 0 1 250 82 Z" fill="url(#sweep)"/>
+    <line x1="0" y1="0" x2="104" y2="-242" stroke="#5EF0C0" stroke-width="2.5" opacity="0.65"/>
+
+    <!-- radar blips -->
+    <g fill="#5EF0C0">
+      <circle cx="-171" cy="-139" r="4.5" opacity="0.8"/>
+      <circle cx="188" cy="130" r="3.5" opacity="0.7"/>
+      <circle cx="-126" cy="190" r="3" opacity="0.55"/>
+      <circle cx="211" cy="-95" r="3" opacity="0.6"/>
+    </g>
+
+    <!-- beagle -->
+    <g transform="translate(0 10) scale(0.93)">
+      <use href="#ear" fill="#33231A" stroke="#150F0C" stroke-width="5"/>
+      <use href="#ear" transform="scale(-1 1)" fill="#33231A" stroke="#150F0C" stroke-width="5"/>
+      <path d="M -74 -126 C -138 -132 -172 -70 -169 10 C -167 70 -145 123 -112 137 C -97 143 -83 137 -78 121" fill="none" stroke="#6B4933" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+      <path d="M 74 -126 C 138 -132 172 -70 169 10 C 167 70 145 123 112 137 C 97 143 83 137 78 121" fill="none" stroke="#6B4933" stroke-width="5" stroke-linecap="round" opacity="0.7"/>
+
+      <path d="M 0 -150 C -75 -150 -135 -100 -145 -20 C -155 55 -128 125 -95 165 C -62 205 -28 225 0 225 C 28 225 62 205 95 165 C 128 125 155 55 145 -20 C 135 -100 75 -150 0 -150 Z" fill="#D38B4D" stroke="#150F0C" stroke-width="5"/>
+      <path d="M 0 -143 C -28 -108 -36 -55 -26 -5 C -20 25 -8 52 0 62 C 8 52 20 25 26 -5 C 36 -55 28 -108 0 -143 Z" fill="#F7E9D6"/>
+      <path d="M -88 78 C -112 104 -102 160 -52 192 C -30 207 -12 212 0 212 C 12 212 30 207 52 192 C 102 160 112 104 88 78 C 60 55 0 48 0 48 C 0 48 -60 55 -88 78 Z" fill="#F7E9D6" stroke="#150F0C" stroke-width="4"/>
+
+      <!-- brow and eyes -->
+      <path d="M -91 -35 C -78 -47 -55 -47 -41 -35" fill="none" stroke="#2B1B12" stroke-width="6" stroke-linecap="round"/>
+      <path d="M 91 -35 C 78 -47 55 -47 41 -35" fill="none" stroke="#2B1B12" stroke-width="6" stroke-linecap="round"/>
+      <circle cx="-64" cy="-8" r="15" fill="#17110D"/>
+      <circle cx="64" cy="-8" r="15" fill="#17110D"/>
+      <circle cx="-59" cy="-13" r="4.5" fill="#A9FFF0"/>
+      <circle cx="69" cy="-13" r="4.5" fill="#A9FFF0"/>
+
+      <!-- nose and mouth -->
+      <path d="M -37 105 C -37 88 -17 80 0 80 C 17 80 37 88 37 105 C 37 131 17 151 0 151 C -17 151 -37 131 -37 105 Z" fill="#17110D"/>
+      <ellipse cx="-10" cy="101" rx="9" ry="5" fill="#6B5A4E" opacity="0.75"/>
+      <path d="M 0 149 C 0 169 -24 185 -57 173" fill="none" stroke="#3A261C" stroke-width="5" stroke-linecap="round"/>
+      <path d="M 0 149 C 0 169 24 185 57 173" fill="none" stroke="#3A261C" stroke-width="5" stroke-linecap="round"/>
+
+      <!-- scanner tracking points -->
+      <g fill="none" stroke="#5EF0C0" stroke-width="2" opacity="0.8">
+        <path d="M -116 -92 h 16 M -108 -100 v 16"/>
+        <path d="M 100 78 h 16 M 108 70 v 16"/>
+        <circle cx="0" cy="105" r="18" opacity="0.55"/>
+      </g>
+    </g>
+
+    <!-- scanning line and reticle brackets -->
+    <rect x="-238" y="28" width="476" height="18" fill="#FFB454" opacity="0.12"/>
+    <line x1="-242" y1="37" x2="242" y2="37" stroke="url(#scanLine)" stroke-width="3"/>
+    <line x1="-242" y1="37" x2="242" y2="37" stroke="#FFB454" stroke-width="7" opacity="0.35" filter="url(#glow)"/>
+    <g fill="none" stroke="#FFB454" stroke-width="4" stroke-linecap="square" opacity="0.85">
+      <path d="M -218 -188 h -34 v 34"/>
+      <path d="M 218 -188 h 34 v 34"/>
+      <path d="M -218 208 h -34 v -34"/>
+      <path d="M 218 208 h 34 v -34"/>
+    </g>
+
+    <!-- outer accent arcs -->
+    <path d="M -284 -62 A 291 291 0 0 1 -62 -284" fill="none" stroke="#FFB454" stroke-width="4" opacity="0.75" stroke-linecap="round"/>
+    <path d="M 284 62 A 291 291 0 0 1 62 284" fill="none" stroke="#FFB454" stroke-width="4" opacity="0.75" stroke-linecap="round"/>
+  </g>
+
+  <!-- typography -->
+  <g font-family="Inter, DejaVu Sans, sans-serif">
+    <text x="756" y="158" fill="#2DE2A6" font-size="27" font-weight="700" letter-spacing="5.2">CONTINUOUS SECURITY INTELLIGENCE</text>
+    <text x="752" y="307" fill="url(#titleFade)" font-family="Inter Display, Inter, DejaVu Sans, sans-serif" font-size="121" font-weight="800" letter-spacing="-2.5">RepoBeagle</text>
+    <rect x="1492" y="215" width="282" height="86" rx="18" fill="#FFB454"/>
+    <text x="1633" y="274" text-anchor="middle" fill="#1B1308" font-size="43" font-weight="800" letter-spacing="5.5">SERVICE</text>
+    <text x="757" y="399" fill="#C7DED6" font-size="40" font-weight="500" letter-spacing="0.2">Continuous scanning for repositories and AI models</text>
+  </g>
+
+  <!-- pipeline chips -->
+  <g font-family="JetBrains Mono, DejaVu Sans Mono, monospace" font-size="23" font-weight="600">
+    <rect x="756" y="482" width="254" height="66" rx="15" fill="#0C2B26" stroke="#1D5E51" stroke-width="2"/>
+    <text x="780" y="523" fill="#5EF0C0" letter-spacing="1.2">01</text>
+    <text x="828" y="523" fill="#F1FAF6" letter-spacing="1.6">DISCOVER</text>
+    <path d="M 1027 515 h 28 M 1048 508 l 8 7 l -8 7" fill="none" stroke="#FFB454" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="1074" y="482" width="244" height="66" rx="15" fill="#0C2B26" stroke="#1D5E51" stroke-width="2"/>
+    <text x="1098" y="523" fill="#5EF0C0" letter-spacing="1.2">02</text>
+    <text x="1146" y="523" fill="#F1FAF6" letter-spacing="1.6">INSPECT</text>
+    <path d="M 1334 515 h 28 M 1355 508 l 8 7 l -8 7" fill="none" stroke="#FFB454" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="1380" y="482" width="238" height="66" rx="15" fill="#0C2B26" stroke="#1D5E51" stroke-width="2"/>
+    <text x="1404" y="523" fill="#5EF0C0" letter-spacing="1.2">03</text>
+    <text x="1452" y="523" fill="#F1FAF6" letter-spacing="1.6">VERIFY</text>
+    <path d="M 1634 515 h 28 M 1655 508 l 8 7 l -8 7" fill="none" stroke="#FFB454" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+    <rect x="1680" y="482" width="246" height="66" rx="15" fill="#0C2B26" stroke="#1D5E51" stroke-width="2"/>
+    <text x="1704" y="523" fill="#5EF0C0" letter-spacing="1.2">04</text>
+    <text x="1752" y="523" fill="#F1FAF6" letter-spacing="1.6">PUBLISH</text>
+  </g>
+
+  <text x="758" y="620" fill="#7FA99E" font-family="Inter, DejaVu Sans, sans-serif" font-size="25" font-weight="500" letter-spacing="0.2">Pinned revisions  ·  isolated workers  ·  signed evidence  ·  preserved history</text>
+
+  <!-- accent rule -->
+  <rect x="0" y="0" width="2243" height="6" fill="#2DE2A6" opacity="0.7"/>
+  <rect x="0" y="695" width="2243" height="6" fill="#FFB454" opacity="0.65"/>
+</svg>

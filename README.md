@@ -1,4 +1,4 @@
-![RepoBeagle Service — Watch commits. Verify scans.](assets/banner.png)
+![RepoBeagle Service — Continuous security scanning for repositories and AI models](assets/banner.png)
 
 [![RepoBeagle self-scan at 8fa94f7, YELLOW](assets/repobeagle.svg)](#self-scan)
 [![Service CI](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml)
