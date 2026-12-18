@@ -346,11 +346,20 @@ def project_report(
     )
     expected_subject = "git-sha1:" + commit
     outer_missing = decision.get("missing_checks")
+    if "missing_checks" in decision and not isinstance(outer_missing, list):
+        raise ValueError("unsafe coverage metadata")
     merged_missing = list(outer_missing) if isinstance(outer_missing, list) else []
     outer_required = decision.get("required_checks")
+    if "required_checks" in decision and not isinstance(outer_required, list):
+        raise ValueError("unsafe coverage metadata")
     merged_required = (
         list(outer_required) if isinstance(outer_required, list) else []
     )
+    meta_required = meta.get("required_checks")
+    if isinstance(meta_required, list):
+        for item in meta_required:
+            if isinstance(item, str) and coverage_token(item) is None:
+                raise ValueError("unsafe coverage metadata")
     safety_required_present = False
     for decision_action, safety_decision in safety_decisions.items():
         if not isinstance(safety_decision, dict):

@@ -588,6 +588,144 @@ def _private_repo_keys(state: State) -> set[str]:
     return keys
 
 
+def _pointer_digest_for_manifest(
+    origin: Any, manifest_doc: dict[str, Any], manifest_digest: str
+) -> str | None:
+    manifest_path, bundle_path = _manifest_paths(manifest_digest)
+    if not origin.exists(bundle_path):
+        return None
+    try:
+        bundle_bytes = origin.get(bundle_path)
+        pointer_raw = _pointer_bytes(
+            generation=int(manifest_doc["generation"]),
+            manifest_digest=manifest_digest,
+            manifest_path=manifest_path,
+            bundle_digest=sha256_hex(bundle_bytes),
+            bundle_path=bundle_path,
+            issued_at=manifest_doc["issued_at"],
+            expires_at=manifest_doc["expires_at"],
+            authority=manifest_doc["authority"],
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return sha256_hex(pointer_raw)
+
+
+def _find_ancestor_withdrawal(
+    origin: Any,
+    start_manifest: dict[str, Any],
+    start_digest: str,
+    expected_previous_digest: str | None,
+    repo: str,
+    sha: str,
+    reason: str,
+) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
+    manifest_doc = start_manifest
+    manifest_digest = start_digest
+    for _ in range(128):
+        withdrawals = manifest_doc.get("withdrawals", [])
+        if isinstance(withdrawals, list):
+            for item in withdrawals:
+                if (
+                    isinstance(item, dict)
+                    and item.get("repo") == repo
+                    and item.get("sha") == sha
+                    and item.get("reason") == reason
+                    and item.get("reference_digest")
+                    == manifest_doc.get("parent_digest")
+                ):
+                    previous_pointer_digest, known = _previous_pointer_digest(
+                        origin, manifest_doc
+                    )
+                    if known and previous_pointer_digest == expected_previous_digest:
+                        return manifest_doc, manifest_digest, item
+        parent = manifest_doc.get("parent_digest")
+        if not isinstance(parent, str):
+            break
+        parent_path, _ = _manifest_paths(parent)
+        if not origin.exists(parent_path):
+            break
+        parent_bytes = origin.get(parent_path)
+        if sha256_hex(parent_bytes) != parent:
+            break
+        try:
+            manifest_doc = json.loads(parent_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            break
+        manifest_digest = parent
+    return None
+
+
+def _emit_withdrawal_receipt(
+    state: State,
+    origin: Any,
+    manifest_doc: dict[str, Any],
+    manifest_digest: str,
+    withdrawal: dict[str, Any],
+    pointer_digest: str,
+    repo: str,
+    sha: str,
+    reason: str,
+) -> dict[str, Any]:
+    marker_key = f"withdrawal:{repo}:{sha}"
+    marker_raw = state.get_meta(marker_key)
+    try:
+        existing_marker = json.loads(marker_raw) if marker_raw else None
+    except (TypeError, ValueError):
+        existing_marker = None
+    already_settled = isinstance(existing_marker, dict) and isinstance(
+        existing_marker.get("settled_at"), str
+    )
+    if not already_settled:
+        state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
+        state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
+        if not isinstance(existing_marker, dict):
+            existing_marker = {}
+        existing_marker.update(
+            {
+                "prepared_at": existing_marker.get("prepared_at")
+                or withdrawal.get("withdrawn_at")
+                or utcnow(),
+                "settled_at": utcnow(),
+                "reason": reason,
+                "manifest_digest": manifest_digest,
+            }
+        )
+        state.set_meta(marker_key, json.dumps(existing_marker, sort_keys=True))
+    receipt = ReleaseReceipt(
+        release_id=manifest_digest,
+        generation=int(manifest_doc["generation"]),
+        manifest_digest=manifest_digest,
+        parent_digest=manifest_doc.get("parent_digest"),
+        pointer_digest=pointer_digest,
+        objects=tuple(manifest_doc.get("objects", [])),
+        issued_at=manifest_doc["issued_at"],
+        expires_at=manifest_doc["expires_at"],
+        authority=manifest_doc["authority"],
+    ).to_dict()
+    receipt["withdrawal"] = dict(withdrawal)
+    receipt_path = (
+        f"releases/{int(manifest_doc['generation'])}/{manifest_digest}.json"
+    )
+    receipt_data = _canonical(receipt)
+    if origin.exists(receipt_path):
+        if origin.get(receipt_path) != receipt_data:
+            raise ReleaseError("receipt_conflict")
+    else:
+        origin.put(receipt_path, receipt_data)
+    state.record_event(
+        "withdrawal_published",
+        {
+            "repo": repo,
+            "sha": sha,
+            "reason": reason,
+            "manifest_digest": manifest_digest,
+        },
+        idempotency_key=f"withdrawal:{manifest_digest}",
+    )
+    return receipt
+
+
 def _shard_item_removed(
     item: Any,
     removed_repos: set[str],
@@ -877,15 +1015,16 @@ def publish_release(
         if entry.get("disclosure_digest") and entry["disclosure_digest"] != public_digest:
             raise ReleaseError("disclosure_digest_mismatch")
         approval = _approval_matches(state, entry, raw_digest, public_digest)
-        blocked_at: list[str] = []
-        for withdrawal in previous_withdrawals:
-            if withdrawal.get("repo") == repo and withdrawal.get("sha") == sha:
-                withdrawn_at = withdrawal.get("withdrawn_at")
-                if isinstance(withdrawn_at, str):
-                    blocked_at.append(withdrawn_at)
+        has_withdrawal = any(
+            withdrawal.get("repo") == repo and withdrawal.get("sha") == sha
+            for withdrawal in previous_withdrawals
+        )
         marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
         marker = None
-        if marker_raw:
+        blocked_at: list[str] = []
+        if has_withdrawal or marker_raw:
+            if not marker_raw:
+                raise ReleaseError("withdrawn_requires_fresh_approval")
             try:
                 marker = json.loads(marker_raw)
             except (TypeError, ValueError):
@@ -896,8 +1035,7 @@ def publish_release(
                 or not isinstance(marker.get("settled_at"), str)
             ):
                 raise ReleaseError("withdrawn_requires_fresh_approval")
-            blocked_at.append(marker["prepared_at"])
-            blocked_at.append(marker["settled_at"])
+            blocked_at.extend([marker["prepared_at"], marker["settled_at"]])
         if blocked_at:
             reviewed_at = approval.get("reviewed_at")
             try:
@@ -1209,74 +1347,47 @@ def publish_withdrawal(
                             candidate_withdrawal = item
                             break
                 if isinstance(candidate_withdrawal, dict):
-                    marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
-                    try:
-                        existing_marker = (
-                            json.loads(marker_raw) if marker_raw else None
-                        )
-                    except (TypeError, ValueError):
-                        existing_marker = None
-                    already_settled = (
-                        isinstance(existing_marker, dict)
-                        and isinstance(existing_marker.get("settled_at"), str)
-                        and existing_marker.get("manifest_digest")
-                        == pointer["manifest_digest"]
+                    return _emit_withdrawal_receipt(
+                        state,
+                        origin,
+                        current_manifest,
+                        pointer["manifest_digest"],
+                        candidate_withdrawal,
+                        current_pointer_digest,
+                        repo,
+                        sha,
+                        reason,
                     )
-                    if not already_settled:
-                        state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
-                        state.invalidate_assessments(
-                            repo, f"withdrawn:{reason}", sha=sha
-                        )
-                        if not isinstance(existing_marker, dict):
-                            existing_marker = {}
-                        existing_marker.update(
-                            {
-                                "prepared_at": existing_marker.get("prepared_at")
-                                or candidate_withdrawal.get("withdrawn_at")
-                                or utcnow(),
-                                "settled_at": utcnow(),
-                                "reason": reason,
-                                "manifest_digest": pointer["manifest_digest"],
-                            }
-                        )
-                        state.set_meta(
-                            f"withdrawal:{repo}:{sha}",
-                            json.dumps(existing_marker, sort_keys=True),
-                        )
-                    manifest_digest = pointer["manifest_digest"]
-                    receipt = ReleaseReceipt(
-                        release_id=manifest_digest,
-                        generation=int(current_manifest["generation"]),
-                        manifest_digest=manifest_digest,
-                        parent_digest=current_manifest.get("parent_digest"),
-                        pointer_digest=current_pointer_digest,
-                        objects=tuple(current_manifest.get("objects", [])),
-                        issued_at=current_manifest["issued_at"],
-                        expires_at=current_manifest["expires_at"],
-                        authority=current_manifest["authority"],
-                    ).to_dict()
-                    receipt["withdrawal"] = dict(candidate_withdrawal)
-                    receipt_path = (
-                        f"releases/{int(current_manifest['generation'])}/"
-                        f"{manifest_digest}.json"
+            if isinstance(current_manifest, dict) and isinstance(
+                pointer.get("manifest_digest"), str
+            ):
+                found = _find_ancestor_withdrawal(
+                    origin,
+                    current_manifest,
+                    pointer["manifest_digest"],
+                    expected_previous_digest,
+                    repo,
+                    sha,
+                    reason,
+                )
+                if found is not None:
+                    found_manifest, found_digest, found_withdrawal = found
+                    found_pointer_digest = _pointer_digest_for_manifest(
+                        origin, found_manifest, found_digest
                     )
-                    receipt_data = _canonical(receipt)
-                    if origin.exists(receipt_path):
-                        if origin.get(receipt_path) != receipt_data:
-                            raise ReleaseError("receipt_conflict")
-                    else:
-                        origin.put(receipt_path, receipt_data)
-                    state.record_event(
-                        "withdrawal_published",
-                        {
-                            "repo": repo,
-                            "sha": sha,
-                            "reason": reason,
-                            "manifest_digest": manifest_digest,
-                        },
-                        idempotency_key=f"withdrawal:{manifest_digest}",
+                    if found_pointer_digest is None:
+                        raise ReleaseError("stale_pointer")
+                    return _emit_withdrawal_receipt(
+                        state,
+                        origin,
+                        found_manifest,
+                        found_digest,
+                        found_withdrawal,
+                        found_pointer_digest,
+                        repo,
+                        sha,
+                        reason,
                     )
-                    return receipt
         raise ReleaseError("stale_pointer")
     previous_doc = json.loads(previous_bytes.decode("utf-8"))
     generation = previous_doc["generation"] + 1
@@ -1431,22 +1542,21 @@ def publish_withdrawal(
     prepared_at = utcnow()
     marker_key = f"withdrawal:{repo}:{sha}"
     previous_marker_raw = state.get_meta(marker_key)
-    state.set_meta(
-        marker_key,
-        json.dumps(
-            {
-                "prepared_at": prepared_at,
-                "reason": reason,
-                "manifest_digest": manifest_digest,
-            },
-            sort_keys=True,
-        ),
+    prepared_marker_raw = json.dumps(
+        {
+            "prepared_at": prepared_at,
+            "reason": reason,
+            "manifest_digest": manifest_digest,
+        },
+        sort_keys=True,
     )
+    state.set_meta(marker_key, prepared_marker_raw)
     if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
-        if previous_marker_raw is None:
-            state.delete_meta(marker_key)
-        else:
-            state.set_meta(marker_key, previous_marker_raw)
+        if state.get_meta(marker_key) == prepared_marker_raw:
+            if previous_marker_raw is None:
+                state.delete_meta(marker_key)
+            else:
+                state.set_meta(marker_key, previous_marker_raw)
         raise ReleaseError("pointer_cas_failed")
     state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
     state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
