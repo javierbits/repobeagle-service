@@ -226,17 +226,27 @@ branches before this handback:
   lineage and skips lineage walks when no withdrawal record exists; ordinary
   receipt recovery compares approval bindings (`head_generation`, `spec_hash`,
   `release_policy`) and fails closed when the parent manifest is unavailable.
+- **Twentieth Codex review findings:** ordinary recovery also checks submitted
+  entries' approval bindings against the published object; withdrawal catches
+  post-CAS pointer exceptions by verifying the installed pointer digest before
+  deciding whether to restore the marker; `LocalOrigin` unlock/close errors do
+  not turn a completed pointer replacement into an ambiguous failure; CI
+  documentation now reports that the latest hardening commit has no reported
+  GitHub check runs yet.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **252 tests passed on Python 3.11 and
+- Local full suite after final edits: **253 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
   was 25 tests.
 - Shell syntax: `for f in ops/*.sh; do bash -n "$f"; done` passed.
-- CI on PRs #28–#36: both `offline (3.11)` and `offline (3.12)` **passed** on
-  every PR after the propagated fixes.
+- CI status: the workflow runs on `pull_request` and `push` to `main`. Earlier
+  stacked PRs had green offline checks, but GitHub reported zero check runs
+  and zero commit statuses for the latest hardening commit on PR #36 at the
+  time of this handoff; do not treat the latest commit as CI-verified until a
+  workflow run completes.
 - CI runs are offline fixture-only; internet-dependent provider checks remain
   canary-style (live metadata dry run was executed manually, not in CI).
 - Test highlights: observation report fixtures; provider origin/budget/cache
@@ -296,8 +306,9 @@ See `docs/measurements.md`. Summary:
 - The only Faraday write was a temporary `/tmp/rbobs` module copy used to run
   the read-only observation report, removed immediately after. No app, unit,
   DB, spec, timer or observer file was changed.
-- **Local/GitHub:** nine stacked branches pushed and nine PRs open; all CI
-  checks pass. Nothing merged; no deployment performed.
+- **Local/GitHub:** nine stacked branches pushed and nine PRs open; the latest
+  hardening commit has no reported CI check runs yet. Nothing merged; no
+  deployment performed.
 
 ## 6. Remaining limitations and security risks
 

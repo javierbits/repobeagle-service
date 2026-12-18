@@ -125,8 +125,12 @@ class LocalOrigin:
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
+            except OSError:
+                pass
+            try:
                 os.close(lock_fd)
+            except OSError:
+                pass
 
     def audit_listing(self) -> list[dict[str, Any]]:
         rows = []

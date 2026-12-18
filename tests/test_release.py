@@ -2576,6 +2576,71 @@ class ReleaseTests(unittest.TestCase):
                 expected_previous_digest=pointer1, now=NOW,
             )
         self.assertEqual(ctx.exception.code, "stale_pointer")
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
+
+    def test_post_cas_exception_completes_withdrawal(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-post-cas-error")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        key = f"withdrawal:{REPO}:{A}"
+        marker = json.loads(self.state.get_meta(key))
+        marker["prepared_at"] = "2026-12-17T09:59:00Z"
+        marker["settled_at"] = "2026-12-17T10:00:00Z"
+        self.state.set_meta(key, json.dumps(marker, sort_keys=True))
+        fresh = self.approve_entry()
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[fresh],
+            expected_previous_digest=origin.pointer_digest(), now=NOW,
+        )
+        before_second = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        failed = {"done": False}
+
+        def replace_then_raise(data, expected):
+            result = real_atomic(data, expected)
+            if result and not failed["done"]:
+                failed["done"] = True
+                raise OSError("unlock failed after replace")
+            return result
+
+        origin.atomic_pointer = replace_then_raise
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=before_second, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 4)
+        marker = json.loads(self.state.get_meta(key))
+        self.assertEqual(marker["manifest_digest"], receipt["manifest_digest"])
+        self.assertEqual(marker["reason"], "second")
+        self.assertIn("settled_at", marker)
+        approvals = self.state.conn.execute(
+            "SELECT decision FROM approvals WHERE sha=? ORDER BY id", (A,)
+        ).fetchall()
+        self.assertEqual(approvals[-1]["decision"], "revoked")
+        retry = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=before_second, now=NOW,
+        )
+        self.assertEqual(retry["generation"], 4)
+        self.assertEqual(json.loads(self.state.get_meta(key))["manifest_digest"], receipt["manifest_digest"])
 
     def test_ordinary_recovery_fails_closed_when_parent_disappears(self):
         entry = self.approve_entry()
