@@ -368,13 +368,14 @@ See `docs/measurements.md`. Summary:
   request budgets/cooldowns are approximated, not full API simulation.
 - Render benchmark (re-measured after incremental counts/public projection):
   1k repos full 7.63 s / 5,301 files (11.6 MB), 3,000 rows examined; 10k full
-  145.51 s / 50,324 files (108.5 MB); no-op writes 0 files and 2 SQL
-  statements; single change writes 11 files and reads 1 raw report in 0.039 s
-  (1k, 32 SQL, 9 rows examined, 793 MB peak RSS) / 0.098 s (10k, 90 SQL,
-  784 MB peak RSS). A change still loads the affected legacy bucket and search
-  prefix (worst-case prefix distributions grow with catalog size; no O(1)
-  claim). 100k fixture is supported by `ops/bench_render.py` but was not
-  executed (projected linear full render and ~1.1 GB output).
+  145.51 s / 50,324 files (108.5 MB); 100k full 2,878.58 s / 500,504 files
+  (1.01 GiB), 300,000 rows examined; no-op writes 0 files and a small constant
+  number of SQL statements (3 in the 100k fixture); single change writes 11
+  files and reads 1 raw report in 0.039 s (1k, 32 SQL, 9 rows examined,
+  793 MB peak RSS) / 0.098 s (10k, 90 SQL, 784 MB peak RSS) / 0.26 s (100k,
+  358 SQL, 341 rows examined, 669 MiB peak RSS). A change still loads the
+  affected legacy bucket and search prefix (worst-case prefix distributions
+  grow with catalog size; no O(1) claim).
 
 ## 5. What is actually deployed and running
 
@@ -449,9 +450,10 @@ See `docs/measurements.md`. Summary:
 
 1. (Completed) Review PRs #28–#36 and the hardening commits; the offline suite
    runs on Python 3.11/3.12 and they are merged on main.
-2. Rehearse migration on a **copy** of the service-host state DB using
-   `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
-   rollback before any deployment.
+2. (Completed 18 December) Rehearsed migration on a read-only copy of the
+   service-host state DB using `python3 -m rb_service.migrate COPY --apply`;
+   schema 1→4 preserved `repos=3`, `scans=3`, `queue=0`; the pre-migration
+   backup restored to schema 1 with the same counts.
 3. Approve signing identity; release CLI dual-read verifier support; run
    controlled sign/verify/withdrawal/tamper tests with the approved identity.
 4. Schedule one complete legacy refresh in isolated shadow staging covering all
@@ -463,8 +465,9 @@ See `docs/measurements.md`. Summary:
    sample for GitHub/Hugging Face/ModelScope with `download`/`load`/`open`.
 6. Approve backup/alert/hosting decisions; configure encrypted off-host backup,
    weekly restore rehearsal and a private alert sink.
-7. Run the 100k render fixture and add a browser smoke check for the repository
-   mobile page; address any visual findings.
+7. (Completed 18 December) Ran the 100k render fixture and added
+   `ops/smoke_mobile.sh`; fixed the 375px repository header wrap and inspected
+   the clean 375×800 screenshot.
 8. Enable discovery/admission dry-run/health timers on a staging release via
    `ops/upgrade.sh`; keep scan/publish outward flags off until approved.
 9. After all gates pass and approval is recorded, execute the cutover sequence

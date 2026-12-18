@@ -63,8 +63,9 @@ staging output with `Cache-Control: no-store`.
 - Current assessment line includes risk, action, outcome, scan time, coverage,
   missing checks/tools, report JSON, signature bundle and read model links.
 - Findings are rendered from the public allowlist projection as inert escaped
-  text with severity, rule, file/line, evidence, implications, confidence and
-  remediation; scanner diagnostics are separate.
+  text with severity, rule, tool, file/line, evidence/meaning, snippet, evidence
+  tier, implications, confidence and remediation; scanner diagnostics are
+  separate.
 - Service pages are independently rendered from `public-assessment` evidence;
   the standalone CLI's offline HTML report remains separate (CLI #212).
 - Changes since the previous comparable scan, model-weight scope (format, size,
@@ -99,8 +100,9 @@ public-report projection (10k predates only the rows-examined counter). The
 100k fixture (`ops/bench_render.py --sizes 100000`) completed with full render
 2,878.58 s, no-op 0.0446 s / 0 writes / 3 SQL, and single change 0.26 s / 11
 files / 1 raw report / 358 SQL / 341 rows examined; peak RSS 669 MiB. A no-op
-pass writes zero files and performs two SQL statements; a single change writes
-11 files and reads only 1 raw report. However, a change still loads every row
+pass writes zero files and performs a small constant number of SQL statements
+(3 in the 100k fixture); a single change writes 11 files and reads only 1 raw
+report. However, a change still loads every row
 of the affected legacy bucket and search prefix, and a blank/one-character
 query shows a prompt instead of fetching all shards. Worst-case prefix
 distributions (for example every repo under one two-character prefix) make that
