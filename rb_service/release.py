@@ -656,6 +656,44 @@ def _find_ancestor_withdrawal(
     return None
 
 
+def _find_latest_withdrawal_manifest(
+    origin: Any,
+    start_manifest: dict[str, Any],
+    start_digest: str,
+    repo: str,
+    sha: str,
+) -> str | None:
+    manifest_doc = start_manifest
+    manifest_digest = start_digest
+    for _ in range(128):
+        withdrawals = manifest_doc.get("withdrawals", [])
+        if isinstance(withdrawals, list):
+            for item in withdrawals:
+                if (
+                    isinstance(item, dict)
+                    and item.get("repo") == repo
+                    and item.get("sha") == sha
+                    and item.get("reference_digest")
+                    == manifest_doc.get("parent_digest")
+                ):
+                    return manifest_digest
+        parent = manifest_doc.get("parent_digest")
+        if not isinstance(parent, str):
+            break
+        parent_path, _ = _manifest_paths(parent)
+        if not origin.exists(parent_path):
+            break
+        parent_bytes = origin.get(parent_path)
+        if sha256_hex(parent_bytes) != parent:
+            break
+        try:
+            manifest_doc = json.loads(parent_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            break
+        manifest_digest = parent
+    return None
+
+
 def _emit_withdrawal_receipt(
     state: State,
     origin: Any,
@@ -673,25 +711,41 @@ def _emit_withdrawal_receipt(
         existing_marker = json.loads(marker_raw) if marker_raw else None
     except (TypeError, ValueError):
         existing_marker = None
-    already_settled = isinstance(existing_marker, dict) and isinstance(
-        existing_marker.get("settled_at"), str
+    marker_manifest = (
+        existing_marker.get("manifest_digest")
+        if isinstance(existing_marker, dict)
+        else None
     )
-    if not already_settled:
-        state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
-        state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
-        if not isinstance(existing_marker, dict):
-            existing_marker = {}
-        existing_marker.update(
-            {
-                "prepared_at": existing_marker.get("prepared_at")
-                or withdrawal.get("withdrawn_at")
-                or utcnow(),
-                "settled_at": utcnow(),
-                "reason": reason,
-                "manifest_digest": manifest_digest,
-            }
+    different_owner = (
+        isinstance(existing_marker, dict)
+        and isinstance(marker_manifest, str)
+        and marker_manifest != manifest_digest
+    )
+    already_settled = (
+        isinstance(existing_marker, dict)
+        and isinstance(existing_marker.get("settled_at"), str)
+        and marker_manifest == manifest_digest
+    )
+    if not already_settled and not different_owner:
+        prepared_at = (
+            existing_marker.get("prepared_at")
+            if isinstance(existing_marker, dict)
+            and isinstance(existing_marker.get("prepared_at"), str)
+            else withdrawal.get("withdrawn_at") or utcnow()
         )
-        state.set_meta(marker_key, json.dumps(existing_marker, sort_keys=True))
+        new_marker = {
+            "prepared_at": prepared_at,
+            "settled_at": utcnow(),
+            "reason": reason,
+            "manifest_digest": manifest_digest,
+        }
+        if state.compare_and_set_meta(
+            marker_key,
+            marker_raw,
+            json.dumps(new_marker, sort_keys=True),
+        ):
+            state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
+            state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
     receipt = ReleaseReceipt(
         release_id=manifest_digest,
         generation=int(manifest_doc["generation"]),
@@ -1019,6 +1073,11 @@ def publish_release(
             withdrawal.get("repo") == repo and withdrawal.get("sha") == sha
             for withdrawal in previous_withdrawals
         )
+        latest_withdrawal_digest = None
+        if has_withdrawal and previous_doc is not None and parent_digest:
+            latest_withdrawal_digest = _find_latest_withdrawal_manifest(
+                origin, previous_doc, parent_digest, repo, sha
+            )
         marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
         marker = None
         blocked_at: list[str] = []
@@ -1034,6 +1093,8 @@ def publish_release(
                 or not isinstance(marker.get("prepared_at"), str)
                 or not isinstance(marker.get("settled_at"), str)
             ):
+                raise ReleaseError("withdrawn_requires_fresh_approval")
+            if has_withdrawal and marker.get("manifest_digest") != latest_withdrawal_digest:
                 raise ReleaseError("withdrawn_requires_fresh_approval")
             blocked_at.extend([marker["prepared_at"], marker["settled_at"]])
         if blocked_at:
@@ -1550,13 +1611,14 @@ def publish_withdrawal(
         },
         sort_keys=True,
     )
-    state.set_meta(marker_key, prepared_marker_raw)
+    if not state.compare_and_set_meta(
+        marker_key, previous_marker_raw, prepared_marker_raw
+    ):
+        raise ReleaseError("pointer_cas_failed")
     if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
-        if state.get_meta(marker_key) == prepared_marker_raw:
-            if previous_marker_raw is None:
-                state.delete_meta(marker_key)
-            else:
-                state.set_meta(marker_key, previous_marker_raw)
+        state.compare_and_set_meta(
+            marker_key, prepared_marker_raw, previous_marker_raw
+        )
         raise ReleaseError("pointer_cas_failed")
     state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
     state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
