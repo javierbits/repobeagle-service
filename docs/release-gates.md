@@ -1,6 +1,6 @@
 # Production rehearsal and release gates (PR I)
 
-**No production cutover was made.** The existing weekly CLI workflow remains the
+**No production cutover was made.** The existing CLI index workflow remains the
 public publisher. Do not change production DNS/TLS, signing identity, budget or
 cut over without explicit owner approval; repository visibility/Apache-2.0
 licensing was approved separately under #11.
@@ -162,9 +162,10 @@ All listed drills are automated offline tests (no production credentials):
 1. Announce maintenance privately. Freeze candidate promotion and capture the
    previous release ID, signed manifest, routing, cache behavior, TTL, storage
    inventory and deployment configuration.
-2. In the CLI repository, remove or disable the temporary Monday schedule
-   **and** prevent manual/retry/other legacy production writes. Preserve
-   fixture-only CI, local CLI indexing and a documented recovery process.
+2. In the CLI repository, remove or disable the temporary schedule and other
+   legacy publishing triggers, and prevent manual/retry/other legacy production
+   writes. Preserve fixture-only CI, local CLI indexing and a documented
+   recovery process.
    Fence credentials or enforce a central writer token so an old workflow
    rerun cannot bypass the change. Drain active/queued deployments and confirm
    the legacy generation is stable.
@@ -198,8 +199,8 @@ All listed drills are automated offline tests (no production credentials):
 
 ## Remaining decisions requiring owner approval
 
-- Stacked PRs #16/#18/#28–#36 and follow-up docs merges are merged on main; no
-  production cutover yet.
+- Stacked PRs #16/#18/#28–#36, post-review PRs #46–#48 and follow-up docs
+  PRs #49–#50 are merged on main; no production cutover yet.
 - Production signing identity and rotation/dual-read plan (separate from CLI #206).
 - Shadow run window against a real legacy refresh; cutover window.
 - Hosting provider, CDN/cache policy, domain/TLS confirmation and budget.

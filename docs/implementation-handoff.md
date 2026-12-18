@@ -1,7 +1,7 @@
 # RepoBeagle Service implementation handoff
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
-Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#48
+Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#50
 (issues #43–#45 closed) are on main; main has 296 offline tests passing on
 Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
 cutover, DNS/TLS change, paid infrastructure or live notification channel was
@@ -57,6 +57,8 @@ original stack):
 | #46 | `feat/rehearsal-evidence` | `main` | Release evidence templates, bundle sealing and go/no-go CLI |
 | #47 | `fix/upgrade-recovery` | `main` | Signed backup/upgrade recovery, rollback compensation and descriptor-bound release operations |
 | #48 | `feat/curated-worker-integration` | `main` | Curated bootstrap, managed relay, strict worker spec and provider outcomes |
+| #49 | `docs/post-review-status` | `main` | Record merged post-review PRs and 296-test main status |
+| #50 | `fix/mobile-repo-header` | `main` | Keep repository header brand intact on narrow screens |
 
 CI repair commits were propagated to earlier PR branches (migration test uses
 current schema version; publisher creates DB parent; backup reserve override
@@ -292,7 +294,8 @@ zero checks and zero runs because the base CI repairs conflicted in
 `ops/backup.py`. The workflow listens to pull requests and pushes to main
 only. Syncing #35 into the topic branch at `e6067e6` preserved the exact
 tree, cleared the conflict and passed both jobs in [run 50250814766](https://github.com/javierbits/repobeagle-service/actions/runs/50250814766).
-Check each subsequent head with `gh pr checks 36` before integration.
+Historically, each subsequent head was checked with `gh pr checks` before
+integration.
 
 ### Stack review and integration decision
 
@@ -308,7 +311,7 @@ cumulative test methods in each branch, including 25 from #18.
 | #31 | 104 | Checkpoint recovery and admission caps. The measured simulation does not establish backlog recovery. |
 | #32 | 117 | Lease loss, bounded worker output and incomplete coverage. Keep pilot OSV and trust gaps visible. |
 | #33 | 127 | Disclosure, generation verification, pointer failures and withdrawals. Signing remains rehearsal-only. |
-| #34 | 135 | Incremental rebuilds and link checks. Prefix cost and the narrow repository page still need measurement. |
+| #34 | 135 | Incremental rebuilds and link checks. Prefix cost was later measured at 100k; the narrow repository page was verified at 375px after #50. |
 | #35 | 146 | Role locks, backup integrity and alerts. Check the stock unit and rollback limitations in [operations](operations.md). |
 | #36 | 273 | Cross-stack hardening, shadow coverage and explicit evidence gates. See [release gates](release-gates.md) for the blocked production decision. |
 
@@ -322,7 +325,7 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 ### Original offline snapshot
 
 - Local full suite after final edits: **296 tests passed on main on Python 3.11
-  and 3.12** after PRs #46–#48 (original stack snapshot: 272 tests;
+  and 3.12** after PRs #46–#50 (original stack snapshot: 272 tests;
   `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. Baseline
@@ -365,13 +368,14 @@ See `docs/measurements.md`. Summary:
   request budgets/cooldowns are approximated, not full API simulation.
 - Render benchmark (re-measured after incremental counts/public projection):
   1k repos full 7.63 s / 5,301 files (11.6 MB), 3,000 rows examined; 10k full
-  145.51 s / 50,324 files (108.5 MB); no-op writes 0 files and 2 SQL
-  statements; single change writes 11 files and reads 1 raw report in 0.039 s
-  (1k, 32 SQL, 9 rows examined, 793 MB peak RSS) / 0.098 s (10k, 90 SQL,
-  784 MB peak RSS). A change still loads the affected legacy bucket and search
-  prefix (worst-case prefix distributions grow with catalog size; no O(1)
-  claim). 100k fixture is supported by `ops/bench_render.py` but was not
-  executed (projected linear full render and ~1.1 GB output).
+  145.51 s / 50,324 files (108.5 MB); 100k full 2,878.58 s / 500,504 files
+  (1.01 GiB), 300,000 rows examined; no-op writes 0 files and a small constant
+  number of SQL statements (3 in the 100k fixture); single change writes 11
+  files and reads 1 raw report in 0.039 s (1k, 32 SQL, 9 rows examined,
+  793 MB peak RSS) / 0.098 s (10k, 90 SQL, 784 MB peak RSS) / 0.26 s (100k,
+  358 SQL, 341 rows examined, 669 MiB peak RSS). A change still loads the
+  affected legacy bucket and search prefix (worst-case prefix distributions
+  grow with catalog size; no O(1) claim).
 
 ## 5. What is actually deployed and running
 
@@ -392,7 +396,9 @@ See `docs/measurements.md`. Summary:
 - Pilot OSV and GitHub trust tools still return `ok:false` without explicit
   reason/version; all three pilot attempts are partial (`complete=0`,
   `tools_ok=0`). Resolution needs offline dated OSV snapshot / provider-bound
-  trust and CLI explicit tool states; do not waive or relabel to turn green.
+  trust and alignment of the CLI tool-state vocabulary (`completed`,
+  `unavailable`, `timed_out`, `failed`, `skipped`, `partial`) with the service
+  taxonomy; do not waive or relabel to turn green.
 - No production signing identity, trust root, rotation/dual-read or
   transparency-log policy approved. Local cosign keys are rehearsal only.
 - No real shadow run across a scheduled legacy refresh; no cutover approval.
@@ -405,10 +411,11 @@ See `docs/measurements.md`. Summary:
 - Alerts delivery is disabled by default; no live channel/incident contact.
 - Broad auto-enqueue remains off; admission is dry-run by default. Canary
   expansion and freshness target need approval.
-- Render benchmark 100k not run; worst-case prefix/bucket rebuild and browser
-  memory are not measured; repository page 375px headless Chromium screenshot
-  hung (index 375px and desktop, repo desktop screenshots were inspected;
-  narrow repo layout covered by fixture/CSS checks only).
+- Render benchmark 100k completed (full render 2,878.58 s, single change
+  0.26 s); worst-case prefix/bucket rebuild and browser memory remain
+  unmeasured. Repository page 375×800 headless Chromium screenshot verified
+  after header wrap fix (#50); `ops/smoke_mobile.sh` reproduces it (index
+  screenshots require HTTP, not `file://`).
 - GitHub LFS pointers remain git-object references (not resolved to SHA-256);
   ModelScope visibility assumes observed `Visibility == 5` enum; unsupported
   values are held unknown. These are documented manifest limitations.
@@ -417,7 +424,7 @@ See `docs/measurements.md`. Summary:
   than hiding it.
 - Optional §13 work (clients/watches/lineage) is not started; open-source
   readiness is completed in `docs/open-source.md`; CLI coordination issues
-  including #203, #206 and #207 remain in the CLI repository.
+  #201–#207 and #212 remain in the CLI repository.
 - A few operator scripts (`ops/backup.py`, `ops/restore.py`, `ops/gc.py`,
   `ops/bench_*.py`) are invoked as Python modules with the checkout on
   `PYTHONPATH`; runbook commands reflect that.
@@ -443,22 +450,24 @@ See `docs/measurements.md`. Summary:
 
 1. (Completed) Review PRs #28–#36 and the hardening commits; the offline suite
    runs on Python 3.11/3.12 and they are merged on main.
-2. Rehearse migration on a **copy** of the service-host state DB using
-   `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
-   rollback before any deployment.
+2. (Completed 18 December) Rehearsed migration on a read-only copy of the
+   service-host state DB using `python3 -m rb_service.migrate COPY --apply`;
+   schema 1→4 preserved `repos=3`, `scans=3`, `queue=0`; the pre-migration
+   backup restored to schema 1 with the same counts.
 3. Approve signing identity; release CLI dual-read verifier support; run
    controlled sign/verify/withdrawal/tamper tests with the approved identity.
 4. Schedule one complete legacy refresh in isolated shadow staging covering all
    three curated sources; capture baseline/post/candidate; run
    `python3 -m rb_service.shadow`; resolve every discrepancy with a named owner
    and fill the go/no-go evidence keys, including `matched_provider_counts`.
-5. Deliver CLI changes: explicit tool states/versions, offline OSV snapshot,
-   provider-bound trust, #207 regression corpus; rerun a controlled sample for
-   GitHub/Hugging Face/ModelScope with `download`/`load`/`open`.
+5. Deliver CLI changes: tool-state vocabulary alignment/versions, offline OSV
+   snapshot, provider-bound trust, #207 regression corpus; rerun a controlled
+   sample for GitHub/Hugging Face/ModelScope with `download`/`load`/`open`.
 6. Approve backup/alert/hosting decisions; configure encrypted off-host backup,
    weekly restore rehearsal and a private alert sink.
-7. Run the 100k render fixture and add a browser smoke check for the repository
-   mobile page; address any visual findings.
+7. (Completed 18 December) Ran the 100k render fixture and added
+   `ops/smoke_mobile.sh`; fixed the 375px repository header wrap and inspected
+   the clean 375×800 screenshot.
 8. Enable discovery/admission dry-run/health timers on a staging release via
    `ops/upgrade.sh`; keep scan/publish outward flags off until approved.
 9. After all gates pass and approval is recorded, execute the cutover sequence

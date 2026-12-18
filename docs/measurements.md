@@ -67,23 +67,35 @@ approximated by event fields, not full provider API simulation.
 | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: |
 | 1,000 | 7.63 s | 5,301 (11.6 MB) | 0 | 0.0002 s / 0 / 2 | 0.039 s | 11 files (82 KB) / 1 / 32 / 9 rows | 793 MB |
 | 10,000 | 145.51 s | 50,324 (108.5 MB) | 0 | 0.0005 s / 0 / 2 | 0.098 s | 11 files (110 KB) / 1 / 90 | 784 MB |
+| 100,000 | 2,878.58 s | 500,504 (1.01 GiB) | 0 | 0.0446 s / 0 / 3 | 0.26 s | 11 files (398 KiB) / 1 / 358 / 341 rows | 669 MiB |
 
-Both rows were re-measured 18 December after incremental search counts and
-the public-report projection (the 10k run predates only the rows-examined
-counter). Full render 1k examined 3,000 rows; single change examined 9 rows
-(dirty row + affected legacy bucket + affected prefix old/new). 100k was not
-executed (projected linear full-render cost and ~1.1 GB generated output); the
-fixture script supports it. A no-op pass writes zero files. A single change
-writes 11 files and reads only 1 raw report, but it still examines every row in
-the affected legacy bucket and search prefix: worst-case prefix/bucket
-distributions are not bounded independent of catalog size, so no O(1) claim is
-made.
+The 1k and 10k rows were re-measured 18 December after incremental search
+counts and the public-report projection (the 10k run predates only the
+rows-examined counter). The 100k fixture (`ops/bench_render.py --sizes
+100000`) completed on 18 December: full render 2,878.58 s and 500,504 files
+(1,084,749,346 bytes); no-op 0.0446 s, 0 writes and 3 SQL statements; single
+change 0.26 s, 11 files written (407,495 bytes), 9 files read including 1 raw
+report, 358 SQL statements and 341 rows examined; peak RSS 669 MiB. Full
+render 1k examined 3,000 rows; single change examined 9 rows (dirty row +
+affected legacy bucket + affected prefix old/new). A no-op pass writes zero
+files. A single change writes 11 files and reads only 1 raw report, but it
+still examines every row in the affected legacy bucket and search prefix:
+worst-case prefix/bucket distributions are not bounded independent of catalog
+size, so no O(1) claim is made.
+
+## Migration rehearsal on a service-host copy
+
+18 December 2026: a read-only SQLite backup of the Faraday service-host state
+database was copied locally and rehearsed without modifying the host DB.
+`python3 -m rb_service.migrate COPY --apply` upgraded schema 1 → 4 while
+preserving `repos=3`, `scans=3`, `queue=0`; the pre-migration backup restored
+to schema 1 with the same counts.
 
 ## Test suite
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
 - Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
-  3.12 locally; current main after PRs #46–#48: 296 tests passing on both
+  3.12 locally; current main after PRs #46–#50: 296 tests passing on both
   interpreters (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
 - Use `gh pr checks NUMBER` or `gh run list --branch main` for current CI results.
