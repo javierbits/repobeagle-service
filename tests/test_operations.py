@@ -866,6 +866,15 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
         self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
         self.assertFalse((units / "repobeagle-b.timer").exists())
+        # Failed unit restore keeps the complete pre-restore set.
+        (units / "repobeagle-b.timer").write_text("CURRENT-B\n")
+        calls.clear()
+        with mock.patch("rb_service.deploy.os.replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "unit install failed"):
+                deploy.restore_units(backup, units)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-b.timer").read_text(), "CURRENT-B\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
         data = self.root / "symlink-data"
         (data / "releases" / "r1").mkdir(parents=True)
         os.symlink("/etc", data / "current")
@@ -874,6 +883,13 @@ class DeployTests(unittest.TestCase):
         os.unlink(data / "current")
         os.symlink("releases/r1", data / "current")
         self.assertEqual(deploy.current_release_id(data), "r1")
+        os.symlink(data / "releases" / "r1", data / "releases" / "r-link")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            deploy.switch_release(data, "r-link")
+        os.unlink(data / "current")
+        os.symlink("releases/r-link", data / "current")
+        with self.assertRaisesRegex(ValueError, "not managed"):
+            deploy.current_release_id(data)
 
     def test_install_units_and_upgrade_records(self):
         ops = self.src / "ops"
@@ -1142,6 +1158,42 @@ class BackupRestoreGcCostTests(unittest.TestCase):
             finally:
                 conn.close()
             restore_mod.discard_rollback(kept["rollback_dir"])
+            kept2 = restore_mod.restore_runtime_data(
+                backup_dir, target, restore_modes=False, keep_rollback=True
+            )
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','live2')")
+            conn.commit()
+            conn.close()
+            manifest_path = Path(kept2["rollback_dir"]) / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["files"] = [item for item in manifest["files"] if item != "state.sqlite3"]
+            manifest_path.write_text(json.dumps(manifest, sort_keys=True))
+            with self.assertRaisesRegex(ValueError, "digest inventory"):
+                restore_mod.restore_previous(kept2["rollback_dir"], target)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "live2",
+                )
+            finally:
+                conn.close()
+            restore_mod.discard_rollback(kept2["rollback_dir"])
+            # Signed inventory with empty database metadata must fail closed.
+            import hmac
+
+            broken = self.root / "broken-db-meta"
+            shutil.copytree(backup_dir, broken)
+            doc = json.loads((broken / "inventory.json").read_bytes())
+            doc["databases"]["state.sqlite3"] = {}
+            raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            (broken / "inventory.json").write_bytes(raw)
+            (broken / "inventory.sig").write_text(
+                hmac.new(b"test-key", raw, hashlib.sha256).hexdigest() + "\n"
+            )
+            with self.assertRaisesRegex(ValueError, "invalid database inventory"):
+                restore_mod.verify_inventory(broken)
 
     def test_gc_dry_run_backup_gate_grace_and_holds(self):
         old = self.site / "evidence" / "old.json"

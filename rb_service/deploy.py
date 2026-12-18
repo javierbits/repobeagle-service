@@ -158,6 +158,8 @@ def stage_release(
 
 def verify_release(release_dir: str | Path) -> dict[str, Any]:
     release_dir = Path(release_dir)
+    if release_dir.is_symlink():
+        raise ValueError("release directory must not be a symlink")
     manifest_path = release_dir / RELEASE_MANIFEST
     if not manifest_path.is_file():
         raise ValueError("partial or incomplete release: missing manifest")
@@ -223,10 +225,16 @@ def _release_path(releases_root: Path, release_id: str) -> Path:
 def switch_release(
     data_dir: str | Path, release_id: str, *, allow_legacy: bool = False
 ) -> dict[str, Any]:
-    data_dir = Path(data_dir)
+    data_dir = Path(data_dir).resolve()
     releases_root = data_dir / "releases"
+    if releases_root.is_symlink():
+        raise ValueError("releases root must not be a symlink")
     target = _release_path(releases_root, release_id)
+    if target.is_symlink():
+        raise ValueError("release directory must not be a symlink")
     manifest = verify_release(target)
+    if target.resolve().parent != releases_root.resolve() or target.resolve().name != release_id:
+        raise ValueError("release directory escapes releases root")
     current = data_dir / "current"
     legacy = data_dir / "app"
     if current.exists() or current.is_symlink():
@@ -368,12 +376,37 @@ def restore_units(backup_file: str | Path, units_dir: str | Path) -> list[str]:
         except ValueError as exc:
             raise ValueError("invalid unit backup payload") from exc
     units_dir.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, bytes] = {}
     for pattern in ("repobeagle-*.service", "repobeagle-*.timer"):
         for path in units_dir.glob(pattern):
-            if path.is_file() and path.name not in restored:
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("invalid existing unit file: " + path.name)
+            existing[path.name] = path.read_bytes()
+    temps: dict[str, Path] = {}
+    try:
+        for name, data in restored.items():
+            temp = units_dir / f".{name}.restore-tmp-{os.getpid()}"
+            temp.write_bytes(data)
+            os.chmod(temp, 0o600)
+            temps[name] = temp
+        for name, temp in temps.items():
+            os.replace(temp, units_dir / name)
+        for name in sorted(set(existing) - set(restored)):
+            path = units_dir / name
+            if path.exists():
                 path.unlink()
-    for name, data in restored.items():
-        _write_atomic_private(units_dir / name, data)
+    except Exception:
+        for name in set(restored) - set(existing):
+            path = units_dir / name
+            if path.exists():
+                path.unlink()
+        for name, data in existing.items():
+            _write_atomic_private(units_dir / name, data)
+        raise
+    finally:
+        for temp in temps.values():
+            if temp.exists():
+                temp.unlink()
     return sorted(restored)
 
 
@@ -430,8 +463,17 @@ def current_release_id(data_dir: str | Path) -> str | None:
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", parts[1])
     ):
         raise ValueError("current is not a managed release symlink")
-    if not (data_path / "releases" / parts[1]).is_dir():
-        raise ValueError("current release target missing")
+    releases_root = data_path / "releases"
+    if releases_root.is_symlink():
+        raise ValueError("releases root must not be a symlink")
+    release_dir = releases_root / parts[1]
+    if (
+        release_dir.is_symlink()
+        or not release_dir.is_dir()
+        or release_dir.resolve().parent != releases_root.resolve()
+        or release_dir.resolve().name != parts[1]
+    ):
+        raise ValueError("current release target is not managed")
     return parts[1]
 
 

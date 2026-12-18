@@ -66,20 +66,51 @@ capture_timer_state() {
 }
 
 restore_previous_timers() {
+  local rc=0
   if has_systemctl && [[ -n "$timer_state_file" && -f "$timer_state_file" ]]; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || rc=1
     while IFS=$'\t' read -r unit active enabled; do
       [[ -n "$unit" ]] || continue
       if [[ "$enabled" == "enabled" ]]; then
-        systemctl --user enable "$unit" >/dev/null 2>&1 || true
+        systemctl --user enable "$unit" >/dev/null 2>&1 || rc=1
+      else
+        systemctl --user disable "$unit" >/dev/null 2>&1 || rc=1
       fi
       if [[ "$active" == "active" ]]; then
-        systemctl --user start "$unit" >/dev/null 2>&1 || true
+        systemctl --user start "$unit" >/dev/null 2>&1 || rc=1
+      else
+        systemctl --user stop "$unit" >/dev/null 2>&1 || true
       fi
     done < "$timer_state_file"
   fi
   if [[ -n "$timer_state_file" ]]; then
     rm -f "$timer_state_file"
   fi
+  return "$rc"
+}
+
+quiesce_for_compensation() {
+  local active
+  if has_systemctl; then
+    if ! systemctl --user stop "${timer_units[@]}" "${service_units[@]}"; then
+      return 1
+    fi
+    for _ in $(seq 1 30); do
+      active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
+      if ! printf '%s\n' "$active" | grep -qx 'active'; then
+        break
+      fi
+      sleep 1
+    done
+    active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
+    if printf '%s\n' "$active" | grep -qx 'active'; then
+      return 1
+    fi
+  fi
+  if ! flock -n 9; then
+    return 1
+  fi
+  return 0
 }
 
 stop_timers() {
@@ -146,36 +177,38 @@ cleanup() {
   fi
   if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
     if [[ $switched -eq 1 ]]; then
-      if has_systemctl; then
-        systemctl --user stop "${timer_units[@]}" "${service_units[@]}" >/dev/null 2>&1 || true
-      fi
-      if [[ "$cmd" == "rollback" ]]; then
-        if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
-          python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
-        fi
-        if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
-          python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
-        fi
-        if [[ -n "$rollback_previous_release" && -d "$data_dir/releases/$rollback_previous_release" ]]; then
-          python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
-        else
-          safe_to_restart=0
-        fi
-      else
-        if [[ -z "$previous_release" || ! -d "$data_dir/releases/$previous_release" ]]; then
-          safe_to_restart=0
-        else
+      if quiesce_for_compensation; then
+        if [[ "$cmd" == "rollback" ]]; then
           if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
             python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
           fi
-          python3 -m rb_service.deploy rollback "$data_dir" "$previous_release" >/dev/null 2>&1 || safe_to_restart=0
-          if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
-            restore_runtime_from_backup || safe_to_restart=0
+          if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+            python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
+          fi
+          if [[ -n "$rollback_previous_release" && -d "$data_dir/releases/$rollback_previous_release" ]]; then
+            python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
+          else
+            safe_to_restart=0
+          fi
+        else
+          if [[ -z "$previous_release" || ! -d "$data_dir/releases/$previous_release" ]]; then
+            safe_to_restart=0
+          else
+            if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+              python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+            fi
+            python3 -m rb_service.deploy rollback "$data_dir" "$previous_release" >/dev/null 2>&1 || safe_to_restart=0
+            if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
+              restore_runtime_from_backup || safe_to_restart=0
+            fi
           fi
         fi
-      fi
-      if [[ $safe_to_restart -eq 1 ]]; then
-        restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
+        if [[ $safe_to_restart -eq 1 ]]; then
+          restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
+        fi
+      else
+        echo "could not confirm writer quiescence; skipping live compensation" >&2
+        safe_to_restart=0
       fi
     else
       if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
@@ -192,7 +225,7 @@ cleanup() {
         fi
       fi
       if [[ $safe_to_restart -eq 1 ]]; then
-        restore_previous_timers >/dev/null 2>&1 || true
+        restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
       fi
     fi
     if [[ $safe_to_restart -eq 0 ]]; then
@@ -353,10 +386,9 @@ PY
     [[ -n "$current_release" ]] || { echo "current release is not managed" >&2; exit 1; }
     rollback_previous_release="$current_release"
     record_line=$(python3 - "$data_dir" "$current_release" "$release_id" <<'PY'
-import hashlib
 import sys
 from pathlib import Path
-from ops.restore import verify_inventory
+from ops.restore import verify_inventory_with_digest
 from rb_service import deploy
 
 data_dir, current, target = sys.argv[1:]
@@ -368,8 +400,7 @@ if record.get("previous_release") != target:
 backup = Path(str(record.get("backup") or ""))
 if not backup.is_dir():
     raise SystemExit("recorded backup missing")
-inventory = verify_inventory(backup)
-digest = hashlib.sha256((backup / "inventory.json").read_bytes()).hexdigest()
+inventory, digest = verify_inventory_with_digest(backup)
 if record.get("backup_inventory_digest") != digest:
     raise SystemExit("recorded backup inventory digest mismatch")
 if record.get("commit") != inventory.get("source_commit"):

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -23,7 +24,9 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> dict:
+def _verify_inventory_bytes(
+    backup_dir: Path, *, require_signature: bool = True
+) -> tuple[dict, bytes]:
     inventory_path = backup_dir / "inventory.json"
     if not inventory_path.is_file():
         raise ValueError("missing inventory.json")
@@ -71,16 +74,45 @@ def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> di
     databases = inventory.get("databases")
     if not isinstance(databases, dict):
         raise ValueError("missing database inventory")
-    for name in databases:
+    for name, meta in databases.items():
         rel = "observer/observations.sqlite3" if name == "observer" else name
         if rel not in expected_files:
-            raise ValueError("declared database missing from backup files: " + str(name))
-    return inventory
+            raise ValueError("missing required database: " + str(name))
+        if (
+            not isinstance(meta, dict)
+            or meta.get("integrity") != "ok"
+            or not isinstance(meta.get("tables"), dict)
+            or not meta["tables"]
+        ):
+            raise ValueError("invalid database inventory: " + str(name))
+        for table, count in meta["tables"].items():
+            if (
+                not isinstance(table, str)
+                or not table
+                or not isinstance(count, int)
+                or isinstance(count, bool)
+                or count < 0
+            ):
+                raise ValueError("invalid database table count inventory")
+    return inventory, data
+
+
+def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> dict:
+    return _verify_inventory_bytes(backup_dir, require_signature=require_signature)[0]
 
 
 def verify_inventory(backup_dir: str | Path, *, require_signature: bool = True) -> dict:
     """Verify a sealed backup inventory, signatures and every file digest."""
     return _verify_inventory(Path(backup_dir).resolve(), require_signature=require_signature)
+
+
+def verify_inventory_with_digest(
+    backup_dir: str | Path, *, require_signature: bool = True
+) -> tuple[dict, str]:
+    inventory, data = _verify_inventory_bytes(
+        Path(backup_dir).resolve(), require_signature=require_signature
+    )
+    return inventory, hashlib.sha256(data).hexdigest()
 
 
 def _atomic_copy(source: Path, target: Path) -> None:
@@ -101,6 +133,12 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
     The complete manifest, saved files and digests are validated and staged
     before any live file is touched.
     """
+    allowed_targets = {
+        "state.sqlite3",
+        "vault/archive.sqlite3",
+        "vault/publisher.sqlite3",
+        "modes.json",
+    }
     rollback_dir = Path(rollback_dir).resolve()
     data_dir = Path(data_dir).resolve()
     manifest_path = rollback_dir / "manifest.json"
@@ -113,17 +151,24 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
     targets = manifest.get("targets")
     files = manifest.get("files")
     digests = manifest.get("digests")
+    absent_targets = manifest.get("absent_targets")
     if (
         not isinstance(targets, list)
         or not isinstance(files, list)
         or not isinstance(digests, dict)
+        or not isinstance(absent_targets, list)
     ):
         raise ValueError("invalid restore rollback manifest")
     target_set = set()
     for rel in targets:
-        if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
+        if not isinstance(rel, str) or rel not in allowed_targets or rel in target_set:
             raise ValueError("unsafe restore target")
         target_set.add(rel)
+    absent_set = set()
+    for rel in absent_targets:
+        if not isinstance(rel, str) or rel not in target_set or rel in absent_set:
+            raise ValueError("invalid absent rollback target")
+        absent_set.add(rel)
     file_set = set()
     for candidate in files:
         if (
@@ -132,18 +177,37 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
             or ".." in candidate.split("/")
         ):
             raise ValueError("unsafe restore rollback file")
+        if candidate in file_set:
+            raise ValueError("duplicate restore rollback file")
         base = candidate
+        sidecar = False
         for suffix in ("-wal", "-shm"):
             if candidate.endswith(suffix):
                 base = candidate[: -len(suffix)]
+                sidecar = True
                 break
         if base not in target_set:
             raise ValueError("rollback file does not match a restore target")
+        if sidecar and not base.endswith(".sqlite3"):
+            raise ValueError("rollback sidecar does not match a sqlite target")
+        file_set.add(candidate)
+    if set(digests) != file_set:
+        raise ValueError("rollback digest inventory does not match files")
+    present_targets = {candidate for candidate in file_set if candidate in target_set}
+    if present_targets & absent_set:
+        raise ValueError("rollback target both present and absent")
+    if target_set != present_targets | absent_set:
+        raise ValueError("rollback manifest target coverage mismatch")
+    for candidate in files:
         expected = digests.get(candidate)
         source = rollback_dir / candidate
-        if not isinstance(expected, str) or not source.is_file() or _digest(source) != expected:
+        if (
+            not isinstance(expected, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", expected)
+            or not source.is_file()
+            or _digest(source) != expected
+        ):
             raise ValueError("restore rollback file missing or corrupted: " + candidate)
-        file_set.add(candidate)
     stage = Path(tempfile.mkdtemp(prefix=".restore-compensate-", dir=data_dir))
     try:
         os.chmod(stage, 0o700)
@@ -152,24 +216,29 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
             staged.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(rollback_dir / candidate, staged)
             os.chmod(staged, 0o600)
+            if _digest(staged) != digests[candidate]:
+                raise ValueError("staged rollback digest mismatch: " + candidate)
         for rel in targets:
-            if rel in file_set:
+            candidates = (rel, rel + "-wal", rel + "-shm") if rel.endswith(".sqlite3") else (rel,)
+            if rel in absent_set:
+                for candidate in candidates:
+                    path = data_dir / candidate
+                    if path.is_file():
+                        path.unlink()
+                continue
+            if rel.endswith(".sqlite3"):
                 for suffix in ("-wal", "-shm"):
                     sidecar = rel + suffix
                     if sidecar not in file_set:
                         path = data_dir / sidecar
                         if path.is_file():
                             path.unlink()
-                _atomic_copy(stage / rel, data_dir / rel)
+            _atomic_copy(stage / rel, data_dir / rel)
+            if rel.endswith(".sqlite3"):
                 for suffix in ("-wal", "-shm"):
                     sidecar = rel + suffix
                     if sidecar in file_set:
                         _atomic_copy(stage / sidecar, data_dir / sidecar)
-            else:
-                for candidate in (rel, rel + "-wal", rel + "-shm"):
-                    path = data_dir / candidate
-                    if path.is_file():
-                        path.unlink()
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return {"ok": True, "restored": targets}
@@ -203,8 +272,10 @@ def restore_runtime_data(
     """
     backup_dir = Path(backup_dir).resolve()
     data_dir = Path(data_dir).resolve()
-    inventory = verify_inventory(backup_dir, require_signature=require_signature)
-    inventory_digest = hashlib.sha256((backup_dir / "inventory.json").read_bytes()).hexdigest()
+    inventory, inventory_bytes = _verify_inventory_bytes(
+        backup_dir, require_signature=require_signature
+    )
+    inventory_digest = hashlib.sha256(inventory_bytes).hexdigest()
     if expected_inventory_digest is not None and inventory_digest != expected_inventory_digest:
         raise ValueError("backup inventory digest mismatch")
     if not data_dir.is_dir():
@@ -219,8 +290,21 @@ def restore_runtime_data(
         databases = inventory.get("databases")
         if not isinstance(databases, dict) or "state.sqlite3" not in databases:
             raise ValueError("backup missing state.sqlite3")
+        allowed_databases = {
+            "state.sqlite3",
+            "vault/archive.sqlite3",
+            "vault/publisher.sqlite3",
+            "observer",
+        }
+        unknown_databases = set(databases) - allowed_databases
+        if unknown_databases:
+            raise ValueError("unknown declared database: " + sorted(unknown_databases)[0])
         for rel in ("state.sqlite3", "vault/archive.sqlite3", "vault/publisher.sqlite3"):
-            if rel in databases and (backup_dir / rel).is_file():
+            if rel in databases:
+                if not (backup_dir / rel).is_file():
+                    raise ValueError("missing declared database: " + rel)
+                if not isinstance((databases.get(rel) or {}).get("tables"), dict):
+                    raise ValueError("missing table inventory for database: " + rel)
                 targets.append(rel)
     if restore_modes and (backup_dir / "modes.json").is_file():
         targets.append("modes.json")
@@ -252,10 +336,13 @@ def restore_runtime_data(
                 raise ValueError("staged restore file digest mismatch: " + rel)
             if rel.endswith(".sqlite3"):
                 expected = (inventory.get("databases", {}).get(rel) or {}).get("tables")
+                if not isinstance(expected, dict):
+                    raise ValueError("missing table inventory for database: " + rel)
                 _check_db(staged, expected)
-        manifest = {"targets": targets, "files": [], "digests": {}}
+        manifest = {"targets": targets, "files": [], "digests": {}, "absent_targets": []}
         for rel in targets:
-            for candidate in (rel, rel + "-wal", rel + "-shm"):
+            candidates = (rel, rel + "-wal", rel + "-shm") if rel.endswith(".sqlite3") else (rel,)
+            for candidate in candidates:
                 current = data_dir / candidate
                 if current.is_file():
                     saved = rollback / candidate
@@ -264,6 +351,10 @@ def restore_runtime_data(
                     os.chmod(saved, 0o600)
                     manifest["files"].append(candidate)
                     manifest["digests"][candidate] = _digest(saved)
+        present_targets = {
+            candidate for candidate in manifest["files"] if candidate in set(targets)
+        }
+        manifest["absent_targets"] = sorted(set(targets) - present_targets)
         (rollback / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True), encoding="utf-8"
         )
