@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from . import disclosure
 from .archive import digest, inspect, store
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, tool_gaps, validate
@@ -257,6 +258,8 @@ class Publisher:
         doc = json.loads(raw)
         if not row["action"] or doc["meta"].get("pii_redacted") is not True:
             raise ValueError("unscoped or unredacted report")
+        if disclosure.sensitive_field_scan(raw):
+            raise ValueError("sensitive fields require a public disclosure derivative")
         decision = validate(
             doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"]
         )
