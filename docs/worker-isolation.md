@@ -31,8 +31,9 @@
   Relay containers use an explicit lifecycle (no `--rm`): cleanup always
   attempts forced removal, accepts only complete missing-container/object
   diagnostics naming the requested reference as absence (rejecting empty,
-  unrelated or mixed output), and preserves daemon/socket/context or ambiguous
-  cleanup failures alongside startup errors. Curated provider lookups validate
+  unrelated, mixed, nonempty-stdout or reference-case-mismatched output), and
+  preserves daemon/socket/context or ambiguous cleanup failures alongside
+  startup errors. Curated provider lookups validate
   visibility field types, classify authoritative 404/gated/private visibility
   separately from malformed Hub payloads and transient transport errors, and
   preserve existing visibility on malformed responses.
