@@ -110,13 +110,18 @@ def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = Non
     missing_checks = (
         list(decision.get("missing_checks") or []) if isinstance(decision, dict) else []
     )
-    required = meta.get("required_checks")
-    if not isinstance(required, list):
-        required = (
-            list(decision.get("required_checks") or [])
-            if isinstance(decision, dict) and isinstance(decision.get("required_checks"), list)
-            else []
-        )
+    meta_required = meta.get("required_checks")
+    decision_required = (
+        decision.get("required_checks") if isinstance(decision, dict) else None
+    )
+    required = sorted(
+        {
+            str(item)
+            for source in (meta_required, decision_required)
+            if isinstance(source, list)
+            for item in source
+        }
+    )
     required_missing = sorted(
         {
             item
@@ -201,8 +206,15 @@ def validate(report, repo, sha, code, action=None):
         and (code != 0 or not d["missing_checks"])
     ):
         raise ScanError("inconsistent consumer decision")
-    if code == 0 and OUTCOMES[code] == "ALLOW" and tool_gaps(meta):
-        raise ScanError("incomplete tool coverage cannot authorize ALLOW")
+    if code == 0 and OUTCOMES[code] == "ALLOW":
+        coverage = coverage_summary(meta, d)
+        if (
+            meta.get("complete") is not True
+            or coverage["missing_tools"]
+            or coverage["missing_checks"]
+            or coverage["required_missing"]
+        ):
+            raise ScanError("incomplete tool coverage cannot authorize ALLOW")
     if OUTCOMES[code] == "INSUFFICIENT" and not d["missing_checks"]:
         raise ScanError("INSUFFICIENT requires explicit missing checks")
     return d
@@ -360,10 +372,14 @@ def run_scan(
     fingerprint = hashlib.sha256(raw).hexdigest()
     rel = report_relpath(repo, sha, fingerprint)
     store(Path(out_dir) / rel, raw)
-    gaps = tool_gaps(meta)
-    tools_ok = not gaps
-    complete = meta.get("complete") is True and bool(tools_ok)
     coverage = coverage_summary(meta, decision)
+    gaps = coverage["missing_tools"]
+    tools_ok = not gaps
+    complete = (
+        meta.get("complete") is True
+        and bool(tools_ok)
+        and not coverage["required_missing"]
+    )
     meta = dict(meta)
     meta["report_digest"] = fingerprint
     meta["outcome"] = decision["outcome"] if decision else None
@@ -371,6 +387,9 @@ def run_scan(
     meta["scanner_version"] = str(report.get("version") or "unknown")
     meta["tool_states"] = coverage["tool_states"]
     missing_checks = list(decision.get("missing_checks") or []) if decision else []
+    for name in coverage["required_missing"]:
+        if name not in missing_checks:
+            missing_checks.append(name)
     missing_checks.extend("tool: " + name for name in gaps)
     meta["missing_checks"] = missing_checks
     return {

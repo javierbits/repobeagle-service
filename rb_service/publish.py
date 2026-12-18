@@ -20,7 +20,7 @@ from .archive import digest, inspect, store
 from .db import parse_ts
 from .providers import RepoRef
 from .sources import identity, legacy, revision
-from .worker import OUTCOMES, tool_gaps, validate
+from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
 RENDERER_VERSION = 2
 SHARD_LIMIT = 500
@@ -61,6 +61,27 @@ def slug(repo):
 
 def repo_prefix(repo: str) -> str:
     return repo.casefold()[:2]
+
+
+def _expiry_epoch(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return parse_ts(text).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _expiry_expired(value: Any, as_of_epoch: float) -> bool:
+    if value is None:
+        return False
+    epoch = _expiry_epoch(value)
+    return epoch is None or epoch <= as_of_epoch
 
 
 def _iso_now(now: float | None = None) -> str:
@@ -239,9 +260,17 @@ class Publisher:
         doc = json.loads(raw)
         meta = doc["meta"]
         decision = doc.get("decision") or {}
-        gaps = tool_gaps(meta)
-        missing = list(decision.get("missing_checks") or [])
+        coverage = coverage_summary(meta, decision)
+        gaps = coverage["missing_tools"]
+        missing = sorted(
+            set(coverage["missing_checks"]) | set(coverage["required_missing"])
+        )
         missing.extend("tool: " + name for name in gaps)
+        complete = (
+            meta.get("complete") is True
+            and not gaps
+            and not coverage["required_missing"]
+        )
         stored = raw
         if path.startswith("evidence/"):
             check = disclosure.disclosure_check(raw)
@@ -269,7 +298,7 @@ class Publisher:
                 doc["verdict"],
                 decision.get("action"),
                 decision.get("outcome"),
-                int(meta.get("complete") is True and not gaps),
+                int(complete),
                 json.dumps(missing),
                 expiry,
                 ph,
@@ -287,7 +316,7 @@ class Publisher:
                 risk=doc["verdict"],
                 action=decision.get("action"),
                 outcome=decision.get("outcome"),
-                complete=meta.get("complete") is True and not gaps,
+                complete=complete,
                 missing=missing,
                 expiry=expiry,
             )
@@ -368,8 +397,20 @@ class Publisher:
         """Project state visibility into the public catalog without touching manual withdrawals."""
         identity(repo)
         with self.db:
+            existing = self.db.execute(
+                "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?",
+                (repo,),
+            ).fetchone()
             if visibility != "public":
                 reason = f"visibility:{visibility}"
+                if (
+                    existing is not None
+                    and existing["withdrawn"]
+                    and existing["withdrawn_reason"]
+                    and not str(existing["withdrawn_reason"]).startswith("visibility:")
+                ):
+                    # Preserve an operator/publisher withdrawal; do not relabel it.
+                    return
                 self.db.execute(
                     """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
                     generation=generation+1 WHERE repo=? AND
@@ -429,12 +470,15 @@ class Publisher:
         total = 0
         for row in state.conn.execute(
             f"""SELECT r.repo,r.last_seen_sha,COALESCE(rep.visibility,'public') AS visibility,
-            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=?
-             AND COALESCE(s.status,'completed') NOT IN ('lease_lost','rejected')
+            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest,
+            (SELECT s.spec FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
+             ORDER BY s.id DESC LIMIT 1) AS latest_spec,
             m.value AS unavailable FROM {sources}
             LEFT JOIN meta m ON m.key='unavailable:'||r.repo""",
-            (state.spec, *args),
+            args,
         ):
             total += 1
             self.observe(
@@ -443,12 +487,13 @@ class Publisher:
                 bool(row["unavailable"]),
             )
             self.set_visibility(row["repo"], row["visibility"] or "public")
+            latest = row["latest"] if row["latest_spec"] == state.spec else None
             with self.db:
                 self.db.execute(
                     """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
                     WHERE repo=? AND chosen IS NOT NULL AND chosen NOT IN
                     (SELECT id FROM evidence WHERE report=?)""",
-                    (row["repo"], row["latest"]),
+                    (row["repo"], latest),
                 )
 
         # Commit only after every affected catalog row is durable. A crash
@@ -471,21 +516,30 @@ class Publisher:
         current = self.db.execute(
             "SELECT * FROM catalog WHERE repo=?", (repo,)
         ).fetchone()
+        state_repo = state.repository(repo)
         if (
             not current
             or current["unavailable"]
             or current["withdrawn"]
             or current["head"] != sha
+            or state_repo is None
+            or state_repo["visibility"] != "public"
+            or state_repo["latest_observed_sha"] != sha
         ):
             raise ValueError("outdated or unavailable revision")
+        if expiry is not None:
+            expiry_epoch = _expiry_epoch(expiry)
+            if expiry_epoch is None or expiry_epoch <= time.time():
+                raise ValueError("expiry must be in the future")
         if self.db.execute(
             "SELECT 1 FROM releases WHERE repo=? AND attempt=?", (repo, attempt)
         ).fetchone():
             raise ValueError("attempt already published")
         if (
             state.conn.execute(
-                "SELECT MAX(id) FROM scans WHERE repo=? AND sha=? AND spec=?",
-                (repo, sha, state.spec),
+                "SELECT MAX(id) FROM scans WHERE repo=? AND sha=? AND action=? "
+                "AND status='completed'",
+                (repo, sha, row["action"]),
             ).fetchone()[0]
             != attempt
         ):
@@ -502,8 +556,12 @@ class Publisher:
         decision = validate(
             doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"]
         )
+        coverage = coverage_summary(doc["meta"], doc.get("decision") or {})
         if decision["outcome"] == "ALLOW" and (
-            doc["meta"].get("complete") is not True or tool_gaps(doc["meta"])
+            doc["meta"].get("complete") is not True
+            or coverage["missing_tools"]
+            or coverage["missing_checks"]
+            or coverage["required_missing"]
         ):
             raise ValueError("incomplete evidence cannot be promoted as ALLOW")
         check = disclosure.disclosure_check(raw)
@@ -548,11 +606,20 @@ class Publisher:
         with state.conn, self.db:
             state.conn.execute("BEGIN IMMEDIATE")
             latest = state.conn.execute(
-                """SELECT MAX(id) FROM scans JOIN repos USING(repo)
-              WHERE repo=? AND sha=? AND last_seen_sha=sha AND spec=?""",
-                (repo, sha, state.spec),
+                """SELECT MAX(s.id) FROM scans s JOIN repositories r
+                ON r.canonical_key=s.repo
+                WHERE s.repo=? AND s.sha=? AND s.action=? AND s.status='completed'
+                AND r.latest_observed_sha=s.sha AND r.visibility='public'""",
+                (repo, sha, row["action"]),
             ).fetchone()[0]
-            if latest != attempt or state.get_meta("unavailable:" + repo):
+            state_repo = state.repository(repo)
+            if (
+                latest != attempt
+                or state.get_meta("unavailable:" + repo)
+                or state_repo is None
+                or state_repo["visibility"] != "public"
+                or state_repo["latest_observed_sha"] != sha
+            ):
                 raise ValueError("superseded attempt")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
@@ -594,12 +661,7 @@ class Publisher:
         head = row["head"]
         observed_at = row["observed_at"] if "observed_at" in row.keys() else None
         expiry = selected.get("expiry") if selected else None
-        expired = False
-        if expiry:
-            try:
-                expired = parse_ts(expiry).timestamp() <= as_of_epoch
-            except ValueError:
-                expired = False
+        expired = _expiry_expired(expiry, as_of_epoch) if selected else False
         if withdrawn:
             status, freshness, reason = "withdrawn", "withdrawn", withdrawn_reason
         elif unavailable:
@@ -709,12 +771,7 @@ class Publisher:
         unavailable = bool(row["unavailable"])
         head = row["head"]
         expiry = selected.get("expiry") if selected else None
-        expired = False
-        if expiry:
-            try:
-                expired = parse_ts(expiry).timestamp() <= as_of_epoch
-            except ValueError:
-                expired = False
+        expired = _expiry_expired(expiry, as_of_epoch) if selected else False
         if withdrawn:
             status, freshness = "withdrawn", "withdrawn"
         elif unavailable:

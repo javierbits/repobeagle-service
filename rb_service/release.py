@@ -477,9 +477,15 @@ def publish_release(
     if recovery is not None and previous_doc is None:
         raise ReleaseError("recovery_without_previous")
     objects: dict[tuple[str, str, str], dict[str, Any]] = {}
+    previous_withdrawals: list[dict[str, Any]] = []
     if previous_doc:
         for obj in previous_doc.get("objects", []):
             objects[(obj.get("repo", ""), obj.get("sha", ""), obj.get("action", ""))] = dict(obj)
+        previous_withdrawals = [
+            dict(item)
+            for item in previous_doc.get("withdrawals", [])
+            if isinstance(item, dict)
+        ]
     new_objects: list[dict[str, Any]] = []
     for entry in entries:
         repo = entry["repo"]
@@ -547,7 +553,7 @@ def publish_release(
         writer_fencing_token=fencing_token,
         objects=object_list,
         shards=shards or [],
-        withdrawals=[],
+        withdrawals=previous_withdrawals,
         recovery=recovery,
     )
     manifest_bundle = signer.sign(manifest_bytes)

@@ -41,7 +41,7 @@ SECRET_PATTERNS = [
 ]
 ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:/+@-]{1,200}")
+SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
 ALLOWED_FINDING_FIELDS = (
     "rule",
     "id",
