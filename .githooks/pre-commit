@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Reject commits with staged Python files that `ruff format --check` would reformat.
+# Enable once per clone with: git config core.hooksPath .githooks
+set -eo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+ruff="${RUFF:-}"
+if [ -z "$ruff" ]; then
+  for candidate in .venv/bin/ruff .build-venv/bin/ruff; do
+    if [ -x "$candidate" ]; then
+      ruff="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "$ruff" ]; then
+  ruff="$(command -v ruff || true)"
+fi
+if [ -z "$ruff" ]; then
+  echo "pre-commit: ruff not found; install requirements-dev.txt or set RUFF=/path/to/ruff" >&2
+  exit 1
+fi
+
+bad=0
+while IFS= read -r -d '' file; do
+  if ! git show ":$file" | "$ruff" format --check --stdin-filename "$file" - >/dev/null 2>&1; then
+    echo "pre-commit: unformatted: $file" >&2
+    bad=1
+  fi
+done < <(git diff --cached --name-only -z --diff-filter=ACMR -- '*.py')
+
+if [ "$bad" -ne 0 ]; then
+  echo "pre-commit: run 'ruff format <files> && git add <files>' and commit again" >&2
+  echo "pre-commit: bypass with 'git commit --no-verify' if needed" >&2
+  exit 1
+fi
