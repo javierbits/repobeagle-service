@@ -14,7 +14,7 @@
 [Staging runbook](docs/staging.md) · [Private Linux pilot](docs/pilot.md) · [Operations](docs/operations.md) · [Read API](docs/read-api.md) · [Release trust](docs/release-trust.md) · [Migration plan](docs/index-migration.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
 
 > [!NOTE]
-> **In staging.** The [public index](https://repobeagle.javierbits.com/) still uses the CLI’s weekly workflow. Once the service is ready to publish, operators must disable that fallback and drain existing runs before switching over. You can keep using the CLI on its own.
+> **In staging.** The [public index](https://repobeagle.javierbits.com/) still uses the CLI index workflow. Once the service is ready to publish, operators must disable that fallback and drain existing runs before switching over. You can keep using the CLI on its own.
 
 ## What happens when a repository changes?
 

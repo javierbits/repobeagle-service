@@ -1,6 +1,6 @@
 # Rehearse the public index migration
 
-This is a private rehearsal. Keep the production site on the existing publisher until release sign-off. The weekly CLI workflow is a temporary fallback. **Disable its schedule, fence manual publishing and drain outstanding runs before enabling the service as sole writer.** If the new publisher fails, stop it before restoring the old writer.
+This is a private rehearsal. Keep the production site on the existing publisher until release sign-off. The CLI index workflow is a temporary fallback. **Disable its schedule and all legacy publishing triggers, fence manual publishing and drain outstanding runs before enabling the service as sole writer.** If the new publisher fails, stop it before restoring the old writer.
 
 Use Python 3.11 or 3.12 and cosign 3.1.3. Run as an unprivileged user with a private working directory. Start with `umask 077`. Keep the DB, scanner output, vault, keys, logs and staged site in separate directories outside any web root. No production key or deployment credential is needed.
 

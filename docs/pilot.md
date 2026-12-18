@@ -31,7 +31,7 @@ systemctl --user disable --now repobeagle-local.service
 
 A missing or stale heartbeat (25 minutes), storage hold, failed pass or queue health failure returns HTTP 503. Check the user journal and run the [recovery checks](staging.md#monitoring-and-operator-recovery) before retrying. To resume use `systemctl --user enable --now repobeagle-local.service repobeagle-pilot.timer`.
 
-For the first week compare timestamps, attempted revisions, coverage, verdicts and provider errors with the weekly public refresh. Track durations, failed passes, pending retries and storage growth from the journal. Compare only like-for-like scan scopes. Keep review and publishing manual. Three sources cannot establish full catalog throughput.
+For the first week compare timestamps, attempted revisions, coverage, verdicts and provider errors with the scheduled public refresh. Track durations, failed passes, pending retries and storage growth from the journal. Compare only like-for-like scan scopes. Keep review and publishing manual. Three sources cannot establish full catalog throughput.
 
 ## Backup, restore and move
 

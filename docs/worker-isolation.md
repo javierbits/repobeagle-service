@@ -105,9 +105,10 @@ ModelScope safety tool maps, which is expected for non-GitHub targets.
    provider boundary. Bind canonical identity, observed SHA, source, time and
    expiry in the spec (`trust`), included in the v2 fingerprint. Tokens stay in
    the broker. Trust signals are contextual and cannot override direct harm.
-3. Have the CLI emit explicit tool states and versions, including failure
-   reasons (`failed`, `unavailable`, `disabled`, `budget_limited`) and
-   `not_applicable` for skipped tools. Do not map skipped to clean.
+3. Align the CLI tool-state vocabulary (`completed`, `unavailable`, `timed_out`,
+   `failed`, `skipped`, `partial`) and versions with the service taxonomy
+   (`successful`, `failed`, `disabled`, `unavailable`, `budget_limited`,
+   `not_applicable`), including failure reasons; do not map skipped to clean.
 4. After CLI changes, rerun a controlled sample for all three providers
    including `load` and `open` actions; compare old/new gaps, false positives
    and decisions explicitly.
