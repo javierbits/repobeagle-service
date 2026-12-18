@@ -94,10 +94,18 @@ branches before this handback:
   rejects missing directories/malformed reports and go/no-go requires all
   summary counters and non-empty inputs; role units and `run_role` hold a shared
   `writer.lock` so backup/upgrade exclusive locks fence active writers.
+- **Third Codex review findings:** upgrade passes `--lock-held` to backup so
+  maintenance does not deadlock on its own exclusive lock; shadow accepts
+  publisher `public-assessment` evidence, treats missing tool inventory as a
+  gap, checks unmatched candidate safety, requires positive matched reports and
+  owner+explanation for resolutions; authoritative admission resolution records
+  observation/advances provenance and revokes prior approvals; transient
+  resolver failures defer candidates for retry; weight metadata only forwards
+  allowlisted scalar keys; deploy rejects deleted tracked release files.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **166 tests passed on Python 3.11 and
+- Local full suite after final edits: **171 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

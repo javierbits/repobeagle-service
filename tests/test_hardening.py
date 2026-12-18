@@ -417,6 +417,9 @@ class DeployProvenanceTests(unittest.TestCase):
         self.assertEqual(manifest["commit"], head)
         with self.assertRaisesRegex(ValueError, "commit does not match"):
             deploy.stage_release(root, Path(td.name) / "release2", commit="0" * 40)
+        (root / "rb_service" / "x.py").unlink()
+        with self.assertRaisesRegex(ValueError, "missing from checkout|uncommitted"):
+            deploy.stage_release(root, Path(td.name) / "release-deleted", commit=head)
         (root / "rb_service" / "x.py").write_text("VALUE = 2\n")
         with self.assertRaisesRegex(ValueError, "uncommitted"):
             deploy.stage_release(root, Path(td.name) / "release3", commit=head)
@@ -527,6 +530,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         doc = raw_doc()
         doc["private_note"] = "do not publish this note"
         doc["meta"]["private_note"] = "do not publish this note"
+        doc["meta"]["metadata"] = {"private_note": "INTERNAL_CANARY"}
+        doc["meta"]["weight"] = {
+            "format": "gguf",
+            "parsed_metadata": {
+                "architecture": "qwen",
+                "private_note": "INTERNAL_CANARY",
+            },
+        }
         self.add(REPO, A, doc)
         self.pub.render()
         for path in self.out.rglob("*"):
@@ -534,6 +545,7 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
                 data = path.read_bytes()
                 self.assertNotIn(b"do not publish this note", data, str(path))
                 self.assertNotIn(b"private_note", data, str(path))
+                self.assertNotIn(b"INTERNAL_CANARY", data, str(path))
 
     def test_search_summaries_and_counts_use_view_status_and_incremental_deltas(self):
         self.add(REPO, A, raw_doc(REPO, A, complete=True))
@@ -695,28 +707,133 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(self.state.list_discovery_candidates(state="deferred"), [])
 
 
+    def test_authoritative_resolution_advances_provenance_and_revokes_prior(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        attempt_a = make_scan(self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        b = self.state.attempt_bindings(attempt_a)
+        self.state.record_approval(
+            attempt_id=attempt_a,
+            repo=REPO,
+            sha=A,
+            raw_digest=b["raw_digest"],
+            disclosure_digest="c" * 64,
+            reviewer="operator",
+            policy_revision="p1",
+            decision="approved",
+            action=b["action"],
+            scope=b["scope"],
+            coverage=b["coverage"],
+            head_generation=b["head_generation"],
+            spec_hash=b["spec_hash"],
+            release_policy="release-1",
+        )
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        result = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"sha": B, "visibility": "public"},
+            modes=modes,
+            now=NOW,
+        )
+        self.assertEqual(result["enqueued"], 1)
+        repo = self.state.repository(REPO)
+        self.assertEqual(repo["latest_observed_sha"], B)
+        self.assertEqual(repo["head_generation"], 2)
+        revoked = self.state.conn.execute(
+            "SELECT decision,reason FROM approvals WHERE sha=? ORDER BY id DESC LIMIT 1",
+            (A,),
+        ).fetchone()
+        self.assertEqual((revoked["decision"], revoked["reason"]), ("revoked", "head_changed"))
+        claimed = self.state.claim(1)
+        self.assertEqual(claimed[0]["sha"], B)
+        self.assertEqual(claimed[0]["request_generation"], 2)
+        attempt_b = make_scan(self.state, repo=REPO, sha=B, action="load", complete=True, outcome="ALLOW")
+        bindings_b = self.state.attempt_bindings(attempt_b)
+        approval_b = self.state.record_approval(
+            attempt_id=attempt_b,
+            repo=REPO,
+            sha=B,
+            raw_digest=bindings_b["raw_digest"],
+            disclosure_digest="c" * 64,
+            reviewer="operator",
+            policy_revision="p1",
+            decision="approved",
+            action=bindings_b["action"],
+            scope=bindings_b["scope"],
+            coverage=bindings_b["coverage"],
+            head_generation=bindings_b["head_generation"],
+            spec_hash=bindings_b["spec_hash"],
+            release_policy="release-1",
+        )
+        self.assertGreater(approval_b, 0)
+
+    def test_transient_resolver_failure_defers_candidate_for_retry(self):
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        first = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"error": "lookup_failed"},
+            modes=modes,
+            now=NOW,
+        )
+        self.assertEqual(first["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        deferred = self.state.list_discovery_candidates(state="deferred")
+        self.assertEqual(len(deferred), 1)
+        second = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"sha": A, "visibility": "public"},
+            modes=modes,
+            now=NOW + 1000,
+        )
+        self.assertEqual(second["enqueued"], 1)
+        self.assertEqual(self.state.queue_size(), 1)
+
+
 class WriterFenceTests(unittest.TestCase):
-    def test_run_role_and_backup_respect_shared_writer_lock(self):
+    def test_upgrade_backup_lock_and_role_fence(self):
         import fcntl
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root = Path(td.name)
-        state = State(root / "state.sqlite3")
+        data = root / "data"
+        data.mkdir()
+        state = State(data / "state.sqlite3")
         state.close()
-        lock = (root / "writer.lock").open("a+")
+        (data / "note.txt").write_text("fixture\n")
+        dest = root / "backups"
+        dest.mkdir()
+        # Upgrade holds writer.lock exclusively and passes --lock-held to backup.
+        lock = (data / "writer.lock").open("a+")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "writer is busy"):
+                backup_mod.backup(data, dest, reserve_gib=0)
+            result = backup_mod.backup(
+                data, dest, reserve_gib=0, lock_held=True
+            )
+            self.assertTrue(Path(result["backup"]).is_dir())
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        # Shared role locks block exclusive backup/upgrade.
+        lock = (data / "writer.lock").open("a+")
         fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         try:
             with self.assertRaisesRegex(RuntimeError, "writer is busy"):
-                backup_mod.backup(root, root.parent, reserve_gib=0)
+                backup_mod.backup(data, dest, reserve_gib=0)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
         # Exclusive maintenance lock blocks roles.
-        lock = (root / "writer.lock").open("a+")
+        lock = (data / "writer.lock").open("a+")
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with self.assertRaisesRegex(RuntimeError, "writer lock is held"):
-                roles.run_role("health", root, now=TS, disk_reserve_gib=0)
+                roles.run_role("health", data, now=TS, disk_reserve_gib=0)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
@@ -724,6 +841,8 @@ class WriterFenceTests(unittest.TestCase):
         for role in ("discovery", "admission", "scan", "staging", "health"):
             service = (repo_root / "ops" / f"repobeagle-{role}.service").read_text()
             self.assertIn("flock -s %h/.local/share/repobeagle-service/writer.lock", service)
+        upgrade = (repo_root / "ops" / "upgrade.sh").read_text()
+        self.assertIn("--lock-held", upgrade)
 
 
 if __name__ == "__main__":

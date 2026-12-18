@@ -14,8 +14,11 @@ requested action and comparable spec/evidence scope.
   exact commit to a candidate action and counted under `advisory_vs_enforced`;
   they are never treated as equivalent enforced decisions.
 - Missing site/report directories, malformed reports, and missing summary
-  counters are blockers; go/no-go requires non-empty valid comparisons and
-  zero parse errors. Outcome/risk differences, spec differences, coverage deltas, incomplete
+  counters are blockers; go/no-go requires non-empty valid comparisons, positive
+  matched reports and zero parse errors. Publisher `public-assessment` evidence
+  is accepted; unmatched candidate reports are still checked for incomplete
+  favorable authorization, disclosure and signatures; a resolution counts only
+  with both an owner and an explanation. Outcome/risk differences, spec differences, coverage deltas, incomplete
   favorable authorizations, unresolved disclosures, missing signatures,
   missing/extra reports, unmatched revisions, broken links and signature
   policy differences are recorded separately.

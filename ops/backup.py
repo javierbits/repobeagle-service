@@ -67,6 +67,7 @@ def backup(
     source_commit: str | None = None,
     now: str | None = None,
     reserve_gib: int = 32,
+    lock_held: bool = False,
 ) -> dict:
     data_dir = data_dir.resolve()
     dest = dest.resolve()
@@ -75,7 +76,11 @@ def backup(
     if dest.is_relative_to(data_dir):
         raise ValueError("backup destination must be outside data directory")
     lock_path = data_dir / "writer.lock"
-    lock_handle = lock_path.open("a+") if data_dir.is_dir() else None
+    lock_handle = (
+        lock_path.open("a+")
+        if data_dir.is_dir() and not lock_held
+        else None
+    )
     if lock_handle is not None:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -173,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--commit")
     parser.add_argument("--now")
     parser.add_argument("--reserve-gib", type=int, default=32)
+    parser.add_argument("--lock-held", action="store_true")
     args = parser.parse_args(argv)
     print(
         json.dumps(
@@ -183,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
                 source_commit=args.commit,
                 now=args.now,
                 reserve_gib=args.reserve_gib,
+                lock_held=args.lock_held,
             ),
             sort_keys=True,
             indent=2,

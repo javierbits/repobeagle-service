@@ -19,6 +19,7 @@ from .providers import Budget, HuggingFaceAdapter, adapter_for
 from .providers.base import RepoRef
 from .publish import Publisher
 from .scheduler import spec_id
+from .sources import revision
 
 
 def role_discovery(
@@ -90,6 +91,14 @@ def role_admission(
         action=action,
         now=now_iso,
     )
+    withdrawn_errors = {
+        "inaccessible",
+        "gated",
+        "private",
+        "disabled",
+        "not_found",
+        "withdrawn",
+    }
     for event in events:
         if resolver is not None:
             try:
@@ -100,13 +109,37 @@ def role_admission(
                 info = {"sha": info}
             if not isinstance(info, dict):
                 info = {"error": "invalid_lookup"}
-            if info.get("error") or not info.get("sha"):
-                event["visibility"] = "unavailable"
-                event["authoritative"] = True
+            error = info.get("error")
+            sha = info.get("sha")
+            if error or not sha:
+                if isinstance(error, str) and error in withdrawn_errors:
+                    event["visibility"] = "unavailable"
+                    event["authoritative"] = True
+                else:
+                    # Transient lookup failure: retry later, do not consume.
+                    event["lookup_failed"] = True
+                    event["authoritative"] = True
             else:
-                event["sha"] = str(info["sha"])
-                event["visibility"] = str(info.get("visibility") or "public")
-                event["authoritative"] = True
+                try:
+                    sha = revision(str(sha))
+                except ValueError:
+                    event["lookup_failed"] = True
+                    event["authoritative"] = True
+                else:
+                    visibility = str(info.get("visibility") or "public")
+                    if not dry_run:
+                        # Authoritative resolution advances provenance and
+                        # revokes prior-head approvals before admission.
+                        state.record_observation(
+                            event["repo"],
+                            sha,
+                            source="admission",
+                            observed_at=now_iso,
+                            visibility=visibility,
+                        )
+                    event["sha"] = sha
+                    event["visibility"] = visibility
+                    event["authoritative"] = True
         else:
             # Recent listings are not authoritative heads until resolved.
             event["authoritative"] = bool(event.get("curated"))
@@ -120,9 +153,9 @@ def role_admission(
                 state.mark_candidate_state(
                     candidate_id, "deferred", deferred_until=decision["earliest_eligible"]
                 )
-            elif (
-                decision["decision"] == "hold"
-                and decision["reason"] == "authoritative_head_required"
+            elif decision["decision"] == "hold" and decision["reason"] in (
+                "authoritative_head_required",
+                "authoritative_lookup_failed",
             ):
                 until = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ",

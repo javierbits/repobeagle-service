@@ -92,7 +92,96 @@ def load_reports_checked(
         except ValueError:
             errors.append({"path": rel, "reason": "invalid_json"})
             continue
-        if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+        if not isinstance(doc, dict):
+            errors.append({"path": rel, "reason": "invalid_json"})
+            continue
+        if doc.get("schema") == disclosure.PUBLIC_SCHEMA:
+            repo = doc.get("repository")
+            observed = doc.get("observed") if isinstance(doc.get("observed"), dict) else {}
+            sha = observed.get("sha")
+            coverage = doc.get("coverage")
+            if (
+                not isinstance(repo, str)
+                or not isinstance(sha, str)
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha)
+                or not isinstance(coverage, dict)
+            ):
+                errors.append({"path": rel, "reason": "invalid_public_assessment"})
+                continue
+            try:
+                host, owner, name = identity(repo)
+            except ValueError:
+                errors.append({"path": rel, "reason": "invalid_identity"})
+                continue
+            provider = HOSTS[host]
+            missing_tools_raw = coverage.get("missing_tools")
+            missing_checks_raw = coverage.get("missing_checks")
+            required_missing_raw = coverage.get("required_missing")
+            if not all(
+                isinstance(value, list)
+                for value in (missing_tools_raw, missing_checks_raw, required_missing_raw)
+            ):
+                errors.append({"path": rel, "reason": "invalid_public_coverage"})
+                continue
+            missing_tools = [str(v) for v in missing_tools_raw]
+            missing_checks = sorted(
+                {
+                    str(v)
+                    for v in (missing_checks_raw + required_missing_raw)
+                }
+            )
+            complete = (
+                coverage.get("report_complete") is True
+                and not missing_tools
+                and not missing_checks
+            )
+            action = doc.get("action")
+            outcome = doc.get("outcome")
+            action_value = str(action) if isinstance(action, str) and action else "advisory"
+            outcome_value = str(outcome) if isinstance(outcome, str) and outcome else None
+            enforcement = (
+                "enforced" if action_value != "advisory" and outcome_value else "advisory"
+            )
+            issues = disclosure.sensitive_field_scan(raw)
+            bundle = path.with_name(path.name[:-5] + ".sigstore.json")
+            provenance = doc.get("provenance") if isinstance(doc.get("provenance"), dict) else {}
+            reports.append(
+                {
+                    "provider": provider,
+                    "host": host,
+                    "owner": owner,
+                    "name": name,
+                    "repository": repo,
+                    "legacy_repo": legacy(repo),
+                    "sha": sha,
+                    "action": action_value,
+                    "risk": doc.get("risk") or doc.get("verdict"),
+                    "outcome": outcome_value,
+                    "enforcement": enforcement,
+                    "advisory": enforcement != "enforced",
+                    "complete": complete,
+                    "tools_ok": not missing_tools,
+                    "tool_gaps": missing_tools,
+                    "missing_checks": missing_checks,
+                    "spec": {
+                        "ruleset": None,
+                        "ruleset_version": None,
+                        "profile": None,
+                        "scanner_version": None,
+                        "schema_version": doc.get("schema_version"),
+                    },
+                    "scanned_at": observed.get("at"),
+                    "report_digest": _digest(raw),
+                    "path": rel,
+                    "signature_present": bundle.is_file(),
+                    "pii_redacted": provenance.get("redacted") is True,
+                    "disclosure_issues": len(issues),
+                    "expiry": None,
+                    "public_derivative": True,
+                }
+            )
+            continue
+        if not isinstance(doc.get("meta"), dict):
             errors.append({"path": rel, "reason": "missing_meta"})
             continue
         meta = doc["meta"]
@@ -116,8 +205,7 @@ def load_reports_checked(
             or safety.get("enforcement")
             or "advisory"
         )
-        tools = meta.get("tools") if isinstance(meta.get("tools"), dict) else {}
-        gaps = tool_gaps(meta) if tools else []
+        gaps = tool_gaps(meta)
         missing_checks = list(decision.get("missing_checks") or [])
         complete = meta.get("complete") is True and not gaps
         issues = disclosure.sensitive_field_scan(raw)
@@ -229,6 +317,15 @@ def compare_generations(
         resolution = resolutions.get(ident) or resolutions.get(
             "|".join(key) if key else ident
         ) or {}
+        owner_value = resolution.get("owner")
+        explanation = resolution.get("resolution")
+        resolved = (
+            resolution.get("status") == "resolved"
+            and isinstance(owner_value, str)
+            and bool(owner_value.strip())
+            and isinstance(explanation, str)
+            and bool(explanation.strip())
+        )
         discrepancies.append(
             {
                 "id": ident,
@@ -238,9 +335,9 @@ def compare_generations(
                 "sha": key[2] if key else None,
                 "action": key[3] if key else None,
                 "details": details,
-                "owner": resolution.get("owner"),
-                "resolution": resolution.get("resolution"),
-                "status": resolution.get("status", "open"),
+                "owner": owner_value,
+                "resolution": explanation,
+                "status": "resolved" if resolved else "open",
             }
         )
 
@@ -353,7 +450,7 @@ def compare_generations(
                 }
             )
             add("unresolved_disclosure", key, path=new["path"])
-        if old["signature_present"] and not new["signature_present"]:
+        if not new["signature_present"]:
             signature_failures.append(
                 {"repository": key[1], "sha": key[2], "path": new["path"]}
             )
@@ -364,7 +461,37 @@ def compare_generations(
     for key in missing_in_candidate:
         add("missing_in_candidate", key, baseline_path=baseline[key]["path"])
     for key in extra_in_candidate:
-        add("extra_in_candidate", key, candidate_path=candidate[key]["path"])
+        new = candidate[key]
+        add("extra_in_candidate", key, candidate_path=new["path"])
+        if new["outcome"] == "ALLOW" and (
+            not new["complete"] or new["tool_gaps"] or new["missing_checks"]
+        ):
+            stale_or_incomplete_favorable.append(
+                {
+                    "repository": key[1],
+                    "sha": key[2],
+                    "action": key[3],
+                    "tool_gaps": new["tool_gaps"],
+                    "missing_checks": new["missing_checks"],
+                }
+            )
+            add("incomplete_favorable_authorization", key)
+        if not new["pii_redacted"] or new["disclosure_issues"]:
+            unresolved_disclosures.append(
+                {
+                    "repository": key[1],
+                    "sha": key[2],
+                    "path": new["path"],
+                    "issues": new["disclosure_issues"],
+                    "pii_redacted": new["pii_redacted"],
+                }
+            )
+            add("unresolved_disclosure", key, path=new["path"])
+        if not new["signature_present"]:
+            signature_failures.append(
+                {"repository": key[1], "sha": key[2], "path": new["path"]}
+            )
+            add("missing_signature", key, path=new["path"])
     baseline_shas: dict[str, set[str]] = {}
     candidate_shas: dict[str, set[str]] = {}
     for r in baseline_reports:
@@ -589,7 +716,7 @@ def go_no_go(
         "unresolved_disclosures",
         "parse_errors",
     )
-    nonempty = positive_counters("baseline_reports", "candidate_reports")
+    nonempty = positive_counters("baseline_reports", "candidate_reports", "matched")
     item(
         "zero_unexplained_differences",
         "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields, non-empty valid inputs",
@@ -598,7 +725,8 @@ def go_no_go(
         else bool(difference_counts and nonempty),
         f"open={summary.get('open_discrepancies')} incomplete_favorable={summary.get('incomplete_favorable')} "
         f"disclosures={summary.get('unresolved_disclosures')} parse_errors={summary.get('parse_errors')} "
-        f"baseline_reports={summary.get('baseline_reports')} candidate_reports={summary.get('candidate_reports')}",
+        f"baseline_reports={summary.get('baseline_reports')} candidate_reports={summary.get('candidate_reports')} "
+        f"matched={summary.get('matched')}",
     )
     item(
         "isolation_and_budget",
