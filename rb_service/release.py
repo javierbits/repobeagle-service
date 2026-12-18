@@ -1020,10 +1020,36 @@ def publish_release(
                         or obj.get("report_digest") != check["raw_digest"]
                         or obj.get("disclosure_digest") != verify["public_digest"]
                         or obj.get("action") != entry.get("action")
-                        or obj.get("head_generation") != entry.get("head_generation")
                         or obj.get("spec_hash") != entry.get("spec_hash")
                         or obj.get("release_policy") != entry.get("release_policy")
+                        or (
+                            entry.get("raw_digest")
+                            and entry["raw_digest"] != check["raw_digest"]
+                        )
+                        or (
+                            entry.get("disclosure_digest")
+                            and entry["disclosure_digest"] != verify["public_digest"]
+                        )
                     ):
+                        matches = False
+                        break
+                    try:
+                        entry_generation = (
+                            int(entry["head_generation"])
+                            if entry.get("head_generation") is not None
+                            else None
+                        )
+                    except (TypeError, ValueError):
+                        matches = False
+                        break
+                    if obj.get("head_generation") != entry_generation:
+                        matches = False
+                        break
+                    try:
+                        _approval_matches(
+                            state, entry, check["raw_digest"], verify["public_digest"]
+                        )
+                    except Exception:
                         matches = False
                         break
                 if matches:
@@ -1350,6 +1376,8 @@ def publish_release(
     )
     if before_pointer is not None:
         before_pointer()
+    manifest_objects = list(object_list)
+    manifest_shards = list(current_shards)
     # Recheck every approval and the current head immediately before selection.
     for _attempt in range(4):
         for entry, record in zip(entries, new_objects):
@@ -1421,7 +1449,7 @@ def publish_release(
             removed_repos = post_removed
             removed_refs = post_refs
             continue
-        if final_objects == object_list and final_shards == current_shards:
+        if final_objects == manifest_objects and final_shards == manifest_shards:
             break
         object_list = final_objects
         current_shards = final_shards
@@ -1456,6 +1484,8 @@ def publish_release(
             now=now,
             recovery=recovery,
         )
+        manifest_objects = list(object_list)
+        manifest_shards = list(current_shards)
     else:
         raise ReleaseError("approval_changed_during_signing")
     pointer_raw = _pointer_bytes(
@@ -1669,6 +1699,8 @@ def publish_withdrawal(
         previous_digest=parent_digest,
         now=now,
     )
+    manifest_objects = list(objects)
+    manifest_shards = list(shards)
     for _attempt in range(4):
         final_objects = [
             obj
@@ -1725,7 +1757,7 @@ def publish_withdrawal(
             removed_repos = post_removed
             removed_refs = post_refs
             continue
-        if final_objects == objects and final_shards == shards:
+        if final_objects == manifest_objects and final_shards == manifest_shards:
             break
         objects = final_objects
         shards = final_shards
@@ -1758,6 +1790,8 @@ def publish_withdrawal(
             previous_digest=parent_digest,
             now=now,
         )
+        manifest_objects = list(objects)
+        manifest_shards = list(shards)
     else:
         raise ReleaseError("approval_changed_during_signing")
     pointer_raw = _pointer_bytes(
@@ -1811,10 +1845,9 @@ def publish_withdrawal(
         if current_pointer_digest == our_pointer_digest:
             cas_ok = True
         else:
-            if current_pointer_digest == expected_previous_digest:
-                state.compare_and_set_meta(
-                    marker_key, prepared_marker_raw, previous_marker_raw
-                )
+            state.compare_and_set_meta(
+                marker_key, prepared_marker_raw, previous_marker_raw
+            )
             raise
     if not cas_ok:
         state.compare_and_set_meta(
