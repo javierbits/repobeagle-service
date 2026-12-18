@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import json
 import tempfile
 import unittest
@@ -189,6 +191,11 @@ class ShadowTests(unittest.TestCase):
             result["summary"]["matched_provider_counts"],
             {"huggingface": result["summary"]["matched"]},
         )
+        self.assertEqual(
+            result["summary"]["matched_provider_counts_generated"],
+            {"huggingface": result["summary"]["matched"]},
+        )
+        self.assertEqual(result["summary"]["matched_imported"], 0)
         self.assertGreater(result["summary"]["advisory_vs_enforced"], 0)
         self.assertGreater(result["summary"]["coverage_deltas"], 0)
         self.assertEqual(result["summary"]["incomplete_favorable"], 1)
@@ -245,6 +252,16 @@ class ShadowTests(unittest.TestCase):
                     "huggingface": 1,
                     "modelscope": 1,
                 },
+                "matched_generated": 3,
+                "matched_imported": 0,
+                "matched_provider_counts_generated": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
+                "matched_provider_counts_imported": {},
+                "candidate_generated": 3,
+                "candidate_imported": 0,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -312,10 +329,33 @@ class ShadowTests(unittest.TestCase):
             all(
                 item["passed"] is None
                 for item in unknown["checklist"]
-                if item["id"] not in ("zero_unexplained_differences", "three_source_coverage")
+                if item["id"]
+                not in (
+                    "zero_unexplained_differences",
+                    "three_source_coverage",
+                    "refresh_coverage",
+                )
             )
         )
         self.assertTrue(all(entry[1].startswith("tests.") for entry in shadow.REHEARSAL_MATRIX))
+        imported_only = {
+            "summary": {
+                **clean["summary"],
+                "matched_generated": 0,
+                "matched_imported": 3,
+                "matched_provider_counts_generated": {},
+                "matched_provider_counts_imported": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
+                "candidate_generated": 0,
+                "candidate_imported": 3,
+            }
+        }
+        blocked_imported = shadow.go_no_go(imported_only, evidence)
+        self.assertFalse(blocked_imported["ready"])
+        self.assertIn("refresh_coverage", blocked_imported["blockers"])
         # Missing summary/inputs cannot satisfy gates.
         blocked_empty = shadow.go_no_go({}, evidence)
         self.assertFalse(blocked_empty["ready"])
@@ -332,6 +372,218 @@ class ShadowTests(unittest.TestCase):
         self.assertGreaterEqual(result["summary"]["parse_errors"], 1)
         self.assertIn("invalid_report", {d["kind"] for d in result["discrepancies"]})
         self.assertFalse(shadow.go_no_go(result, evidence)["ready"])
+
+    def _full_evidence(self, report):
+        evidence = shadow.evidence_template(now="2026-12-17T10:00:00Z")
+        evidence["valid_until"] = "2026-12-18T00:00:00Z"
+        evidence["commits"] = {"service": "abc1234", "cli": "def5678"}
+        evidence["spec"] = {
+            "image": "img@sha256:" + "a" * 64,
+            "ruleset": "r1",
+            "toolchain": "v1",
+            "profile": "balanced",
+            "policy": "builtin",
+        }
+        evidence["trust_policy"] = {
+            "authority": "service",
+            "issuer": "issuer",
+            "verifier": "cosign",
+            "transparency_log": "required",
+        }
+        for side in ("baseline", "post_refresh", "candidate"):
+            container = report.get(side)
+            generation = container.get("generation") if isinstance(container, dict) else None
+            evidence["generations"][side] = {
+                "id": f"{side}-1",
+                "manifest_sha256": generation["sha256"],
+            }
+        for name in evidence["drills"]:
+            evidence["drills"][name] = {
+                "passed": True,
+                "evidence": f"tests:{name}",
+                "owner": "operator",
+                "at": "2026-12-17T10:00:00Z",
+            }
+        evidence["approvals"] = {
+            "approved_by": "operator",
+            "change_window": "2026-12-18T01:00:00Z/02:00:00Z",
+            "recorded_at": "2026-12-17T10:00:00Z",
+        }
+        for key in shadow.EVIDENCE_GATE_KEYS:
+            evidence[key] = True
+        return evidence
+
+    def test_evidence_template_bindings_staleness_and_cli(self):
+        from ops import go_no_go as go_no_go_cli
+        from ops import rehearse
+
+        for side, rel in (
+            ("baseline", "manifest.json"),
+            ("post_refresh", "v1/manifest.json"),
+            ("candidate", "v1/manifest.json"),
+        ):
+            site = self.root / f"binding-{side}"
+            site.mkdir()
+            (site / rel).parent.mkdir(parents=True, exist_ok=True)
+            (site / rel).write_bytes(
+                json.dumps({"schema": "catalog-manifest", "generation": 7}).encode()
+            )
+        report = {
+            "baseline": {
+                "generation": {
+                    "sha256": hashlib.sha256(
+                        (self.root / "binding-baseline" / "manifest.json").read_bytes()
+                    ).hexdigest()
+                }
+            },
+            "post_refresh": {
+                "generation": {
+                    "sha256": hashlib.sha256(
+                        (self.root / "binding-post_refresh" / "v1/manifest.json").read_bytes()
+                    ).hexdigest()
+                }
+            },
+            "candidate": {
+                "generation": {
+                    "sha256": hashlib.sha256(
+                        (self.root / "binding-candidate" / "v1/manifest.json").read_bytes()
+                    ).hexdigest()
+                }
+            },
+            "summary": {
+                "baseline_reports": 3,
+                "candidate_reports": 3,
+                "matched": 3,
+                "matched_provider_counts": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
+                "matched_generated": 3,
+                "matched_imported": 0,
+                "matched_provider_counts_generated": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
+                "matched_provider_counts_imported": {},
+                "candidate_generated": 3,
+                "candidate_imported": 0,
+                "parse_errors": 0,
+                "broken_links": 0,
+                "signature_failures": 0,
+                "open_discrepancies": 0,
+                "incomplete_favorable": 0,
+                "unresolved_disclosures": 0,
+                "expired_evidence": 0,
+            },
+        }
+        evidence = self._full_evidence(report)
+        self.assertEqual(set(shadow.evidence_template()), set(evidence))
+        ready = shadow.evaluate_release_gates(report, evidence, now="2026-12-17T12:00:00Z")
+        self.assertTrue(ready["ready"], ready["blockers"])
+        self.assertTrue(ready["validation"]["ok"])
+
+        stale = dict(evidence, valid_until="2026-12-17T11:00:00Z")
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, stale, now="2026-12-17T12:00:00Z")["ready"]
+        )
+        wrong = json.loads(json.dumps(evidence))
+        wrong["generations"]["candidate"]["manifest_sha256"] = "0" * 64
+        bad = shadow.evaluate_release_gates(report, wrong, now="2026-12-17T12:00:00Z")
+        self.assertFalse(bad["ready"])
+        self.assertIn("evidence_invalid", bad["blockers"])
+        missing_drill = json.loads(json.dumps(evidence))
+        del missing_drill["drills"]["backup_recovery"]
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, missing_drill, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        string_gate = dict(evidence, approval_recorded="true")
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, string_gate, now="2026-12-17T12:00:00Z")["ready"]
+        )
+
+        template_path = self.root / "evidence-template.json"
+        self.assertEqual(
+            rehearse.main(
+                [
+                    "template",
+                    "--out",
+                    str(template_path),
+                    "--now",
+                    "2026-12-17T10:00:00Z",
+                    "--valid-until",
+                    "2026-12-18T00:00:00Z",
+                ]
+            ),
+            0,
+        )
+        template = json.loads(template_path.read_bytes())
+        self.assertEqual(template["schema"], shadow.EVIDENCE_SCHEMA)
+        self.assertEqual(set(shadow.EVIDENCE_GATE_KEYS) - set(template), set())
+        self.assertNotEqual(rehearse.main(["template", "--out", str(template_path)]), 0)
+        evidence_path = self.root / "evidence.json"
+        evidence_path.write_bytes(json.dumps(evidence).encode())
+        report_path = self.root / "comparison.json"
+        report_path.write_bytes(json.dumps(report).encode())
+        bundle_path = self.root / "bundle.json"
+        self.assertEqual(
+            rehearse.main(
+                [
+                    "bundle",
+                    "--comparison",
+                    str(report_path),
+                    "--evidence",
+                    str(evidence_path),
+                    "--out",
+                    str(bundle_path),
+                    "--now",
+                    "2026-12-17T12:00:00Z",
+                ]
+            ),
+            0,
+        )
+        bundle = json.loads(bundle_path.read_bytes())
+        self.assertTrue(bundle["go_no_go"]["ready"])
+        self.assertTrue(bundle_path.with_name("bundle.json.sha256").is_file())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                go_no_go_cli.main(
+                    [
+                        "--comparison",
+                        str(report_path),
+                        "--evidence",
+                        str(evidence_path),
+                        "--now",
+                        "2026-12-17T12:00:00Z",
+                    ]
+                ),
+                0,
+            )
+
+    def test_imported_candidate_does_not_satisfy_refresh_coverage(self):
+        baseline = self.root / "imported-base"
+        candidate = self.root / "imported-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(repo=REPO, sha=A),
+        )
+        write_report(
+            candidate,
+            f"results/owner/model@{A}.json",
+            report(repo=REPO, sha=A),
+        )
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertEqual(result["summary"]["matched_imported"], 1)
+        self.assertEqual(result["summary"]["matched_generated"], 0)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        self.assertIn(
+            "refresh_coverage",
+            shadow.go_no_go(result, self._all_evidence())["blockers"],
+        )
 
     def test_public_assessment_evidence_is_accepted(self):
         site = self.root / "public"

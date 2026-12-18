@@ -8,8 +8,12 @@ licensing was approved separately under #11.
 ## Shadow comparison
 
 `python3 -m rb_service.shadow --baseline LEGACY_SITE --candidate CANDIDATE_SITE
---format markdown` joins reports by provider, repository, exact commit,
-requested action and comparable spec/evidence scope.
+--post-refresh LEGACY_POST --format markdown` joins reports by provider,
+repository, exact commit, requested action and comparable spec/evidence scope.
+The saved comparison records exact manifest digests for baseline, post-refresh
+and candidate generations and separates `origin=imported` legacy reports from
+`origin=service` generated reports. Imported reports never satisfy
+`refresh_coverage`.
 
 - Legacy advisory reports without a requested action are matched uniquely by
   exact commit to a candidate action and counted under `advisory_vs_enforced`;
@@ -60,21 +64,30 @@ not been performed against production.
    Face and ModelScope); `summary.matched_provider_counts` must have a positive
    count for each required provider, sum to `summary.matched`, and not exceed
    either baseline or candidate report totals.
-6. Isolation, budgets, owner-approved freshness targets, sustained throughput
+6. Freshly generated service assessments (not imported history) cover all three
+   curated sources; `summary.matched_provider_counts_generated` must be
+   positive for GitHub, Hugging Face and ModelScope and consistent with
+   `matched_generated` and candidate totals.
+7. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
-7. Signed publication and atomic switch tested with failures at each step;
+8. Signed publication and atomic switch tested with failures at each step;
    independent rollback and restore drills passed.
-8. Operational owner, incident contact, private monitoring, alert tests,
+9. Operational owner, incident contact, private monitoring, alert tests,
    hosting limits, retention and budget agreed.
-9. Public domain and TLS checked, docs updated, previous generation retained,
-   actual approval and change window recorded.
+10. Public domain and TLS checked, docs updated, previous generation retained,
+    actual approval and change window recorded.
 
 Any unmet **or unknown** gate is a blocker. Evidence keys are listed in
-`shadow.py`; the three-source gate requires `summary.matched_provider_counts` in
-the saved comparison to have a positive count for GitHub, Hugging Face and
-ModelScope. The current state has open gates (production signing identity,
-shadow refresh cycle, approvals, domain/TLS confirmation, live monitoring
-channel, budget/retention/RPO/RTO).
+`shadow.py` and the versioned template is documented in
+`docs/rehearsal-evidence.md`. Use `python3 -m ops.rehearse template/bundle` and
+`python3 -m ops.go_no_go --comparison ... --evidence ...` to validate the
+template, exact generation bindings, drill results, approval record and
+`valid_until` before evaluating gates. The three-source gate requires
+`summary.matched_provider_counts` in the saved comparison to have a positive
+count for GitHub, Hugging Face and ModelScope; `refresh_coverage` requires the
+same for freshly generated assessments. The current state has open gates
+(production signing identity, shadow refresh cycle, approvals, domain/TLS
+confirmation, live monitoring channel, budget/retention/RPO/RTO).
 
 The comparison CLI reports discrepancies. Its exit status alone cannot
 authorize cutover. Bundle counts check file presence only. Set

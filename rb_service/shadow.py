@@ -20,6 +20,35 @@ from .worker import SUCCESS_STATES, TOOL_STATES, coverage_summary
 
 ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "inspect-isolated")
 REQUIRED_PROVIDERS = ("github", "huggingface", "modelscope")
+EVIDENCE_SCHEMA = "rehearsal-evidence"
+EVIDENCE_SCHEMA_VERSION = 1
+EVIDENCE_GATE_KEYS = (
+    "historical_accounted",
+    "urls_preserved",
+    "signatures_verified",
+    "verifier_released",
+    "trust_migration_tested",
+    "shadow_refresh_completed",
+    "isolation_demonstrated",
+    "throughput_demonstrated",
+    "backlog_recovered",
+    "freshness_approved",
+    "signed_publication_tested",
+    "rollback_drills_passed",
+    "restore_drills_passed",
+    "operations_owner_agreed",
+    "monitoring_agreed",
+    "incident_contact_agreed",
+    "alerts_tested",
+    "hosting_limits_agreed",
+    "retention_agreed",
+    "budget_agreed",
+    "domain_tls_checked",
+    "docs_updated",
+    "previous_generation_retained",
+    "approval_recorded",
+    "change_window_recorded",
+)
 
 
 def _canonical(doc: Any) -> bytes:
@@ -28,6 +57,42 @@ def _canonical(doc: Any) -> bytes:
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _iso_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _site_generation(site: Path) -> dict[str, Any] | None:
+    """Describe the manifest bytes a generation publishes, if present."""
+    for rel in ("v1/manifest.json", "manifest.json"):
+        path = site / rel
+        if not path.is_file():
+            continue
+        raw = path.read_bytes()
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            doc = None
+        freshness = doc.get("freshness") if isinstance(doc, dict) else None
+        signed = freshness.get("signed_manifest") if isinstance(freshness, dict) else None
+        return {
+            "path": rel,
+            "sha256": _digest(raw),
+            "generation": doc.get("generation") if isinstance(doc, dict) else None,
+            "signed_manifest": signed,
+        }
+    return None
+
+
+def _report_origin(rel: str, doc: dict[str, Any]) -> str:
+    """Imported legacy reports cannot count as fresh service coverage."""
+    provenance = doc.get("provenance") if isinstance(doc.get("provenance"), dict) else {}
+    if provenance.get("origin") in ("imported", "service"):
+        return str(provenance["origin"])
+    if rel.startswith("results/") and not rel.startswith("evidence/"):
+        return "imported"
+    return "service"
 
 
 def _repo_from_meta(meta: dict[str, Any]) -> str | None:
@@ -254,6 +319,7 @@ def load_reports_checked(
                     "disclosure_issues": len(issues),
                     "expiry": None,
                     "public_derivative": True,
+                    "origin": _report_origin(rel, doc),
                 }
             )
             continue
@@ -318,6 +384,7 @@ def load_reports_checked(
                 "pii_redacted": meta.get("pii_redacted") is True,
                 "disclosure_issues": len(issues),
                 "expiry": meta.get("expiry"),
+                "origin": _report_origin(rel, doc),
             }
         )
     assessments: dict[str, Any] = {}
@@ -408,6 +475,7 @@ def compare_generations(
     resolutions: dict[str, dict[str, Any]] | None = None,
     operational: dict[str, Any] | None = None,
     now: str | None = None,
+    post_refresh_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     baseline_site = Path(baseline_dir)
     candidate_site = Path(candidate_dir)
@@ -485,6 +553,10 @@ def compare_generations(
     matched = 0
     compared_specs = Counter()
     matched_provider_counts: Counter[str] = Counter()
+    matched_provider_counts_generated: Counter[str] = Counter()
+    matched_provider_counts_imported: Counter[str] = Counter()
+    matched_generated = 0
+    matched_imported = 0
     coverage_deltas = []
     advisory_vs_enforced = 0
     stale_or_incomplete_favorable = []
@@ -495,6 +567,12 @@ def compare_generations(
     for key, old, new in pairs:
         matched += 1
         matched_provider_counts[key[0]] += 1
+        if new.get("origin") == "imported":
+            matched_imported += 1
+            matched_provider_counts_imported[key[0]] += 1
+        else:
+            matched_generated += 1
+            matched_provider_counts_generated[key[0]] += 1
         old_spec, new_spec = old["spec"], new["spec"]
         comparable = old_spec == new_spec
         compared_specs["comparable" if comparable else "different_spec"] += 1
@@ -655,6 +733,7 @@ def compare_generations(
             "bytes": sum(p.stat().st_size for p in baseline_site.rglob("*") if p.is_file()),
             "links": baseline_links,
             "rulesets": baseline_policy,
+            "generation": _site_generation(baseline_site),
         },
         "candidate": {
             "site": str(candidate_site),
@@ -665,7 +744,16 @@ def compare_generations(
             "bytes": sum(p.stat().st_size for p in candidate_site.rglob("*") if p.is_file()),
             "links": candidate_links,
             "rulesets": candidate_policy,
+            "generation": _site_generation(candidate_site),
         },
+        "post_refresh": (
+            {
+                "site": str(Path(post_refresh_dir)),
+                "generation": _site_generation(Path(post_refresh_dir)),
+            }
+            if post_refresh_dir is not None
+            else None
+        ),
         "summary": {
             "baseline_reports": len(baseline_reports),
             "candidate_reports": len(candidate_reports),
@@ -674,6 +762,24 @@ def compare_generations(
             "candidate_parse_errors": len(candidate_errors),
             "matched": matched,
             "matched_provider_counts": dict(sorted(matched_provider_counts.items())),
+            "matched_generated": matched_generated,
+            "matched_imported": matched_imported,
+            "matched_provider_counts_generated": dict(
+                sorted(matched_provider_counts_generated.items())
+            ),
+            "matched_provider_counts_imported": dict(
+                sorted(matched_provider_counts_imported.items())
+            ),
+            "baseline_generated": sum(
+                1 for r in baseline.values() if r.get("origin") != "imported"
+            ),
+            "baseline_imported": sum(1 for r in baseline.values() if r.get("origin") == "imported"),
+            "candidate_generated": sum(
+                1 for r in candidate.values() if r.get("origin") != "imported"
+            ),
+            "candidate_imported": sum(
+                1 for r in candidate.values() if r.get("origin") == "imported"
+            ),
             "baseline_only": len(missing_in_candidate),
             "candidate_only": len(extra_in_candidate),
             "comparable_specs": compared_specs.get("comparable", 0),
@@ -737,6 +843,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "provider, repository, exact commit, action and spec are compared below.",
         "",
         f"- Matched keys: {s['matched']} · baseline-only: {s['baseline_only']} · candidate-only: {s['candidate_only']}",
+        f"- Matched generated: {s.get('matched_generated', 0)} · imported: {s.get('matched_imported', 0)}",
         f"- Comparable specs: {s['comparable_specs']} · different specs: {s['different_specs']}",
         f"- Advisory vs enforced: {s['advisory_vs_enforced']}",
         f"- Coverage deltas: {s['coverage_deltas']} · outcome changes: {s['outcome_changes']}",
@@ -772,11 +879,20 @@ def to_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def go_no_go(report: dict[str, Any], evidence: dict[str, Any] | None = None) -> dict[str, Any]:
+def go_no_go(
+    report: dict[str, Any],
+    evidence: dict[str, Any] | None = None,
+    *,
+    now: float | str | None = None,
+) -> dict[str, Any]:
     """Evaluate the go/no-go checklist; any unmet or unknown gate is a blocker."""
     evidence = evidence or {}
     summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
     items: list[dict[str, Any]] = []
+    validation: dict[str, Any] | None = None
+    if isinstance(evidence, dict) and evidence.get("schema") is not None:
+        errors = validate_evidence(report, evidence, now=now, require_template=True)
+        validation = {"ok": not errors, "errors": errors}
 
     def zero_counters(*keys: str) -> bool | None:
         values = []
@@ -881,6 +997,45 @@ def go_no_go(report: dict[str, Any], evidence: dict[str, Any] | None = None) -> 
         provider_coverage,
         f"matched_provider_counts={provider_counts}",
     )
+    generated_counts = summary.get("matched_provider_counts_generated")
+    generated_matched = summary.get("matched_generated")
+    generated_coverage = None
+    if isinstance(generated_counts, dict):
+        generated_coverage = False
+        valid_generated = all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in generated_counts.values()
+        )
+        baseline_reports = summary.get("baseline_reports")
+        candidate_reports = summary.get("candidate_reports")
+        candidate_generated = summary.get("candidate_generated")
+        if (
+            valid_generated
+            and isinstance(generated_matched, int)
+            and not isinstance(generated_matched, bool)
+            and generated_matched > 0
+            and isinstance(baseline_reports, int)
+            and not isinstance(baseline_reports, bool)
+            and baseline_reports > 0
+            and isinstance(candidate_reports, int)
+            and not isinstance(candidate_reports, bool)
+            and candidate_reports > 0
+            and sum(generated_counts.values()) == generated_matched
+            and generated_matched <= baseline_reports
+            and generated_matched <= candidate_reports
+            and isinstance(candidate_generated, int)
+            and not isinstance(candidate_generated, bool)
+            and generated_matched <= candidate_generated
+        ):
+            generated_coverage = all(
+                generated_counts.get(provider, 0) > 0 for provider in REQUIRED_PROVIDERS
+            )
+    item(
+        "refresh_coverage",
+        "Freshly generated service assessments (not imported history) cover all three curated sources",
+        generated_coverage,
+        f"matched_provider_counts_generated={generated_counts} matched_generated={generated_matched}",
+    )
     item(
         "zero_unexplained_differences",
         "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields, non-empty valid inputs",
@@ -936,13 +1091,209 @@ def go_no_go(report: dict[str, Any], evidence: dict[str, Any] | None = None) -> 
         "requires domain/TLS, docs, retained generation and approval with change window",
     )
     blockers = [i["id"] for i in items if i["blocker"]]
-    return {
+    if validation is not None and not validation["ok"]:
+        if "evidence_invalid" not in blockers:
+            blockers.append("evidence_invalid")
+    blockers = sorted(set(blockers))
+    result = {
         "schema": "go-no-go",
         "schema_version": 1,
         "ready": not blockers,
         "blockers": blockers,
         "checklist": items,
     }
+    if validation is not None:
+        result["validation"] = validation
+    return result
+
+
+def evidence_template(*, now: str | None = None) -> dict[str, Any]:
+    """Return a versioned template containing every go/no-go evidence key."""
+    return {
+        "schema": EVIDENCE_SCHEMA,
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "generated_at": now or _iso_now(),
+        "valid_until": None,
+        "commits": {"service": None, "cli": None},
+        "spec": {
+            "image": None,
+            "ruleset": None,
+            "toolchain": None,
+            "profile": None,
+            "policy": None,
+        },
+        "trust_policy": {
+            "authority": None,
+            "issuer": None,
+            "verifier": None,
+            "transparency_log": None,
+        },
+        "generations": {
+            "baseline": {"id": None, "manifest_sha256": None},
+            "post_refresh": {"id": None, "manifest_sha256": None},
+            "candidate": {"id": None, "manifest_sha256": None},
+        },
+        "drills": {
+            name: {"passed": None, "evidence": None, "owner": None, "at": None}
+            for name, _ in REHEARSAL_MATRIX
+        },
+        "resolutions": [],
+        "approvals": {
+            "approved_by": None,
+            "change_window": None,
+            "recorded_at": None,
+        },
+        **{key: None for key in EVIDENCE_GATE_KEYS},
+    }
+
+
+def validate_evidence(
+    report: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    now: float | str | None = None,
+    require_template: bool = True,
+) -> list[str]:
+    """Validate the versioned evidence template and generation bindings."""
+    errors: list[str] = []
+    if not isinstance(report, dict) or not isinstance(evidence, dict):
+        return ["report and evidence must be JSON objects"]
+    has_template = "schema" in evidence or "gates" in evidence
+    if require_template or has_template:
+        if evidence.get("schema") != EVIDENCE_SCHEMA:
+            errors.append("invalid evidence schema")
+        if evidence.get("schema_version") != EVIDENCE_SCHEMA_VERSION:
+            errors.append("unsupported evidence schema_version")
+
+    now_epoch = _epoch(now) if now is not None else None
+    if now_epoch is None:
+        now_epoch = time.time()
+
+    valid_until = evidence.get("valid_until")
+    if require_template or valid_until is not None:
+        until_epoch = _epoch(valid_until)
+        if until_epoch is None:
+            errors.append("evidence valid_until is missing or invalid")
+        elif until_epoch <= now_epoch:
+            errors.append("evidence is stale (valid_until has passed)")
+
+    commits = evidence.get("commits")
+    if not isinstance(commits, dict):
+        errors.append("missing commits binding")
+    else:
+        for field in ("service", "cli"):
+            if not isinstance(commits.get(field), str) or not commits[field].strip():
+                errors.append(f"missing commits.{field}")
+
+    spec = evidence.get("spec")
+    if not isinstance(spec, dict):
+        errors.append("missing spec binding")
+    else:
+        for field in ("image", "ruleset", "toolchain", "profile", "policy"):
+            if not isinstance(spec.get(field), str) or not spec[field].strip():
+                errors.append(f"missing spec.{field}")
+
+    trust = evidence.get("trust_policy")
+    if not isinstance(trust, dict):
+        errors.append("missing trust_policy binding")
+    else:
+        for field in ("authority", "issuer", "verifier", "transparency_log"):
+            if not isinstance(trust.get(field), str) or not trust[field].strip():
+                errors.append(f"missing trust_policy.{field}")
+
+    generations = evidence.get("generations")
+    if not isinstance(generations, dict):
+        errors.append("missing generations binding")
+    else:
+        for side in ("baseline", "post_refresh", "candidate"):
+            binding = generations.get(side)
+            if not isinstance(binding, dict):
+                errors.append(f"missing generations.{side}")
+                continue
+            if not isinstance(binding.get("id"), str) or not binding["id"].strip():
+                errors.append(f"missing generations.{side}.id")
+            manifest_sha = binding.get("manifest_sha256")
+            if not isinstance(manifest_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha):
+                errors.append(f"invalid generations.{side}.manifest_sha256")
+                continue
+            if side == "post_refresh":
+                container = report.get("post_refresh")
+                actual = container.get("generation") if isinstance(container, dict) else None
+            else:
+                container = report.get(side)
+                actual = container.get("generation") if isinstance(container, dict) else None
+            if not isinstance(actual, dict) or not isinstance(actual.get("sha256"), str):
+                errors.append(f"report has no {side} generation manifest digest")
+            elif actual["sha256"] != manifest_sha:
+                errors.append(f"generations.{side}.manifest_sha256 does not match report")
+
+    drills = evidence.get("drills")
+    if not isinstance(drills, dict):
+        errors.append("missing drills results")
+    else:
+        for name, _ in REHEARSAL_MATRIX:
+            drill = drills.get(name)
+            if not isinstance(drill, dict):
+                errors.append(f"missing drill result: {name}")
+                continue
+            if drill.get("passed") is not True:
+                errors.append(f"drill did not pass: {name}")
+            if not isinstance(drill.get("evidence"), str) or not drill["evidence"].strip():
+                errors.append(f"drill evidence missing: {name}")
+
+    resolutions = evidence.get("resolutions")
+    if resolutions is not None:
+        entries = list(resolutions.values()) if isinstance(resolutions, dict) else resolutions
+        if not isinstance(entries, list):
+            errors.append("resolutions must be a list or object")
+        else:
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    errors.append(f"invalid resolution at index {index}")
+                    continue
+                if entry.get("status") != "resolved":
+                    errors.append(f"unresolved resolution at index {index}")
+                for field in ("owner", "resolution"):
+                    if not isinstance(entry.get(field), str) or not entry[field].strip():
+                        errors.append(f"resolution missing {field} at index {index}")
+
+    approvals = evidence.get("approvals")
+    if not isinstance(approvals, dict):
+        errors.append("missing approval record")
+    else:
+        for field in ("approved_by", "change_window"):
+            if not isinstance(approvals.get(field), str) or not approvals[field].strip():
+                errors.append(f"approval missing {field}")
+        if _epoch(approvals.get("recorded_at")) is None:
+            errors.append("approval recorded_at is missing or invalid")
+
+    for key in EVIDENCE_GATE_KEYS:
+        if key not in evidence:
+            errors.append(f"missing evidence key: {key}")
+        elif not isinstance(evidence[key], bool) and evidence[key] is not None:
+            errors.append(f"invalid evidence value for {key}")
+    return errors
+
+
+def evaluate_release_gates(
+    report: dict[str, Any],
+    evidence: dict[str, Any],
+    *,
+    now: float | str | None = None,
+    require_template: bool = True,
+) -> dict[str, Any]:
+    """Validate a saved evidence bundle and evaluate go/no-go without side effects."""
+    errors = validate_evidence(report, evidence, now=now, require_template=require_template)
+    result = go_no_go(report, evidence, now=now)
+    if errors:
+        result["ready"] = False
+        blockers = set(result.get("blockers", []))
+        blockers.add("evidence_invalid")
+        result["blockers"] = sorted(blockers)
+        result["validation"] = {"ok": False, "errors": errors}
+    else:
+        result["validation"] = {"ok": True, "errors": []}
+    return result
 
 
 REHEARSAL_MATRIX = [
@@ -982,6 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--post-refresh", type=Path)
     parser.add_argument("--resolutions", type=Path)
     parser.add_argument("--operational", type=Path)
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
@@ -993,6 +1345,7 @@ def main(argv: list[str] | None = None) -> int:
         args.candidate,
         resolutions=resolutions,
         operational=operational,
+        post_refresh_dir=args.post_refresh,
     )
     if args.format == "markdown":
         print(to_markdown(report), end="")
