@@ -92,6 +92,8 @@ class Publisher:
     """One trusted writer. Objects first, durable dirty records next, manifest last."""
 
     def __init__(self, db, out):
+        if str(db) != ":memory:":
+            Path(db).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(db)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)

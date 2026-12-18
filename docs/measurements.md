@@ -71,6 +71,6 @@ catalog size.
 ## Test suite
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
-- Current after PRs A–G: 135 tests passing on Python 3.11 and 3.12
+- Current after PRs A–I: 149 tests passing on Python 3.11 and 3.12
   (`python3.11 -m unittest discover -s tests`, `python3.12 -m unittest discover -s tests`).
 - CI: see PR checks for each stacked PR.
