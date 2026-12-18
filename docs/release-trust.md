@@ -99,8 +99,9 @@
   reference to the prior manifest digest, updates the pointer, and then
   atomically revokes approvals, invalidates the SHA's assessment and settles
   the withdrawal marker in one SQLite transaction; a prepared marker blocks
-  competing withdrawals for the same repo/SHA. The receipt is written before
-  the outbox event.
+  competing withdrawals for the same repo/SHA. An indeterminate pointer
+  outcome preserves a prepared marker for recovery; the receipt is written
+  before the outbox event.
 - `origin.LocalOrigin` provides the provider-neutral operations needed later
   for object storage/CDN: immutable put with read-back verification, get,
   metadata, audit listing, file-lock-serialized generation pointer CAS and

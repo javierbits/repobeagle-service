@@ -2900,6 +2900,109 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
         self.assertEqual(origin.pointer_digest(), pointer1)
 
+    def test_post_cas_all_read_failures_preserve_marker_for_recovery(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-all-read-fail")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        saved_read_bytes = Path.read_bytes
+        patched = {"done": False}
+
+        def fail_read(self):
+            raise OSError("all pointer reads fail")
+
+        def replace_then_break_reads(data, expected):
+            result = real_atomic(data, expected)
+            if result and not patched["done"]:
+                patched["done"] = True
+                Path.read_bytes = fail_read
+                raise OSError("indeterminate post-cas failure")
+            return result
+
+        origin.atomic_pointer = replace_then_break_reads
+        try:
+            with self.assertRaises(OSError):
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+                )
+        finally:
+            Path.read_bytes = saved_read_bytes
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertTrue(marker.get("cas_indeterminate"))
+        self.assertNotIn("settled_at", marker)
+        self.assertNotEqual(origin.pointer_digest(), pointer1)
+        origin.atomic_pointer = real_atomic
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertEqual(marker["manifest_digest"], receipt["manifest_digest"])
+        self.assertIn("settled_at", marker)
+        approvals = self.state.conn.execute(
+            "SELECT decision FROM approvals WHERE sha=? ORDER BY id", (A,)
+        ).fetchall()
+        self.assertEqual(approvals[-1]["decision"], "revoked")
+
+    def test_legacy_carried_object_without_attempt_id_is_dropped(self):
+        raw = json.dumps(raw_report()).encode()
+        entry1 = self.approve_entry(raw_bytes=raw)
+        origin = LocalOrigin(self.root / "origin-legacy-carry")
+        original_build = release.build_manifest
+
+        def legacy_manifest(**kwargs):
+            kwargs["objects"] = [
+                {k: v for k, v in obj.items() if k != "attempt_id"}
+                for obj in kwargs["objects"]
+            ]
+            return original_build(**kwargs)
+
+        with mock.patch.object(release, "build_manifest", legacy_manifest):
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry1], now=NOW,
+            )
+        pointer1 = origin.pointer_digest()
+        self.approve_entry(raw_bytes=raw)
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        receipt = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual([o["repo"] for o in receipt["objects"]], [REPO2])
+
+    def test_cross_object_supersession_during_final_verification_rejects(self):
+        entry_a = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        origin = LocalOrigin(self.root / "origin-cross-supersede")
+        original_valid = release._object_origin_valid
+        calls = []
+
+        def hook(*args):
+            calls.append(1)
+            if len(calls) == 4:
+                self.approve_entry()
+            return original_valid(*args)
+
+        with mock.patch.object(release, "_object_origin_valid", hook):
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN,
+                    entries=[entry_a, entry_b], now=NOW,
+                )
+        self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
+        self.assertIsNone(origin.pointer())
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

@@ -249,10 +249,16 @@ branches before this handback:
   local pointer file before marker restoration; object origin verification runs
   before final approval validation so late origin reads cannot supersede an
   approval after the last check.
+- **Twenty-fourth Codex review findings:** an indeterminate CAS outcome marks
+  and preserves the prepared withdrawal marker for recovery; retries complete
+  the installed withdrawal or may replace a marker explicitly flagged
+  `cas_indeterminate`; carried objects require an `attempt_id`; final
+  verification completes all origin reads before validating approvals across
+  every submitted and carried object.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **260 tests passed on Python 3.11 and
+- Local full suite after final edits: **263 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
