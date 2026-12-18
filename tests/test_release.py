@@ -3262,6 +3262,28 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.state.attempt_bindings(attempt + 0.5)
 
+    def test_select_assessment_rejects_fractional_bindings(self):
+        entry = self.approve_entry()
+        for attempt, generation in (
+            (entry["attempt_id"] + 0.5, 1),
+            (entry["attempt_id"], 1.5),
+        ):
+            self.assertFalse(
+                self.state.select_assessment(
+                    REPO,
+                    action="load",
+                    policy_family="builtin",
+                    attempt_id=attempt,
+                    spec=self.state.spec,
+                    head_generation=generation,
+                )
+            )
+        self.assertIsNone(
+            self.state.current_assessment(
+                REPO, action="load", policy_family="builtin"
+            )
+        )
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])
