@@ -116,10 +116,13 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   exports `PYTHONDONTWRITEBYTECODE=1` so migration cannot add `__pycache__`
   files to an immutable release directory. Staging sync projects repository
   visibility: private repositories become withdrawn in the catalog and cannot
-  be approved; returning to public clears only visibility withdrawals while
-  manual withdrawals are preserved. Expired evidence (including numeric 0 or
-  malformed expiry) is stale in both read-model paths; approval rejects an
-  expiry that is not in the future. Upgrades stage only from a
+  be approved; first-seen private repositories are omitted from public
+  catalogs entirely and existing public rows are withdrawn without SHA/reason
+  leakage. Returning to public clears only visibility withdrawals (tracked by
+  a dedicated catalog flag), preserving manual withdrawals. Renames retire old
+  catalog entries. Expired evidence (including numeric 0/malformed or as
+  evaluation time advances) is stale in both read-model paths and triggers a
+  one-time dirty render; approval rejects an expiry that is not in the future. Upgrades stage only from a
   verified git commit with a clean working tree for release files, validate
   release IDs, stop and wait for active service units, hold the exclusive
   writer lock, and migrate under a state-database writer fence.

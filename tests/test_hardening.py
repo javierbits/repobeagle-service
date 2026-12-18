@@ -249,6 +249,33 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
             self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
         )
         self.state.spec = "new-spec"
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO,
+                action="load",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="legacy",
+                head_generation=1,
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "not active"):
+            self.state.record_approval(
+                attempt_id=attempt,
+                repo=REPO,
+                sha=A,
+                raw_digest=b["raw_digest"],
+                disclosure_digest="c" * 64,
+                reviewer="operator",
+                policy_revision="p1",
+                decision="approved",
+                action=b["action"],
+                scope=b["scope"],
+                coverage=b["coverage"],
+                head_generation=b["head_generation"],
+                spec_hash=b["spec_hash"],
+                release_policy="release-1",
+            )
         newer = make_scan(self.state, action="load", complete=True, outcome="BLOCK")
         self.assertIsNone(
             self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
@@ -273,6 +300,15 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
                 head_generation=1,
             )
         )
+
+
+    def test_expected_absent_fence_without_generation(self):
+        self.state.set_visibility(REPO, "private", observed_at=TS)
+        result = self.state.record_observation(
+            REPO, A, observed_at=TS2, expected_absent=True
+        )
+        self.assertFalse(result["applied"])
+        self.assertEqual(self.state.repository(REPO)["visibility"], "private")
 
 
 class DiscoveryBoundaryTests(unittest.TestCase):
@@ -680,6 +716,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             self.assertNotIn(b"/srv/private", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
+            "format": "/srv/private/a",
+            "loader_risk": "owner@example.org",
+        }
+        check = disclosure.disclosure_check(json.dumps(doc).encode())
+        self.assertNotIn(b"/srv/private/a", check["public_bytes"])
+        self.assertNotIn(b"owner@example.org", check["public_bytes"])
+        doc = raw_doc()
+        doc["meta"]["weight"] = {
             "format": "gguf",
             "parsed_metadata": "architecture=qwen, private_note=INTERNAL_CANARY",
         }
@@ -700,32 +744,34 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state.set_visibility(REPO, "private", observed_at=TS2)
         self.pub.sync(state)
         row = self.pub.db.execute(
-            "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
+            "SELECT withdrawn,withdrawn_reason,head,observed_at FROM catalog WHERE repo=?",
+            (REPO,),
         ).fetchone()
         self.assertEqual(row["withdrawn"], 1)
-        self.assertEqual(row["withdrawn_reason"], "visibility:private")
-        # Public observation of the same SHA clears a visibility withdrawal.
-        state.set_visibility(REPO, "public", observed_at=TS2)
+        self.assertEqual(row["withdrawn_reason"], "withdrawn")
+        self.assertIsNone(row["head"])
+        self.assertIsNone(row["observed_at"])
+        # Public observation of the same SHA alone clears a visibility withdrawal.
         state.record_observation(REPO, A, observed_at=TS2)
         self.pub.sync(state)
         row = self.pub.db.execute(
             "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
         ).fetchone()
         self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (0, None))
-        # A manual withdrawal survives a private/public sync cycle.
-        self.pub.withdraw(REPO, "manual hold")
+        # A manual withdrawal (even with a visibility-looking reason) survives.
+        self.pub.withdraw(REPO, "visibility:manual")
         state.set_visibility(REPO, "private", observed_at=TS2)
         self.pub.sync(state)
         row = self.pub.db.execute(
             "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
         ).fetchone()
-        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "manual hold"))
+        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "visibility:manual"))
         state.set_visibility(REPO, "public", observed_at=TS2)
         self.pub.sync(state)
         row = self.pub.db.execute(
             "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
         ).fetchone()
-        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "manual hold"))
+        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "visibility:manual"))
 
     def test_publisher_approval_checks_live_state_and_expiry(self):
         state = State(self.root / "state.sqlite3")
@@ -845,6 +891,113 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(evidence["complete"], 0)
         self.assertIn("osv", json.loads(evidence["missing"]))
+
+    def test_expiry_advances_with_evaluation_time_and_renders_stale(self):
+        doc = raw_doc()
+        raw = self.add(REPO, A, doc)
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE evidence SET expiry=? WHERE report=?",
+                ("2030-01-01T00:00:00Z", hashlib.sha256(raw).hexdigest()),
+            )
+        self.pub.render(now=1800000000.0)
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "verified_current")
+        changed = self.pub.render(now=2000000000.0)
+        self.assertEqual(changed, 1)
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "stale")
+        self.assertEqual(self.pub.render(now=2000000000.0), 0)
+        self.assertEqual(self.pub.last_stats["files_written"], 0)
+
+    def test_first_private_observation_does_not_enter_public_catalog(self):
+        state = State(self.root / "private.sqlite3")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, visibility="private", observed_at=TS)
+        self.pub.sync(state)
+        self.pub.render()
+        row = self.pub.db.execute(
+            "SELECT * FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertIsNone(row)
+        self.assertFalse(
+            (self.out / f"repo/{'/'.join(identity(REPO))}.html").exists()
+        )
+        self.assertFalse(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").exists()
+        )
+
+    def test_newer_attempt_same_digest_clears_selection(self):
+        state = State(self.root / "same.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        attempt1 = make_scan(state, repo=REPO, sha=A, action="load", complete=True, outcome="REVIEW")
+        raw = json.dumps(raw_doc()).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path, attempt_id=attempt1)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        state.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at=TS2,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": hashlib.sha256(raw).hexdigest(), "action": "load", "outcome": "REVIEW"},
+            verdict="YELLOW",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/same.json",
+            action="load",
+            outcome="REVIEW",
+        )
+        self.pub.sync(state)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+
+    def test_rename_then_private_retires_old_catalog_entry(self):
+        state = State(self.root / "rename.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        raw = json.dumps(raw_doc()).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        self.pub.sync(state)
+        state.rename_repository(REPO, "newowner/newmodel")
+        state.set_visibility("newowner/newmodel", "private", observed_at=TS2)
+        self.pub.sync(state)
+        self.pub.render()
+        old = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason,head,chosen FROM catalog WHERE repo=?",
+            (REPO,),
+        ).fetchone()
+        self.assertEqual(old["withdrawn"], 1)
+        self.assertEqual(old["withdrawn_reason"], "renamed")
+        self.assertIsNone(old["head"])
+        self.assertIsNone(old["chosen"])
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())

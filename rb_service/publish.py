@@ -136,6 +136,8 @@ class Publisher:
             ("withdrawn_reason", "TEXT"),
             ("provider", "TEXT"),
             ("host", "TEXT"),
+            ("visibility_withdrawn", "INTEGER DEFAULT 0"),
+            ("expiry_marked", "INTEGER DEFAULT 0"),
         ):
             if name not in catalog_cols:
                 self.db.execute(f"ALTER TABLE catalog ADD COLUMN {name} {ddl}")
@@ -143,6 +145,7 @@ class Publisher:
         for name, ddl in (
             ("expiry", "TEXT"),
             ("public_digest", "TEXT"),
+            ("attempt_id", "INTEGER"),
         ):
             if name not in evidence_cols:
                 self.db.execute(f"ALTER TABLE evidence ADD COLUMN {name} {ddl}")
@@ -254,7 +257,7 @@ class Publisher:
         )
         self._write(f"v1/assessments/{report_digest}.json", encode(doc))
 
-    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None):
+    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None, attempt_id=None):
         revision(sha)
         identity(repo)
         doc = json.loads(raw)
@@ -286,8 +289,8 @@ class Publisher:
         )
         self._prefix_locked(repo)
         cur = self.db.execute(
-            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry,public_digest)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
+            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry,public_digest,attempt_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
             (
                 repo,
                 sha,
@@ -302,10 +305,19 @@ class Publisher:
                 json.dumps(missing),
                 expiry,
                 ph,
+                attempt_id,
             ),
         )
-        if cur.rowcount:
+        attempt_updated = 0
+        if attempt_id is not None:
+            attempt_updated = self.db.execute(
+                "UPDATE evidence SET attempt_id=? WHERE report=? "
+                "AND (attempt_id IS NULL OR attempt_id!=?)",
+                (int(attempt_id), rh, int(attempt_id)),
+            ).rowcount
+        if cur.rowcount or attempt_updated:
             self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
+        if cur.rowcount:
             self._write_assessment(
                 repo=repo,
                 sha=sha,
@@ -378,6 +390,7 @@ class Publisher:
                 VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(repo) DO UPDATE SET head=excluded.head,unavailable=excluded.unavailable,
                 observed_at=excluded.observed_at,dirty=1,generation=generation+1,
+                expiry_marked=CASE WHEN head IS excluded.head THEN expiry_marked ELSE 0 END,
                 chosen=CASE WHEN head IS excluded.head THEN chosen END
                 WHERE head IS NOT excluded.head OR unavailable!=excluded.unavailable""",
                 (repo, digest(repo.encode())[:2], head, int(unavailable), now, ref.provider, ref.host),
@@ -388,40 +401,35 @@ class Publisher:
         identity(repo)
         with self.db:
             self.db.execute(
-                """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
-                generation=generation+1 WHERE repo=?""",
+                """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,visibility_withdrawn=0,
+                chosen=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
                 (reason, repo),
             )
 
     def set_visibility(self, repo: str, visibility: str) -> None:
-        """Project state visibility into the public catalog without touching manual withdrawals."""
+        """Project visibility without exposing private membership or erasing manual withdrawals."""
         identity(repo)
         with self.db:
-            existing = self.db.execute(
-                "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?",
-                (repo,),
-            ).fetchone()
             if visibility != "public":
-                reason = f"visibility:{visibility}"
-                if (
-                    existing is not None
-                    and existing["withdrawn"]
-                    and existing["withdrawn_reason"]
-                    and not str(existing["withdrawn_reason"]).startswith("visibility:")
-                ):
-                    # Preserve an operator/publisher withdrawal; do not relabel it.
+                existing = self.db.execute(
+                    "SELECT withdrawn,visibility_withdrawn FROM catalog WHERE repo=?",
+                    (repo,),
+                ).fetchone()
+                if existing is None:
+                    return
+                if existing["withdrawn"] and not existing["visibility_withdrawn"]:
                     return
                 self.db.execute(
-                    """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
-                    generation=generation+1 WHERE repo=? AND
-                    (withdrawn!=1 OR withdrawn_reason IS NOT ? OR chosen IS NOT NULL)""",
-                    (reason, repo, reason),
+                    """UPDATE catalog SET withdrawn=1,withdrawn_reason='withdrawn',
+                    visibility_withdrawn=1,chosen=NULL,head=NULL,observed_at=NULL,dirty=1,
+                    generation=generation+1 WHERE repo=?""",
+                    (repo,),
                 )
             else:
                 self.db.execute(
-                    """UPDATE catalog SET withdrawn=0,withdrawn_reason=NULL,dirty=1,
-                    generation=generation+1 WHERE repo=? AND withdrawn=1
-                    AND withdrawn_reason LIKE 'visibility:%'""",
+                    """UPDATE catalog SET withdrawn=0,withdrawn_reason=NULL,
+                    visibility_withdrawn=0,dirty=1,generation=generation+1
+                    WHERE repo=? AND withdrawn=1 AND visibility_withdrawn=1""",
                     (repo,),
                 )
 
@@ -476,24 +484,55 @@ class Publisher:
             (SELECT s.spec FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
              AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest_spec,
+            (SELECT s.id FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
+             ORDER BY s.id DESC LIMIT 1) AS latest_id,
             m.value AS unavailable FROM {sources}
             LEFT JOIN meta m ON m.key='unavailable:'||r.repo""",
             args,
         ):
             total += 1
+            # A renamed repository retires its old catalog entry without
+            # erasing an operator/publisher withdrawal.
+            aliases = [
+                r[0]
+                for r in state.conn.execute(
+                    "SELECT a.alias_key FROM repository_aliases a "
+                    "JOIN repositories r ON r.id=a.repo_id "
+                    "WHERE r.canonical_key=? AND a.alias_key!=?",
+                    (row["repo"], row["repo"]),
+                )
+            ]
+            for alias in aliases:
+                with self.db:
+                    self.db.execute(
+                        """UPDATE catalog SET withdrawn=1,withdrawn_reason='renamed',
+                        visibility_withdrawn=0,chosen=NULL,head=NULL,observed_at=NULL,
+                        dirty=1,generation=generation+1
+                        WHERE repo=? AND withdrawn=0""",
+                        (alias,),
+                    )
+            visibility = row["visibility"] or "public"
+            if visibility != "public":
+                # Private repositories must not appear in public views; an
+                # existing public row is withdrawn with no SHA or reason leak.
+                self.set_visibility(row["repo"], visibility)
+                continue
             self.observe(
                 row["repo"],
                 row["last_seen_sha"],
                 bool(row["unavailable"]),
             )
-            self.set_visibility(row["repo"], row["visibility"] or "public")
+            self.set_visibility(row["repo"], "public")
             latest = row["latest"] if row["latest_spec"] == state.spec else None
+            latest_id = row["latest_id"] if latest is not None else None
             with self.db:
                 self.db.execute(
                     """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
-                    WHERE repo=? AND chosen IS NOT NULL AND chosen NOT IN
-                    (SELECT id FROM evidence WHERE report=?)""",
-                    (row["repo"], latest),
+                    WHERE repo=? AND chosen IS NOT NULL AND (
+                    chosen NOT IN (SELECT id FROM evidence WHERE report=?)
+                    OR chosen NOT IN (SELECT id FROM evidence WHERE attempt_id=?))""",
+                    (row["repo"], latest, latest_id),
                 )
 
         # Commit only after every affected catalog row is durable. A crash
@@ -527,6 +566,7 @@ class Publisher:
             or state_repo["latest_observed_sha"] != sha
         ):
             raise ValueError("outdated or unavailable revision")
+        expected_generation = int(state_repo["head_generation"] or 0)
         if expiry is not None:
             expiry_epoch = _expiry_epoch(expiry)
             if expiry_epoch is None or expiry_epoch <= time.time():
@@ -619,14 +659,18 @@ class Publisher:
                 or state_repo is None
                 or state_repo["visibility"] != "public"
                 or state_repo["latest_observed_sha"] != sha
+                or int(state_repo["head_generation"] or 0) != expected_generation
             ):
-                raise ValueError("superseded attempt")
+                raise ValueError("superseded attempt or head changed during signing")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
-            self._add(repo, sha, raw, sig, rel, expiry=expiry)
+            self._add(
+                repo, sha, raw, sig, rel, expiry=expiry, attempt_id=attempt
+            )
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
-                dirty=1,generation=generation+1 WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
+                expiry_marked=0,dirty=1,generation=generation+1
+                WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
                 (expected, repo, sha, current["generation"]),
             ).rowcount:
                 raise ValueError("head changed during signing")
@@ -652,7 +696,7 @@ class Publisher:
         ref = RepoRef.from_key(repo)
         selected = self._evidence_row(row["chosen"])
         as_of = self._as_of(now)
-        as_of_epoch = parse_ts(as_of).timestamp() if as_of else (now or time.time())
+        as_of_epoch = float(now) if now is not None else time.time()
         withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
         withdrawn_reason = (
             row["withdrawn_reason"] if "withdrawn_reason" in row.keys() else None
@@ -763,10 +807,9 @@ class Publisher:
         }
         return view
 
-    def summary(self, row):
+    def summary(self, row, *, now: float | None = None):
         selected = self._evidence_row(row["chosen"])
-        as_of = self._as_of()
-        as_of_epoch = parse_ts(as_of).timestamp() if as_of else time.time()
+        as_of_epoch = float(now) if now is not None else time.time()
         withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
         unavailable = bool(row["unavailable"])
         head = row["head"]
@@ -963,7 +1006,7 @@ class Publisher:
             self.last_stats["rows_examined"] = (
                 self.last_stats.get("rows_examined", 0) + len(old_entries) + len(rows)
             )
-            entries = [self.summary(r) for r in rows]
+            entries = [self.summary(r, now=now) for r in rows]
             entries.sort(key=lambda e: e["repo"])
             new_paths = []
             for start in range(0, len(entries), SHARD_LIMIT):
@@ -1052,7 +1095,9 @@ class Publisher:
             "outcomes": dict(sorted(outcomes.items())),
         }
 
-    def _rebuild_legacy_search(self, buckets: set[str], refs: dict[str, str], full: bool):
+    def _rebuild_legacy_search(
+        self, buckets: set[str], refs: dict[str, str], full: bool, now: float | None = None
+    ):
         for bucket in sorted(buckets):
             rows = self.db.execute(
                 "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
@@ -1061,7 +1106,7 @@ class Publisher:
             self.last_stats["rows_examined"] = (
                 self.last_stats.get("rows_examined", 0) + len(rows)
             )
-            data = encode([self.summary(r) for r in rows])
+            data = encode([self.summary(r, now=now) for r in rows])
             name = "search/" + digest(data) + ".json"
             self._store(name, data)
             refs[bucket] = name
@@ -1093,9 +1138,26 @@ class Publisher:
         v1_pointer = self.out / "v1/manifest.json"
         if full or not pointer.exists():
             with self.db:
-                self.db.execute("UPDATE catalog SET dirty=1")
+                self.db.execute("UPDATE catalog SET dirty=1,expiry_marked=0")
                 self.db.execute("DELETE FROM chunks")
+        eval_epoch = float(now) if now is not None else time.time()
         with self.db:
+            for expiry_row in self.db.execute(
+                "SELECT c.repo,c.expiry_marked,e.expiry FROM catalog c "
+                "JOIN evidence e ON e.id=c.chosen WHERE e.expiry IS NOT NULL"
+            ):
+                expired = _expiry_expired(expiry_row["expiry"], eval_epoch)
+                if expired and not expiry_row["expiry_marked"]:
+                    self.db.execute(
+                        "UPDATE catalog SET dirty=1,expiry_marked=1,"
+                        "generation=generation+1 WHERE repo=? AND dirty=0",
+                        (expiry_row["repo"],),
+                    )
+                elif not expired and expiry_row["expiry_marked"]:
+                    self.db.execute(
+                        "UPDATE catalog SET expiry_marked=0 WHERE repo=?",
+                        (expiry_row["repo"],),
+                    )
             dirty = self.db.execute("SELECT * FROM catalog WHERE dirty=1").fetchall()
         self.last_stats["rows_examined"] = len(dirty)
         if not dirty and pointer.exists() and v1_pointer.exists() and not renderer_changed:
@@ -1186,7 +1248,7 @@ class Publisher:
             affected_prefixes.add(repo_prefix(repo))
             processed.append((repo, int(row["generation"] or 0)))
         if processed or full or not pointer.exists():
-            self._rebuild_legacy_search(affected_buckets, refs, full)
+            self._rebuild_legacy_search(affected_buckets, refs, full, now=now)
             search_doc = self._rebuild_search_v1(affected_prefixes, now=now)
             self._write("index.html", INDEX.encode())
             self._write(
