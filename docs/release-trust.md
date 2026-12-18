@@ -77,12 +77,13 @@
   identity path; no wildcard owner or workflow trust is added here.
 - `publish_release` requires valid, current approval bindings, signs public
   bytes, verifies from the destination, builds/signs/verifies the manifest,
-  rechecks approvals and heads immediately before selection, revalidates
-  carried previous objects (dropping revoked/private/head-changed entries and
-  rebuilding the manifest if a revocation occurs during signing), verifies
-  public report identity/action and ALLOW coverage, reuses verified immutable
-  bundles for identical bytes, then performs a compare-and-swap pointer
-  update. Any failure before the pointer leaves the
+  rechecks approvals, canonical repository identity and heads immediately
+  before selection, revalidates carried previous objects in a bounded loop
+  after every manifest signing (dropping revoked/private/renamed/head-changed
+  entries and rebuilding the manifest when needed), verifies consistent report
+  identity/action/outcome/safety metadata and ALLOW coverage, reuses verified
+  immutable object and manifest bundles for identical bytes/retries, then
+  performs a compare-and-swap pointer update. Any failure before the pointer leaves the
   previous generation serving. Retries are idempotent because immutable object
   writes verify existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the

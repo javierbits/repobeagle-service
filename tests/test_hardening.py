@@ -739,6 +739,10 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             'file="/srv/private/a.bin"',
             'file="C:\\Users\\jane\\loader.py"',
             "file=/tmp/confidential/model.bin",
+            "file=//server/share/key",
+            "file=file:///srv/key",
+            "path:/secret.bin",
+            "[/private/key]",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {"format": value}
@@ -747,6 +751,10 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             self.assertNotIn(b"/srv/private", check["public_bytes"])
             self.assertNotIn(b"Users", check["public_bytes"])
             self.assertNotIn(b"/tmp/confidential", check["public_bytes"])
+            self.assertNotIn(b"//server", check["public_bytes"])
+            self.assertNotIn(b"file:///srv", check["public_bytes"])
+            self.assertNotIn(b"/secret.bin", check["public_bytes"])
+            self.assertNotIn(b"/private/key", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
             "format": "gguf",
@@ -1003,7 +1011,7 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.pub.render()
         state.record_observation(REPO, B, observed_at=TS2)
         state.record_observation(REPO, A, observed_at=TS2)
-        self.pub.sync(state)
+        self.assertGreater(self.pub.sync(state), 0)
         self.pub.render()
         view = json.loads(
             (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
@@ -1079,6 +1087,24 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         )
         self.assertEqual(view["status"], "pending")
 
+    def test_rename_reversal_restores_public_catalog_entry(self):
+        state = State(self.root / "reverse.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        self.pub.sync(state)
+        self.pub.render()
+        for target in ("newowner/newmodel", "thirdowner/thirdmodel", REPO):
+            state.rename_repository(state.repository(REPO)["canonical_key"] if target == REPO else ("newowner/newmodel" if target == "thirdowner/thirdmodel" else REPO), target)
+            self.pub.sync(state)
+            self.pub.render()
+        row = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason,head FROM catalog WHERE repo=?",
+            (REPO,),
+        ).fetchone()
+        self.assertEqual(row["withdrawn"], 0)
+        self.assertIsNone(row["withdrawn_reason"])
+        self.assertEqual(row["head"], A)
+
     def test_upgrade_nullable_state_generation_clears_selected_evidence(self):
         state = State(self.root / "upgrade.sqlite3", "legacy")
         self.addCleanup(state.close)
@@ -1098,9 +1124,21 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
                 (rid, REPO),
             )
         self.pub.render()
-        state.record_observation(REPO, B, observed_at=TS2)
-        state.record_observation(REPO, A, observed_at=TS2)
-        self.pub.sync(state)
+        self.assertGreater(self.pub.sync(state), 0)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+        # Also when the next sync has no change-stream rows at all.
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,state_generation=NULL,state_visibility=NULL,"
+                "dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        self.assertGreater(self.pub.sync(state), 0)
         self.pub.render()
         view = json.loads(
             (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()

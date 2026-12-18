@@ -140,6 +140,7 @@ class Publisher:
             ("expiry_marked", "INTEGER DEFAULT 0"),
             ("state_generation", "INTEGER"),
             ("state_visibility", "TEXT"),
+            ("renamed_withdrawn", "INTEGER DEFAULT 0"),
         ):
             if name not in catalog_cols:
                 self.db.execute(f"ALTER TABLE catalog ADD COLUMN {name} {ddl}")
@@ -406,7 +407,7 @@ class Publisher:
         with self.db:
             self.db.execute(
                 """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,visibility_withdrawn=0,
-                chosen=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
+                renamed_withdrawn=0,chosen=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
                 (reason, repo),
             )
 
@@ -425,15 +426,16 @@ class Publisher:
                     return
                 self.db.execute(
                     """UPDATE catalog SET withdrawn=1,withdrawn_reason='withdrawn',
-                    visibility_withdrawn=1,chosen=NULL,head=NULL,observed_at=NULL,dirty=1,
-                    generation=generation+1 WHERE repo=?""",
+                    visibility_withdrawn=1,renamed_withdrawn=0,chosen=NULL,head=NULL,
+                    observed_at=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
                     (repo,),
                 )
             else:
                 self.db.execute(
                     """UPDATE catalog SET withdrawn=0,withdrawn_reason=NULL,
-                    visibility_withdrawn=0,dirty=1,generation=generation+1
-                    WHERE repo=? AND withdrawn=1 AND visibility_withdrawn=1""",
+                    visibility_withdrawn=0,renamed_withdrawn=0,dirty=1,generation=generation+1
+                    WHERE repo=? AND withdrawn=1
+                    AND (visibility_withdrawn=1 OR renamed_withdrawn=1)""",
                     (repo,),
                 )
 
@@ -465,7 +467,13 @@ class Publisher:
             or upper < offset
         )
         if not reset and upper == offset:
-            return 0
+            with self.db:
+                cur = self.db.execute(
+                    """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
+                    WHERE chosen IS NOT NULL AND
+                    (state_generation IS NULL OR state_visibility IS NULL)"""
+                )
+            return int(cur.rowcount)
         if reset:
             sources = (
                 "repos r LEFT JOIN repository_aliases ra ON ra.alias_key=r.repo "
@@ -514,8 +522,8 @@ class Publisher:
                 with self.db:
                     self.db.execute(
                         """UPDATE catalog SET withdrawn=1,withdrawn_reason='renamed',
-                        visibility_withdrawn=0,chosen=NULL,head=NULL,observed_at=NULL,
-                        dirty=1,generation=generation+1
+                        visibility_withdrawn=0,renamed_withdrawn=1,chosen=NULL,head=NULL,
+                        observed_at=NULL,dirty=1,generation=generation+1
                         WHERE repo=? AND withdrawn=0""",
                         (alias,),
                     )

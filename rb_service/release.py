@@ -349,6 +349,31 @@ def _manifest_paths(digest: str) -> tuple[str, str]:
     return f"manifests/{digest}.json", f"manifests/{digest}.sigstore.json"
 
 
+def _store_manifest(origin: Any, signer: Any, verifier: Any, manifest_bytes: bytes) -> tuple[str, str, str, bytes]:
+    digest = sha256_hex(manifest_bytes)
+    path, bundle_path = _manifest_paths(digest)
+    if origin.exists(path):
+        existing = origin.get(path)
+        if existing != manifest_bytes:
+            raise ReleaseError("destination_object_mismatch")
+        if origin.exists(bundle_path):
+            bundle = origin.get(bundle_path)
+            if not verifier.verify(existing, bundle):
+                raise ReleaseError("destination_signature_invalid")
+        else:
+            bundle = signer.sign(manifest_bytes)
+            if not signer.verify(manifest_bytes, bundle):
+                raise ReleaseError("signer_verification_failed")
+            origin.put(bundle_path, bundle)
+    else:
+        bundle = signer.sign(manifest_bytes)
+        if not signer.verify(manifest_bytes, bundle):
+            raise ReleaseError("signer_verification_failed")
+        origin.put(path, manifest_bytes)
+        origin.put(bundle_path, bundle)
+    return digest, path, bundle_path, bundle
+
+
 def _pointer_bytes(
     *,
     generation: int,
@@ -451,6 +476,7 @@ def _carried_object_valid(state: State, obj: dict[str, Any]) -> bool:
     current = state.repository(repo)
     if (
         current is None
+        or current["canonical_key"] != repo
         or current["visibility"] != "public"
         or current["latest_observed_sha"] != sha
     ):
@@ -527,9 +553,12 @@ def publish_release(
         revision(sha)
         action = entry.get("action")
         raw_bytes = entry["raw_bytes"]
-        check = disclosure.disclosure_check(raw_bytes)
-        public_bytes = entry.get("public_bytes") or check["public_bytes"]
-        verify = disclosure.verify_disclosure(raw_bytes, public_bytes)
+        try:
+            check = disclosure.disclosure_check(raw_bytes)
+            public_bytes = entry.get("public_bytes") or check["public_bytes"]
+            verify = disclosure.verify_disclosure(raw_bytes, public_bytes)
+        except ValueError as exc:
+            raise ReleaseError("disclosure_projection_mismatch") from exc
         if not verify["ok"]:
             raise ReleaseError("disclosure_projection_mismatch")
         raw_digest = check["raw_digest"]
@@ -627,11 +656,9 @@ def publish_release(
         withdrawals=previous_withdrawals,
         recovery=recovery,
     )
-    manifest_bundle = signer.sign(manifest_bytes)
-    manifest_digest = sha256_hex(manifest_bytes)
-    manifest_path, manifest_bundle_path = _manifest_paths(manifest_digest)
-    origin.put(manifest_path, manifest_bytes)
-    origin.put(manifest_bundle_path, manifest_bundle)
+    manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(
+        origin, signer, verifier, manifest_bytes
+    )
     verify_manifest(
         origin.get(manifest_path),
         origin.get(manifest_bundle_path),
@@ -646,17 +673,22 @@ def publish_release(
     if before_pointer is not None:
         before_pointer()
     # Recheck every approval and the current head immediately before selection.
-    for entry, record in zip(entries, new_objects):
-        current = state.repository(entry["repo"])
-        if (
-            current is None
-            or current["visibility"] != "public"
-            or current["latest_observed_sha"] != entry["sha"]
-        ):
-            raise ReleaseError("head_changed_before_pointer")
-        _approval_matches(state, entry, record["report_digest"], record["disclosure_digest"])
-    final_objects = [obj for obj in object_list if _carried_object_valid(state, obj)]
-    if len(final_objects) != len(object_list):
+    for _attempt in range(4):
+        for entry, record in zip(entries, new_objects):
+            current = state.repository(entry["repo"])
+            if (
+                current is None
+                or current["canonical_key"] != entry["repo"]
+                or current["visibility"] != "public"
+                or current["latest_observed_sha"] != entry["sha"]
+            ):
+                raise ReleaseError("head_changed_before_pointer")
+            _approval_matches(
+                state, entry, record["report_digest"], record["disclosure_digest"]
+            )
+        final_objects = [obj for obj in object_list if _carried_object_valid(state, obj)]
+        if len(final_objects) == len(object_list):
+            break
         object_list = final_objects
         manifest_bytes = build_manifest(
             generation=generation,
@@ -673,11 +705,9 @@ def publish_release(
             withdrawals=previous_withdrawals,
             recovery=recovery,
         )
-        manifest_bundle = signer.sign(manifest_bytes)
-        manifest_digest = sha256_hex(manifest_bytes)
-        manifest_path, manifest_bundle_path = _manifest_paths(manifest_digest)
-        origin.put(manifest_path, manifest_bytes)
-        origin.put(manifest_bundle_path, manifest_bundle)
+        manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(
+            origin, signer, verifier, manifest_bytes
+        )
         verify_manifest(
             origin.get(manifest_path),
             origin.get(manifest_bundle_path),
@@ -689,6 +719,8 @@ def publish_release(
             now=now,
             recovery=recovery,
         )
+    else:
+        raise ReleaseError("approval_changed_during_signing")
     pointer_raw = _pointer_bytes(
         generation=generation,
         manifest_digest=manifest_digest,
@@ -794,11 +826,9 @@ def publish_withdrawal(
         shards=previous_doc.get("shards", []),
         withdrawals=withdrawals,
     )
-    manifest_bundle = signer.sign(manifest_bytes)
-    manifest_digest = sha256_hex(manifest_bytes)
-    manifest_path, manifest_bundle_path = _manifest_paths(manifest_digest)
-    origin.put(manifest_path, manifest_bytes)
-    origin.put(manifest_bundle_path, manifest_bundle)
+    manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(
+        origin, signer, verifier, manifest_bytes
+    )
     verify_manifest(
         origin.get(manifest_path),
         origin.get(manifest_bundle_path),
@@ -809,6 +839,40 @@ def publish_withdrawal(
         previous_digest=parent_digest,
         now=now,
     )
+    for _attempt in range(4):
+        final_objects = [obj for obj in objects if _carried_object_valid(state, obj)]
+        if len(final_objects) == len(objects):
+            break
+        objects = final_objects
+        manifest_bytes = build_manifest(
+            generation=generation,
+            parent_digest=parent_digest,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            freshness_policy=freshness_policy,
+            snapshot_id=snapshot_id,
+            ui_version=ui_version,
+            authority=authority,
+            writer_fencing_token=fencing_token,
+            objects=objects,
+            shards=previous_doc.get("shards", []),
+            withdrawals=withdrawals,
+        )
+        manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(
+            origin, signer, verifier, manifest_bytes
+        )
+        verify_manifest(
+            origin.get(manifest_path),
+            origin.get(manifest_bundle_path),
+            verifier,
+            expected_authority=authority,
+            expected_fencing_token=fencing_token,
+            previous_manifest=previous_bytes,
+            previous_digest=parent_digest,
+            now=now,
+        )
+    else:
+        raise ReleaseError("approval_changed_during_signing")
     pointer_raw = _pointer_bytes(
         generation=generation,
         manifest_digest=manifest_digest,
