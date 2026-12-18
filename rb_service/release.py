@@ -518,12 +518,83 @@ def _object_origin_valid(origin: Any, verifier: Any, obj: dict[str, Any]) -> boo
         return False
 
 
+def _previous_pointer_digest(
+    origin: Any, current_manifest: dict[str, Any]
+) -> tuple[str | None, bool]:
+    """Reconstruct the pointer digest that preceded the current manifest."""
+    parent = current_manifest.get("parent_digest")
+    if parent is None:
+        return None, True
+    if not isinstance(parent, str):
+        return None, False
+    manifest_path, bundle_path = _manifest_paths(parent)
+    if not origin.exists(manifest_path) or not origin.exists(bundle_path):
+        return None, False
+    manifest_bytes = origin.get(manifest_path)
+    if sha256_hex(manifest_bytes) != parent:
+        return None, False
+    try:
+        previous = json.loads(manifest_bytes.decode("utf-8"))
+        bundle_bytes = origin.get(bundle_path)
+        pointer_raw = _pointer_bytes(
+            generation=int(previous["generation"]),
+            manifest_digest=parent,
+            manifest_path=manifest_path,
+            bundle_digest=sha256_hex(bundle_bytes),
+            bundle_path=bundle_path,
+            issued_at=previous["issued_at"],
+            expires_at=previous["expires_at"],
+            authority=previous["authority"],
+        )
+    except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+        return None, False
+    return sha256_hex(pointer_raw), True
+
+
+def _private_repo_keys(state: State) -> set[str]:
+    rows = state.conn.execute(
+        "SELECT r.canonical_key, a.alias_key FROM repositories r "
+        "LEFT JOIN repository_aliases a ON a.repo_id = r.id "
+        "WHERE r.visibility != 'public'"
+    ).fetchall()
+    keys: set[str] = set()
+    for row in rows:
+        if row[0]:
+            keys.add(row[0])
+        if row[1]:
+            keys.add(row[1])
+    return keys
+
+
+def _shard_item_removed(
+    item: Any,
+    removed_repos: set[str],
+    removed_refs: set[tuple[str, str]],
+) -> bool:
+    if not isinstance(item, dict):
+        return False
+    repo = item.get("repo")
+    if repo in removed_repos:
+        return True
+    if not isinstance(repo, str):
+        return False
+    shas = [item.get(k) for k in ("sha", "head", "observed_sha")]
+    observed = item.get("observed")
+    if isinstance(observed, dict):
+        shas.append(observed.get("sha"))
+    return any(
+        isinstance(sha, str) and (repo, sha) in removed_refs for sha in shas
+    )
+
+
 def _sanitize_shards(
     origin: Any,
     shards: list[dict[str, Any]] | None,
     removed_repos: set[str],
+    removed_refs: set[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Verify shards and remove references to withdrawn/revoked repositories."""
+    removed_refs = removed_refs or set()
     out: list[dict[str, Any]] = []
     for shard in shards or []:
         if not isinstance(shard, dict):
@@ -545,7 +616,7 @@ def _sanitize_shards(
         if isinstance(doc, list):
             filtered = []
             for item in doc:
-                if isinstance(item, dict) and item.get("repo") in removed_repos:
+                if _shard_item_removed(item, removed_repos, removed_refs):
                     changed = True
                     continue
                 filtered.append(item)
@@ -565,11 +636,18 @@ def _sanitize_shards(
                     raise ReleaseError("shard_store_failed")
                 out.append({"path": new_path, "digest": new_digest})
                 continue
-        elif removed_repos and any(
-            isinstance(repo, str) and repo.encode("utf-8") in data
-            for repo in removed_repos
-        ):
-            continue
+        elif removed_repos or removed_refs:
+            drop = any(
+                isinstance(repo, str) and repo.encode("utf-8") in data
+                for repo in removed_repos
+            )
+            if not drop:
+                drop = any(
+                    repo.encode("utf-8") in data and sha.encode("utf-8") in data
+                    for repo, sha in removed_refs
+                )
+            if drop:
+                continue
         out.append({"path": path, "digest": digest})
     return out
 
@@ -608,10 +686,13 @@ def publish_release(
                 current_manifest = json.loads(previous_bytes.decode("utf-8"))
             except (UnicodeDecodeError, ValueError):
                 current_manifest = None
-            if (
-                isinstance(current_manifest, dict)
-                and current_manifest.get("parent_digest") == expected_previous_digest
-            ):
+            if isinstance(current_manifest, dict):
+                previous_pointer_digest, known = _previous_pointer_digest(
+                    origin, current_manifest
+                )
+            else:
+                previous_pointer_digest, known = None, False
+            if known and previous_pointer_digest == expected_previous_digest:
                 current_objects = {
                     (o.get("repo"), o.get("sha"), o.get("action")): o
                     for o in current_manifest.get("objects", [])
@@ -641,9 +722,10 @@ def publish_release(
                         matches = False
                         break
                 if matches:
-                    if expected_previous_digest:
+                    parent_manifest_digest = current_manifest.get("parent_digest")
+                    if parent_manifest_digest:
                         previous_manifest_path, _ = _manifest_paths(
-                            expected_previous_digest
+                            parent_manifest_digest
                         )
                         if origin.exists(previous_manifest_path):
                             try:
@@ -712,7 +794,8 @@ def publish_release(
         raise ReleaseError("recovery_without_previous")
     objects: dict[tuple[str, str, str], dict[str, Any]] = {}
     previous_withdrawals: list[dict[str, Any]] = []
-    removed_repos: set[str] = set()
+    removed_repos: set[str] = _private_repo_keys(state)
+    removed_refs: set[tuple[str, str]] = set()
     if previous_doc:
         for obj in previous_doc.get("objects", []):
             if (
@@ -720,8 +803,12 @@ def publish_release(
                 or not _carried_object_valid(state, obj)
                 or not _object_origin_valid(origin, verifier, obj)
             ):
-                if isinstance(obj, dict) and isinstance(obj.get("repo"), str):
-                    removed_repos.add(obj["repo"])
+                if (
+                    isinstance(obj, dict)
+                    and isinstance(obj.get("repo"), str)
+                    and isinstance(obj.get("sha"), str)
+                ):
+                    removed_refs.add((obj["repo"], obj["sha"]))
                 continue
             repo = obj.get("repo")
             sha = obj.get("sha")
@@ -733,8 +820,8 @@ def publish_release(
             if isinstance(item, dict)
         ]
         for item in previous_withdrawals:
-            if isinstance(item.get("repo"), str):
-                removed_repos.add(item["repo"])
+            if isinstance(item.get("repo"), str) and isinstance(item.get("sha"), str):
+                removed_refs.add((item["repo"], item["sha"]))
     new_objects: list[dict[str, Any]] = []
     for entry in entries:
         repo = entry["repo"]
@@ -758,23 +845,45 @@ def publish_release(
         if entry.get("disclosure_digest") and entry["disclosure_digest"] != public_digest:
             raise ReleaseError("disclosure_digest_mismatch")
         approval = _approval_matches(state, entry, raw_digest, public_digest)
+        blocked_at: list[str] = []
         for withdrawal in previous_withdrawals:
-            if (
-                withdrawal.get("repo") == repo
-                and withdrawal.get("sha") == sha
-            ):
+            if withdrawal.get("repo") == repo and withdrawal.get("sha") == sha:
                 withdrawn_at = withdrawal.get("withdrawn_at")
-                reviewed_at = approval.get("reviewed_at")
-                try:
-                    fresh = bool(
-                        withdrawn_at
-                        and reviewed_at
-                        and parse_ts(reviewed_at) > parse_ts(withdrawn_at)
-                    )
-                except (ValueError, TypeError):
-                    fresh = False
-                if not fresh:
+                if isinstance(withdrawn_at, str):
+                    blocked_at.append(withdrawn_at)
+        marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
+        marker = None
+        if marker_raw:
+            try:
+                marker = json.loads(marker_raw)
+            except (TypeError, ValueError):
+                marker = None
+            if not isinstance(marker, dict) or not isinstance(
+                marker.get("prepared_at"), str
+            ):
+                raise ReleaseError("withdrawn_requires_fresh_approval")
+            blocked_at.append(marker["prepared_at"])
+        if blocked_at:
+            has_withdrawal = any(
+                withdrawal.get("repo") == repo and withdrawal.get("sha") == sha
+                for withdrawal in previous_withdrawals
+            )
+            if has_withdrawal:
+                if not isinstance(marker, dict) or not isinstance(
+                    marker.get("settled_at"), str
+                ):
                     raise ReleaseError("withdrawn_requires_fresh_approval")
+                blocked_at.append(marker["settled_at"])
+            reviewed_at = approval.get("reviewed_at")
+            try:
+                reviewed = parse_ts(reviewed_at) if reviewed_at else None
+                fresh = reviewed is not None and all(
+                    reviewed > parse_ts(value) for value in blocked_at
+                )
+            except (ValueError, TypeError):
+                fresh = False
+            if not fresh:
+                raise ReleaseError("withdrawn_requires_fresh_approval")
         try:
             public_doc = json.loads(public_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -847,7 +956,9 @@ def publish_release(
             raise ReleaseError("missing_shard")
         if sha256_hex(origin.get(shard["path"])) != shard["digest"]:
             raise ReleaseError("shard_digest_mismatch")
-    current_shards = _sanitize_shards(origin, shards or [], removed_repos)
+    current_shards = _sanitize_shards(
+        origin, shards or [], removed_repos, removed_refs
+    )
     object_list = sorted(objects.values(), key=lambda o: (o["path"], o["digest"]))
     manifest_bytes = build_manifest(
         generation=generation,
@@ -903,15 +1014,22 @@ def publish_release(
             and _object_origin_valid(origin, verifier, obj)
         ]
         new_removed = set(removed_repos)
+        new_refs = set(removed_refs)
         for obj in object_list:
             if obj not in final_objects and isinstance(obj.get("repo"), str):
-                new_removed.add(obj["repo"])
-        final_shards = _sanitize_shards(origin, current_shards, new_removed)
+                if isinstance(obj.get("sha"), str):
+                    new_refs.add((obj["repo"], obj["sha"]))
+                else:
+                    new_removed.add(obj["repo"])
+        final_shards = _sanitize_shards(
+            origin, current_shards, new_removed, new_refs
+        )
         if final_objects == object_list and final_shards == current_shards:
             break
         object_list = final_objects
         current_shards = final_shards
         removed_repos = new_removed
+        removed_refs = new_refs
         manifest_bytes = build_manifest(
             generation=generation,
             parent_digest=parent_digest,
@@ -1013,13 +1131,98 @@ def publish_withdrawal(
     pointer, previous_bytes, _ = _load_pointer(origin, verifier, authority=authority)
     if previous_bytes is None:
         raise ReleaseError("no_previous_release")
-    if origin.pointer_digest() != expected_previous_digest:
+    current_pointer_digest = origin.pointer_digest()
+    if current_pointer_digest != expected_previous_digest:
+        if pointer is not None and previous_bytes is not None:
+            try:
+                current_manifest = json.loads(previous_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                current_manifest = None
+            if isinstance(current_manifest, dict):
+                previous_pointer_digest, known = _previous_pointer_digest(
+                    origin, current_manifest
+                )
+            else:
+                previous_pointer_digest, known = None, False
+            if known and previous_pointer_digest == expected_previous_digest:
+                withdrawals_list = current_manifest.get("withdrawals", [])
+                last_withdrawal = (
+                    withdrawals_list[-1]
+                    if isinstance(withdrawals_list, list) and withdrawals_list
+                    else None
+                )
+                if (
+                    isinstance(last_withdrawal, dict)
+                    and last_withdrawal.get("repo") == repo
+                    and last_withdrawal.get("sha") == sha
+                    and last_withdrawal.get("reason") == reason
+                ):
+                    state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
+                    state.invalidate_assessments(repo, f"withdrawn:{reason}")
+                    marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
+                    try:
+                        existing_marker = (
+                            json.loads(marker_raw) if marker_raw else None
+                        )
+                    except (TypeError, ValueError):
+                        existing_marker = None
+                    if not isinstance(existing_marker, dict):
+                        existing_marker = {}
+                    existing_marker.update(
+                        {
+                            "prepared_at": existing_marker.get("prepared_at")
+                            or last_withdrawal.get("withdrawn_at")
+                            or utcnow(),
+                            "settled_at": utcnow(),
+                            "reason": reason,
+                            "manifest_digest": pointer["manifest_digest"],
+                        }
+                    )
+                    state.set_meta(
+                        f"withdrawal:{repo}:{sha}",
+                        json.dumps(existing_marker, sort_keys=True),
+                    )
+                    manifest_digest = pointer["manifest_digest"]
+                    receipt = ReleaseReceipt(
+                        release_id=manifest_digest,
+                        generation=int(current_manifest["generation"]),
+                        manifest_digest=manifest_digest,
+                        parent_digest=current_manifest.get("parent_digest"),
+                        pointer_digest=current_pointer_digest,
+                        objects=tuple(current_manifest.get("objects", [])),
+                        issued_at=current_manifest["issued_at"],
+                        expires_at=current_manifest["expires_at"],
+                        authority=current_manifest["authority"],
+                    ).to_dict()
+                    receipt["withdrawal"] = dict(last_withdrawal)
+                    receipt_path = (
+                        f"releases/{int(current_manifest['generation'])}/"
+                        f"{manifest_digest}.json"
+                    )
+                    receipt_data = _canonical(receipt)
+                    if origin.exists(receipt_path):
+                        if origin.get(receipt_path) != receipt_data:
+                            raise ReleaseError("receipt_conflict")
+                    else:
+                        origin.put(receipt_path, receipt_data)
+                    state.record_event(
+                        "withdrawal_published",
+                        {
+                            "repo": repo,
+                            "sha": sha,
+                            "reason": reason,
+                            "manifest_digest": manifest_digest,
+                        },
+                        idempotency_key=f"withdrawal:{manifest_digest}",
+                    )
+                    return receipt
         raise ReleaseError("stale_pointer")
     previous_doc = json.loads(previous_bytes.decode("utf-8"))
     generation = previous_doc["generation"] + 1
     parent_digest = sha256_hex(previous_bytes)
     objects = []
-    removed_repos: set[str] = {repo}
+    removed_repos: set[str] = _private_repo_keys(state)
+    removed_refs: set[tuple[str, str]] = {(repo, sha)}
     for obj in previous_doc.get("objects", []):
         if not isinstance(obj, dict):
             continue
@@ -1029,11 +1232,17 @@ def publish_withdrawal(
             origin, verifier, obj
         ):
             if isinstance(obj.get("repo"), str):
-                removed_repos.add(obj["repo"])
+                if isinstance(obj.get("sha"), str):
+                    removed_refs.add((obj["repo"], obj["sha"]))
+                else:
+                    removed_repos.add(obj["repo"])
             continue
         objects.append(obj)
     shards = _sanitize_shards(
-        origin, previous_doc.get("shards", []), removed_repos
+        origin,
+        previous_doc.get("shards", []),
+        removed_repos,
+        removed_refs,
     )
     withdrawals = list(previous_doc.get("withdrawals", []))
     withdrawal = {
@@ -1079,15 +1288,22 @@ def publish_withdrawal(
             and _object_origin_valid(origin, verifier, obj)
         ]
         new_removed = set(removed_repos)
+        new_refs = set(removed_refs)
         for obj in objects:
             if obj not in final_objects and isinstance(obj.get("repo"), str):
-                new_removed.add(obj["repo"])
-        final_shards = _sanitize_shards(origin, shards, new_removed)
+                if isinstance(obj.get("sha"), str):
+                    new_refs.add((obj["repo"], obj["sha"]))
+                else:
+                    new_removed.add(obj["repo"])
+        final_shards = _sanitize_shards(
+            origin, shards, new_removed, new_refs
+        )
         if final_objects == objects and final_shards == shards:
             break
         objects = final_objects
         shards = final_shards
         removed_repos = new_removed
+        removed_refs = new_refs
         manifest_bytes = build_manifest(
             generation=generation,
             parent_digest=parent_digest,
@@ -1127,10 +1343,36 @@ def publish_withdrawal(
         expires_at=expires_at,
         authority=authority,
     )
+    prepared_at = utcnow()
+    state.set_meta(
+        f"withdrawal:{repo}:{sha}",
+        json.dumps(
+            {
+                "prepared_at": prepared_at,
+                "reason": reason,
+                "manifest_digest": manifest_digest,
+            },
+            sort_keys=True,
+        ),
+    )
+    state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
+    state.invalidate_assessments(repo, f"withdrawn:{reason}")
     if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
         raise ReleaseError("pointer_cas_failed")
     state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
     state.invalidate_assessments(repo, f"withdrawn:{reason}")
+    state.set_meta(
+        f"withdrawal:{repo}:{sha}",
+        json.dumps(
+            {
+                "prepared_at": prepared_at,
+                "settled_at": utcnow(),
+                "reason": reason,
+                "manifest_digest": manifest_digest,
+            },
+            sort_keys=True,
+        ),
+    )
     receipt = ReleaseReceipt(
         release_id=manifest_digest,
         generation=generation,

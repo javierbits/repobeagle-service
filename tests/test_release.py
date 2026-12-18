@@ -884,6 +884,28 @@ class ReleaseTests(unittest.TestCase):
             lambda d: d["meta"].update(
                 safety={"decisions": {"load": {"action": "load", "outcome": "BLOCK"}}}
             ),
+            lambda d: d["meta"].update(
+                safety={
+                    "decisions": {
+                        "load": {
+                            "action": "load",
+                            "outcome": "ALLOW",
+                            "subject_digest": "git-sha1:" + B,
+                        }
+                    }
+                }
+            ),
+            lambda d: d["meta"].update(
+                safety={
+                    "decisions": {
+                        "load": {
+                            "action": "load",
+                            "outcome": "ALLOW",
+                            "missing_checks": ["osv"],
+                        }
+                    }
+                }
+            ),
         ):
             raw = raw_report()
             raw["decision"]["outcome"] = "ALLOW"
@@ -1065,6 +1087,184 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertEqual(withdrawn["generation"], 3)
         self.assertEqual(manifest["objects"], [])
+
+    def test_receipt_failure_retry_recovers_after_generation_one(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-receipt-gen2")
+        receipt1 = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt write failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry2],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertNotEqual(origin.pointer_digest(), pointer1)
+        receipt2 = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry2],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt2["generation"], 2)
+        self.assertEqual(receipt2["parent_digest"], receipt1["manifest_digest"])
+        self.assertTrue(
+            origin.exists(f"releases/2/{receipt2['manifest_digest']}.json")
+        )
+
+    def test_withdrawal_receipt_failure_retry_recovers(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-withdraw-receipt")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt write failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="withdraw", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertNotEqual(origin.pointer_digest(), pointer1)
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="withdraw", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        self.assertEqual(receipt["withdrawal"]["repo"], REPO)
+        self.assertTrue(
+            origin.exists(f"releases/2/{receipt['manifest_digest']}.json")
+        )
+
+    def test_pre_cas_approval_cannot_resurrect_withdrawn_object(self):
+        entry = self.approve_entry()
+        self.publish([entry])
+        # Approval recorded during signing, after issued_at but before pointer CAS.
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE approvals SET reviewed_at=? WHERE decision='approved'",
+                ("2026-12-17T10:06:00Z",),
+            )
+        original_revoke = self.state.revoke_approvals
+        with mock.patch.object(
+            self.state, "revoke_approvals", side_effect=RuntimeError("crash")
+        ):
+            with self.assertRaises(RuntimeError):
+                publish_withdrawal(
+                    self.state, self.origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="interrupted",
+                    authority=AUTHORITY, fencing_token=TOKEN,
+                    expected_previous_digest=self.origin.pointer_digest(),
+                    now=NOW,
+                )
+        self.state.revoke_approvals = original_revoke
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish(
+                [entry], expected_previous_digest=self.origin.pointer_digest()
+            )
+        self.assertEqual(ctx.exception.code, "withdrawn_requires_fresh_approval")
+
+    def test_private_shard_cannot_be_restored_and_withdrawal_keeps_new_sha(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-shard-privacy")
+        shard = json.dumps(
+            [{"repo": REPO, "head": A}], sort_keys=True, separators=(",", ":")
+        ).encode()
+        shard_digest = hashlib.sha256(shard).hexdigest()
+        shard_path = f"v1/search/{shard_digest}.json"
+        origin.put(shard_path, shard)
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry],
+            shards=[{"path": shard_path, "digest": shard_digest}], now=NOW,
+        )
+        self.state.set_visibility(REPO, "private", observed_at="2026-12-17T11:00:00Z")
+        first = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            expected_previous_digest=origin.pointer_digest(),
+            shards=[{"path": shard_path, "digest": shard_digest}], now=NOW,
+        )
+        self.assertEqual(first["objects"], [])
+        second = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            expected_previous_digest=origin.pointer_digest(),
+            shards=[{"path": shard_path, "digest": shard_digest}], now=NOW,
+        )
+        pointer = json.loads(origin.pointer())
+        manifest = verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(second["generation"], 3)
+        self.assertEqual(manifest["shards"], [])
+        # Withdrawing A must not remove a valid entry for B in the same repo.
+        self.state.set_visibility(REPO, "public", observed_at="2026-12-17T11:05:00Z")
+        self.state.record_observation(REPO, B, observed_at="2026-12-17T11:10:00Z")
+        head_generation = self.state.repository(REPO)["head_generation"]
+        entry_b = self.approve_entry(sha=B, head_generation=head_generation)
+        shard_ab = json.dumps(
+            [{"repo": REPO, "head": A}, {"repo": REPO, "head": B}],
+            sort_keys=True, separators=(",", ":"),
+        ).encode()
+        digest_ab = hashlib.sha256(shard_ab).hexdigest()
+        path_ab = f"v1/search/{digest_ab}.json"
+        origin.put(path_ab, shard_ab)
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+            expected_previous_digest=origin.pointer_digest(),
+            shards=[{"path": path_ab, "digest": digest_ab}], now=NOW,
+        )
+        publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove A", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=origin.pointer_digest(),
+            now=NOW,
+        )
+        pointer = json.loads(origin.pointer())
+        manifest = verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual([o["sha"] for o in manifest["objects"]], [B])
+        self.assertEqual(len(manifest["shards"]), 1)
+        kept = json.loads(origin.get(manifest["shards"][0]["path"]))
+        self.assertIn({"repo": REPO, "head": B}, kept)
 
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()

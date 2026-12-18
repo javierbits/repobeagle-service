@@ -746,10 +746,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             "[~/private/key]",
             "<//server/key>",
             "failed,/srv/key",
+            "file:private.key",
+            "path:secret.bin",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {"format": value}
             check = disclosure.disclosure_check(json.dumps(doc).encode())
+            self.assertNotIn(b"private.key", check["public_bytes"])
+            self.assertNotIn(b"secret.bin", check["public_bytes"])
             self.assertNotIn(b"/secret.bin", check["public_bytes"])
             self.assertNotIn(b"/srv/private", check["public_bytes"])
             self.assertNotIn(b"Users", check["public_bytes"])
