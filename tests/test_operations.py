@@ -492,7 +492,7 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
             result = backup_mod.backup(
                 self.data, dest, observer_dir=self.observer, source_commit="abc1234",
-                now="2026-12-17T12:00:00Z",
+                now="2026-12-17T12:00:00Z", reserve_gib=0,
             )
         self.assertTrue(result["observer_included"])
         self.assertTrue(result["signed"])
@@ -531,7 +531,9 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with self.assertRaisesRegex(RuntimeError, "writer is busy"):
-                backup_mod.backup(self.data, dest, observer_dir=self.observer)
+                backup_mod.backup(
+                    self.data, dest, observer_dir=self.observer, reserve_gib=0
+                )
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
