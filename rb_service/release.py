@@ -475,6 +475,7 @@ def _carried_object_valid(
     origin: Any = None,
     previous_doc: dict[str, Any] | None = None,
     previous_manifest_digest: str | None = None,
+    withdrawal_cache: dict[tuple[str, str], tuple[str | None, bool]] | None = None,
 ) -> bool:
     repo = obj.get("repo")
     sha = obj.get("sha")
@@ -508,10 +509,31 @@ def _carried_object_valid(
         and isinstance(previous_manifest_digest, str)
     )
     latest_withdrawal = None
+    lineage_complete = True
     if withdrawal_context:
-        latest_withdrawal = _find_latest_withdrawal_manifest(
-            origin, previous_doc, previous_manifest_digest, repo, sha
-        )
+        withdrawals_list = previous_doc.get("withdrawals", [])
+        if not isinstance(withdrawals_list, list):
+            lineage_complete = False
+        elif any(
+            isinstance(item, dict)
+            and item.get("repo") == repo
+            and item.get("sha") == sha
+            for item in withdrawals_list
+        ):
+            cache_key = (repo, sha)
+            if withdrawal_cache is not None and cache_key in withdrawal_cache:
+                latest_withdrawal, lineage_complete = withdrawal_cache[cache_key]
+            else:
+                latest_withdrawal, lineage_complete = (
+                    _find_latest_withdrawal_manifest_status(
+                        origin, previous_doc, previous_manifest_digest, repo, sha
+                    )
+                )
+                if withdrawal_cache is not None:
+                    withdrawal_cache[cache_key] = (
+                        latest_withdrawal,
+                        lineage_complete,
+                    )
     if marker_raw:
         try:
             marker = json.loads(marker_raw)
@@ -524,7 +546,8 @@ def _carried_object_valid(
         ):
             return False
         if withdrawal_context and (
-            not isinstance(marker.get("manifest_digest"), str)
+            not lineage_complete
+            or not isinstance(marker.get("manifest_digest"), str)
             or not isinstance(latest_withdrawal, str)
             or marker["manifest_digest"] != latest_withdrawal
         ):
@@ -539,7 +562,9 @@ def _carried_object_valid(
                 return False
         except (ValueError, TypeError):
             return False
-    elif withdrawal_context and latest_withdrawal is not None:
+    elif withdrawal_context and (
+        latest_withdrawal is not None or not lineage_complete
+    ):
         return False
     return True
 
@@ -684,6 +709,55 @@ def _find_ancestor_withdrawal(
     return None
 
 
+def _find_latest_withdrawal_manifest_status(
+    origin: Any,
+    start_manifest: dict[str, Any],
+    start_digest: str,
+    repo: str,
+    sha: str,
+) -> tuple[str | None, bool]:
+    manifest_doc = start_manifest
+    manifest_digest = start_digest
+    seen: set[str] = set()
+    while manifest_digest not in seen:
+        seen.add(manifest_digest)
+        withdrawals = manifest_doc.get("withdrawals", [])
+        if not isinstance(withdrawals, list):
+            return None, False
+        for item in withdrawals:
+            if (
+                isinstance(item, dict)
+                and item.get("repo") == repo
+                and item.get("sha") == sha
+                and item.get("reference_digest")
+                == manifest_doc.get("parent_digest")
+            ):
+                return manifest_digest, True
+        parent = manifest_doc.get("parent_digest")
+        if parent is None:
+            return None, True
+        if not isinstance(parent, str):
+            return None, False
+        parent_path, _ = _manifest_paths(parent)
+        if not origin.exists(parent_path):
+            return None, False
+        try:
+            parent_bytes = origin.get(parent_path)
+        except Exception:
+            return None, False
+        if sha256_hex(parent_bytes) != parent:
+            return None, False
+        try:
+            loaded = json.loads(parent_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None, False
+        if not isinstance(loaded, dict):
+            return None, False
+        manifest_doc = loaded
+        manifest_digest = parent
+    return None, False
+
+
 def _find_latest_withdrawal_manifest(
     origin: Any,
     start_manifest: dict[str, Any],
@@ -691,37 +765,10 @@ def _find_latest_withdrawal_manifest(
     repo: str,
     sha: str,
 ) -> str | None:
-    manifest_doc = start_manifest
-    manifest_digest = start_digest
-    seen: set[str] = set()
-    while manifest_digest not in seen:
-        seen.add(manifest_digest)
-        withdrawals = manifest_doc.get("withdrawals", [])
-        if isinstance(withdrawals, list):
-            for item in withdrawals:
-                if (
-                    isinstance(item, dict)
-                    and item.get("repo") == repo
-                    and item.get("sha") == sha
-                    and item.get("reference_digest")
-                    == manifest_doc.get("parent_digest")
-                ):
-                    return manifest_digest
-        parent = manifest_doc.get("parent_digest")
-        if not isinstance(parent, str):
-            break
-        parent_path, _ = _manifest_paths(parent)
-        if not origin.exists(parent_path):
-            break
-        parent_bytes = origin.get(parent_path)
-        if sha256_hex(parent_bytes) != parent:
-            break
-        try:
-            manifest_doc = json.loads(parent_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            break
-        manifest_digest = parent
-    return None
+    digest_value, _ = _find_latest_withdrawal_manifest_status(
+        origin, start_manifest, start_digest, repo, sha
+    )
+    return digest_value
 
 
 def _emit_withdrawal_receipt(
@@ -981,52 +1028,67 @@ def publish_release(
                         previous_manifest_path, _ = _manifest_paths(
                             parent_manifest_digest
                         )
+                        previous_manifest = None
                         if origin.exists(previous_manifest_path):
                             try:
-                                previous_manifest = json.loads(
-                                    origin.get(previous_manifest_path)
+                                previous_manifest_bytes = origin.get(
+                                    previous_manifest_path
                                 )
-                            except (UnicodeDecodeError, ValueError):
-                                previous_manifest = None
-                            if isinstance(previous_manifest, dict):
-                                previous_by_key = {
-                                    (o.get("repo"), o.get("sha"), o.get("action")): o
-                                    for o in previous_manifest.get("objects", [])
-                                    if isinstance(o, dict)
-                                }
-                                entry_keys = {
-                                    (e["repo"], e["sha"], e.get("action"))
-                                    for e in entries
-                                }
-                                if not entry_keys <= set(current_objects):
-                                    matches = False
-                                if not set(current_objects) <= (
-                                    set(previous_by_key) | entry_keys
+                                if (
+                                    sha256_hex(previous_manifest_bytes)
+                                    == parent_manifest_digest
                                 ):
-                                    matches = False
-                                if matches:
-                                    for key, obj in current_objects.items():
-                                        if key in entry_keys:
-                                            continue
-                                        previous_obj = previous_by_key.get(key)
-                                        if not isinstance(previous_obj, dict):
+                                    loaded = json.loads(
+                                        previous_manifest_bytes.decode("utf-8")
+                                    )
+                                    if isinstance(loaded, dict):
+                                        previous_manifest = loaded
+                            except Exception:
+                                previous_manifest = None
+                        if not isinstance(previous_manifest, dict):
+                            matches = False
+                        else:
+                            previous_by_key = {
+                                (o.get("repo"), o.get("sha"), o.get("action")): o
+                                for o in previous_manifest.get("objects", [])
+                                if isinstance(o, dict)
+                            }
+                            entry_keys = {
+                                (e["repo"], e["sha"], e.get("action"))
+                                for e in entries
+                            }
+                            if not entry_keys <= set(current_objects):
+                                matches = False
+                            if not set(current_objects) <= (
+                                set(previous_by_key) | entry_keys
+                            ):
+                                matches = False
+                            if matches:
+                                for key, obj in current_objects.items():
+                                    if key in entry_keys:
+                                        continue
+                                    previous_obj = previous_by_key.get(key)
+                                    if not isinstance(previous_obj, dict):
+                                        matches = False
+                                        break
+                                    for field in (
+                                        "digest",
+                                        "report_digest",
+                                        "disclosure_digest",
+                                        "path",
+                                        "bundle_path",
+                                        "bundle_digest",
+                                        "head_generation",
+                                        "spec_hash",
+                                        "release_policy",
+                                    ):
+                                        if obj.get(field) != previous_obj.get(
+                                            field
+                                        ):
                                             matches = False
                                             break
-                                        for field in (
-                                            "digest",
-                                            "report_digest",
-                                            "disclosure_digest",
-                                            "path",
-                                            "bundle_path",
-                                            "bundle_digest",
-                                        ):
-                                            if obj.get(field) != previous_obj.get(
-                                                field
-                                            ):
-                                                matches = False
-                                                break
-                                        if not matches:
-                                            break
+                                    if not matches:
+                                        break
                     else:
                         expected_keys = {
                             (e["repo"], e["sha"], e.get("action")) for e in entries
@@ -1073,6 +1135,7 @@ def publish_release(
     parent_digest = sha256_hex(previous_bytes) if previous_bytes else None
     if recovery is not None and previous_doc is None:
         raise ReleaseError("recovery_without_previous")
+    withdrawal_cache: dict[tuple[str, str], tuple[str | None, bool]] = {}
     objects: dict[tuple[str, str, str], dict[str, Any]] = {}
     previous_withdrawals: list[dict[str, Any]] = []
     removed_repos: set[str] = _private_repo_keys(state)
@@ -1087,6 +1150,7 @@ def publish_release(
                     origin=origin,
                     previous_doc=previous_doc,
                     previous_manifest_digest=parent_digest,
+                    withdrawal_cache=withdrawal_cache,
                 )
                 or not _object_origin_valid(origin, verifier, obj)
             ):
@@ -1307,6 +1371,7 @@ def publish_release(
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
+                withdrawal_cache=withdrawal_cache,
             )
             and _object_origin_valid(origin, verifier, obj)
         ]
@@ -1332,6 +1397,7 @@ def publish_release(
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
+                withdrawal_cache=withdrawal_cache,
             )
             and _object_origin_valid(origin, verifier, obj)
         ]
@@ -1533,6 +1599,7 @@ def publish_withdrawal(
     previous_doc = json.loads(previous_bytes.decode("utf-8"))
     generation = previous_doc["generation"] + 1
     parent_digest = sha256_hex(previous_bytes)
+    withdrawal_cache: dict[tuple[str, str], tuple[str | None, bool]] = {}
     objects = []
     removed_repos: set[str] = _private_repo_keys(state)
     removed_refs: set[tuple[str, str]] = {(repo, sha)}
@@ -1547,6 +1614,7 @@ def publish_withdrawal(
             origin=origin,
             previous_doc=previous_doc,
             previous_manifest_digest=parent_digest,
+            withdrawal_cache=withdrawal_cache,
         ) or not _object_origin_valid(origin, verifier, obj):
             if isinstance(obj.get("repo"), str):
                 if isinstance(obj.get("sha"), str):
@@ -1607,6 +1675,7 @@ def publish_withdrawal(
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
+                withdrawal_cache=withdrawal_cache,
             )
             and _object_origin_valid(origin, verifier, obj)
         ]
@@ -1632,6 +1701,7 @@ def publish_withdrawal(
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
+                withdrawal_cache=withdrawal_cache,
             )
             and _object_origin_valid(origin, verifier, obj)
         ]
@@ -1721,7 +1791,14 @@ def publish_withdrawal(
         marker_key, previous_marker_raw, prepared_marker_raw
     ):
         raise ReleaseError("pointer_cas_failed")
-    if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
+    try:
+        cas_ok = origin.atomic_pointer(pointer_raw, expected_previous_digest)
+    except Exception:
+        state.compare_and_set_meta(
+            marker_key, prepared_marker_raw, previous_marker_raw
+        )
+        raise
+    if not cas_ok:
         state.compare_and_set_meta(
             marker_key, prepared_marker_raw, previous_marker_raw
         )

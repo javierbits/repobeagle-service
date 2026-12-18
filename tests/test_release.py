@@ -5,6 +5,8 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1398,7 +1400,18 @@ class ReleaseTests(unittest.TestCase):
                 fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
             )
         self.assertEqual(origin.pointer_digest(), pointer1)
-        self.assertIsNotNone(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        # Simulate a hard crash after marker preparation (no cleanup handler).
+        self.state.set_meta(
+            f"withdrawal:{REPO}:{A}",
+            json.dumps(
+                {
+                    "prepared_at": "2099-01-01T00:00:00Z",
+                    "reason": "interrupted",
+                    "manifest_digest": "e" * 64,
+                },
+                sort_keys=True,
+            ),
+        )
         origin.atomic_pointer = LocalOrigin(self.root / "origin-marker-carry").atomic_pointer
         carried = publish_release(
             self.state, origin, self.signer, self.verifier,
@@ -1670,6 +1683,18 @@ class ReleaseTests(unittest.TestCase):
                 repo=REPO, sha=A, reason="interrupted", authority=AUTHORITY,
                 fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
             )
+        # Simulate a hard crash leaving the prepared marker behind.
+        self.state.set_meta(
+            f"withdrawal:{REPO}:{A}",
+            json.dumps(
+                {
+                    "prepared_at": "2098-01-01T00:00:00Z",
+                    "reason": "interrupted",
+                    "manifest_digest": "e" * 64,
+                },
+                sort_keys=True,
+            ),
+        )
         with self.state.conn:
             self.state.conn.execute(
                 "UPDATE approvals SET reviewed_at=? WHERE sha=? AND decision='approved'",
@@ -2380,6 +2405,216 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(receipt["generation"], 2)
         self.assertEqual(receipt["pointer_digest"], pointer2)
         self.assertNotEqual(origin.pointer_digest(), pointer2)
+
+    def test_release_and_withdrawal_pointer_race_is_serialized(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-pointer-race-lock")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        release_started = threading.Event()
+        allow_release = threading.Event()
+        first_replace = {"done": False}
+        real_replace = os.replace
+
+        def delayed_replace(src, dst):
+            if Path(dst).name == "manifest.json" and not first_replace["done"]:
+                first_replace["done"] = True
+                release_started.set()
+                allow_release.wait(5)
+            return real_replace(src, dst)
+
+        results = {}
+
+        def run_release():
+            try:
+                results["release"] = publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                    expected_previous_digest=pointer1, now=NOW,
+                )
+            except Exception as exc:
+                results["release_error"] = exc
+
+        def run_withdrawal():
+            try:
+                results["withdrawal"] = publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+                )
+            except Exception as exc:
+                results["withdrawal_error"] = exc
+
+        with mock.patch("rb_service.origin.os.replace", side_effect=delayed_replace):
+            t1 = threading.Thread(target=run_release)
+            t1.start()
+            self.assertTrue(release_started.wait(5))
+            t2 = threading.Thread(target=run_withdrawal)
+            t2.start()
+            time.sleep(0.3)
+            allow_release.set()
+            t1.join(10)
+            t2.join(10)
+        self.assertIn("release", results)
+        self.assertEqual(results["release"]["generation"], 2)
+        self.assertIsInstance(results.get("withdrawal_error"), ReleaseError)
+        pointer = json.loads(origin.pointer())
+        manifest = verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(pointer["generation"], 2)
+        self.assertEqual(sorted(o["repo"] for o in manifest["objects"]), [REPO, REPO2])
+        self.assertEqual(manifest["withdrawals"], [])
+
+    def test_pre_cas_oserror_allows_withdrawal_retry(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-pre-cas-error")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        failed = {"done": False}
+
+        def fail_once(data, expected):
+            if not failed["done"]:
+                failed["done"] = True
+                raise OSError("disk error before CAS")
+            return real_atomic(data, expected)
+
+        origin.atomic_pointer = fail_once
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertIsNone(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertIn("settled_at", marker)
+
+    def test_carried_object_fails_closed_on_missing_withdrawal_ancestor(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-missing-ancestor")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        key = f"withdrawal:{REPO}:{A}"
+        marker = json.loads(self.state.get_meta(key))
+        marker["prepared_at"] = "2026-12-17T09:59:00Z"
+        marker["settled_at"] = "2026-12-17T10:00:00Z"
+        self.state.set_meta(key, json.dumps(marker, sort_keys=True))
+        fresh = self.approve_entry()
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[fresh],
+            expected_previous_digest=origin.pointer_digest(), now=NOW,
+        )
+        self.state.delete_meta(key)
+        withdrawal_pointer = None
+        # Remove the withdrawal ancestor manifest (generation 2).
+        for path in (origin.root / "manifests").glob("*.json"):
+            if not path.name.endswith(".sigstore.json"):
+                doc = json.loads(path.read_bytes())
+                if doc.get("generation") == 2 and doc.get("withdrawals"):
+                    withdrawal_pointer = path
+                    break
+        self.assertIsNotNone(withdrawal_pointer)
+        withdrawal_pointer.unlink()
+        carried = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            expected_previous_digest=origin.pointer_digest(), now=NOW,
+        )
+        self.assertEqual(carried["objects"], [])
+
+    def test_ordinary_recovery_rejects_changed_approval_bindings(self):
+        raw = json.dumps(raw_report()).encode()
+        entry = self.approve_entry(raw_bytes=raw)
+        origin = LocalOrigin(self.root / "origin-recovery-bindings")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        self.state.record_observation(REPO, B, observed_at=TS)
+        self.state.record_observation(REPO, A, observed_at="2026-12-17T10:01:00Z")
+        generation = self.state.repository(REPO)["head_generation"]
+        fresh = self.approve_entry(raw_bytes=raw, head_generation=generation)
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[fresh],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
+
+    def test_ordinary_recovery_fails_closed_when_parent_disappears(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-parent-gone")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        pointer1_doc = json.loads(origin.pointer())
+        parent_manifest_path = pointer1_doc["manifest_path"]
+        self.state.revoke_approvals(REPO, A, "replace")
+        changed = raw_report(
+            findings=[{"rule": "changed", "severity": "low", "message": "different"}]
+        )
+        entry2 = self.approve_entry(raw_bytes=json.dumps(changed).encode())
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry2],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        real_get = origin.get
+        deleted = {"done": False}
+
+        def get_then_delete(path):
+            data = real_get(path)
+            if path == parent_manifest_path and not deleted["done"]:
+                deleted["done"] = True
+                (origin.root / parent_manifest_path).unlink()
+            return data
+
+        origin.get = get_then_delete
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
 
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
