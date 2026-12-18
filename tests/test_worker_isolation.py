@@ -500,7 +500,7 @@ class IsolationTests(unittest.TestCase):
             if cmd[:2] == ["docker", "image"]:
                 return subprocess.CompletedProcess(cmd, 0, b"linux/arm64")
             if cmd[:2] == ["docker", "network"] and cmd[2] == "inspect":
-                return subprocess.CompletedProcess(cmd, 0, b"true")
+                return subprocess.CompletedProcess(cmd, 0, b"true isolated")
             if cmd[:2] == ["docker", "run"]:
                 return subprocess.CompletedProcess(cmd, 0, b"container-id\n", "")
             if cmd[:2] == ["docker", "inspect"]:
@@ -515,6 +515,98 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("rb-pilot-relay", calls[2])
         self.assertTrue(any(cmd[:2] == ["docker", "stop"] for cmd in calls))
         self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+
+    def test_gateway_mode_and_relay_failures_fail_closed(self):
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "args": ["--consumer", "--action", "load"],
+        }
+        with mock.patch(
+            "subprocess.run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, b"linux/arm64"),
+                subprocess.CompletedProcess([], 0, b"true"),
+            ],
+        ):
+            with self.assertRaisesRegex(ValueError, "isolated gateway"):
+                isolation.start_relay(spec)
+        calls = []
+
+        def failing_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "image"]:
+                return subprocess.CompletedProcess(cmd, 0, b"linux/arm64")
+            if cmd[:2] == ["docker", "network"] and cmd[2] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, b"true isolated")
+            if cmd[:2] == ["docker", "run"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("subprocess.run", side_effect=failing_run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                isolation.start_relay(spec)
+        self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+        calls.clear()
+
+        def unready_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "image"]:
+                return subprocess.CompletedProcess(cmd, 0, b"linux/arm64")
+            if cmd[:2] == ["docker", "network"] and cmd[2] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, b"true isolated")
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, b"container-id\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, b"172.18.0.2\n", "")
+            if cmd[:2] == ["docker", "exec"] and cmd[-1] == "3128":
+                return subprocess.CompletedProcess(cmd, 1, b"", b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("subprocess.run", side_effect=unready_run):
+            with self.assertRaisesRegex(ValueError, "did not become ready"):
+                isolation.start_relay(spec)
+        self.assertTrue(any(cmd[:2] == ["docker", "stop"] for cmd in calls))
+        self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+
+    def test_scan_cleanup_runs_when_scanner_raises(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "args": ["--consumer", "--action", "load"],
+        }
+        events = []
+
+        @contextlib.contextmanager
+        def fake_relay(spec_value):
+            events.append(("enter", spec_value["image"]))
+            try:
+                yield {"name": "relay"}
+            finally:
+                events.append(("exit", spec_value["image"]))
+
+        with (
+            mock.patch("rb_service.isolation.relay_for", fake_relay),
+            mock.patch("rb_service.isolation.isolated", side_effect=RuntimeError("scanner failed")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "scanner failed"):
+                run_scan(REPO, A, out_dir=root / "out", spec=spec)
+        self.assertEqual(
+            events,
+            [
+                ("enter", spec["image"]),
+                ("exit", spec["image"]),
+            ],
+        )
 
 
 if __name__ == "__main__":

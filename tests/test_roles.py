@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,6 +185,51 @@ class RoleTests(unittest.TestCase):
             curated_lookup=lambda repo: A,
         )
         self.assertEqual(second["curated_import"]["skipped"], "unchanged")
+        # A transient Git/provider failure must not abort the recent sweep.
+        tools2 = self.root / "tools2"
+        tools2.mkdir()
+        (tools2 / "index-repos.txt").write_text("owner/other\n")
+        (tools2 / "index-huggingface.txt").write_text("")
+        (tools2 / "index-modelscope.txt").write_text("")
+        failed = roles.role_discovery(
+            self.state,
+            adapter=Adapter(),
+            now=NOW + 20,
+            curated_folder=tools2,
+            curated_commit="def5678",
+            curated_lookup=lambda repo: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(["git"], 1)
+            ),
+        )
+        self.assertEqual(failed["curated_reconcile"]["transient"], 1)
+        self.assertEqual(failed["recent"]["status"], "completed")
+
+    def test_worker_requires_spec_and_discovery_unit_bootstraps(self):
+        repo = Path(__file__).resolve().parent.parent
+        discovery = (repo / "ops" / "repobeagle-discovery.service").read_text()
+        self.assertIn("--curated-folder", discovery)
+        modes_path = self.root / "modes.json"
+        modes_path.write_text(
+            json.dumps(
+                {
+                    "observe_only": False,
+                    "scan_enabled": True,
+                    "admission_dry_run": True,
+                    "admission_enabled": False,
+                    "publish_enabled": False,
+                    "webhook_enabled": False,
+                    "notify_enabled": False,
+                }
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "requires spec.json"):
+            roles.run_role("worker", self.root, mode_file=modes_path)
+        with self.assertRaisesRegex(ValueError, "isolated scan specification"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+            )
 
     def test_discovery_role_emits_candidates_and_health_reads(self):
         class Adapter:

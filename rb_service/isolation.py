@@ -142,13 +142,20 @@ def _inspect_environment(image: str, network: str, spec: dict) -> None:
     if spec.get("platform") and actual_platform != spec["platform"]:
         raise ValueError("worker image platform mismatch")
     info = subprocess.run(
-        ["docker", "network", "inspect", "--format", "{{.Internal}}", network],
+        [
+            "docker",
+            "network",
+            "inspect",
+            "--format",
+            '{{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}',
+            network,
+        ],
         check=True,
         capture_output=True,
         timeout=10,
     )
-    if info.stdout.strip() != b"true":
-        raise ValueError("worker network must be internal")
+    if info.stdout.strip() != b"true isolated":
+        raise ValueError("worker network must be internal with isolated gateway mode")
 
 
 def _relay_script() -> str:

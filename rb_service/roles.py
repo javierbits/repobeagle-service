@@ -222,6 +222,8 @@ def role_worker(
 ) -> dict[str, Any]:
     if not mode_flags.role_enabled("worker", modes):
         return {"skipped": "scan_disabled"}
+    if process_fn is None and spec is None:
+        raise ValueError("worker requires an isolated scan specification")
     if process_fn is None:
         from .poller import process_queue as process_fn
     return process_fn(
@@ -481,7 +483,14 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 **kwargs,
             )
         if role == "worker":
-            spec_doc = json.loads(spec_path.read_bytes()) if spec_path.is_file() else None
+            if not spec_path.is_file():
+                raise ValueError("worker requires spec.json for isolated scanning")
+            try:
+                spec_doc = json.loads(spec_path.read_bytes())
+            except ValueError as exc:
+                raise ValueError("worker spec.json is invalid") from exc
+            if not isinstance(spec_doc, dict):
+                raise ValueError("worker spec.json must be an object")
             return role_worker(
                 state,
                 modes=modes,

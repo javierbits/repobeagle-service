@@ -1,3 +1,4 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -112,6 +113,27 @@ class CuratedTests(unittest.TestCase):
             self.state, self.folder, source_commit="abc1234", now=LATER
         )
         self.assertEqual(third["added"], ["owner@github.com/b"])
+        # Reverting to an earlier list must be detected even though history rows
+        # remain; then reapplying the newer list must not be skipped.
+        write_lists(self.folder, repos=["owner/a"], hf=["hf:owner/model"])
+        reverted = curated.import_if_changed(
+            self.state, self.folder, source_commit="abc1234", now=LATER
+        )
+        self.assertEqual(reverted["removed"], ["owner@github.com/b"])
+        write_lists(
+            self.folder,
+            repos=["owner/a", "owner/b"],
+            hf=["hf:owner/model"],
+        )
+        reapplied = curated.import_if_changed(
+            self.state, self.folder, source_commit="abc1234", now=LATER
+        )
+        self.assertEqual(reapplied["reinstated"], ["owner@github.com/b"])
+        active = {
+            row["name"]
+            for row in self.state.conn.execute("SELECT name FROM curated_sources WHERE active=1")
+        }
+        self.assertEqual(active, {"repos", "huggingface", "modelscope"})
 
     def test_reconcile_observes_without_enqueueing_and_round_robins(self):
         write_lists(
@@ -147,6 +169,20 @@ class CuratedTests(unittest.TestCase):
         self.assertEqual(result2["unavailable"], 1)
         row = self.state.repository("owner@github.com/b")
         self.assertEqual(row["visibility"], "unavailable")
+        # Transient lookup failures preserve visibility and schedule retry.
+        self.state.set_visibility("owner@github.com/b", "public", source="curated", observed_at=NOW)
+        self.state.mark_curated_checked("owner@github.com/b", NOW, now=NOW)
+        transient = curated.reconcile_curated(
+            self.state,
+            lookup=lambda repo: (_ for _ in ()).throw(subprocess.TimeoutExpired(["git"], 1)),
+            limit=1,
+            now=NOW,
+            interval_seconds=3600,
+        )
+        self.assertEqual(transient["transient"], 1)
+        self.assertEqual(self.state.repository("owner@github.com/b")["visibility"], "public")
+        due = self.state.due_curated_members("2026-12-17T10:05:01Z")
+        self.assertIn("owner@github.com/b", {row["repo"] for row in due})
 
     def test_real_cli_tools_lists_parse(self):
         tools = Path(__file__).resolve().parent.parent / "ops" / "tools"

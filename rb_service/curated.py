@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -140,21 +141,30 @@ def reconcile_curated(
     now_dt = parse_ts(now)
     next_time: dict[str, float] = {}
     due = state.due_curated_members(now, limit=limit)
-    counts = {"checked": 0, "observed": 0, "transitioned": 0, "unavailable": 0}
+    counts = {
+        "checked": 0,
+        "observed": 0,
+        "transitioned": 0,
+        "unavailable": 0,
+        "transient": 0,
+    }
     for row in due:
         repo = row["repo"]
         host, _, _ = identity(repo)
         time.sleep(max(0.0, next_time.get(host, 0.0) - time.monotonic()))
         counts["checked"] += 1
+        transient = False
         try:
             sha = revision(lookup(repo))
         except (
-            ValueError,
-            KeyError,
-            IndexError,
             hub.HubError,
+            subprocess.SubprocessError,
+            TimeoutError,
             OSError,
         ):
+            counts["transient"] += 1
+            transient = True
+        except (ValueError, KeyError, IndexError):
             counts["unavailable"] += 1
             state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
         else:
@@ -180,7 +190,8 @@ def reconcile_curated(
             )
             counts["observed"] += 1
             counts["transitioned"] += int(bool(result.get("transitioned")))
-        next_due = (now_dt + timedelta(seconds=interval_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        retry_seconds = min(interval_seconds, 300) if transient else interval_seconds
+        next_due = (now_dt + timedelta(seconds=retry_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
         state.mark_curated_checked(repo, next_due, now=now)
         next_time[host] = time.monotonic() + max(0.0, delay)
     return counts

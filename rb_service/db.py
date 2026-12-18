@@ -348,16 +348,11 @@ def repository_id(repo: str) -> str:
 
 
 def schema_version(conn: sqlite3.Connection) -> int | None:
-    tables = {
-        row[0]
-        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if not tables:
         return None
     if "meta" in tables:
-        row = conn.execute(
-            "SELECT value FROM meta WHERE key='schema_version'"
-        ).fetchone()
+        row = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
         if row is not None and row[0] is not None:
             try:
                 return int(row[0])
@@ -480,9 +475,7 @@ class State:
     # -- meta -------------------------------------------------------------
     def get_meta(self, key: str, default: str | None = None) -> str | None:
         with self._lock:
-            row = self.conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (key,)
-            ).fetchone()
+            row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else default
 
     def set_meta(self, key: str, value: str) -> None:
@@ -499,20 +492,14 @@ class State:
             self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
             self.conn.commit()
 
-    def compare_and_set_meta(
-        self, key: str, expected: str | None, value: str | None
-    ) -> bool:
+    def compare_and_set_meta(self, key: str, expected: str | None, value: str | None) -> bool:
         """Atomically replace a meta value only if it still matches expected."""
         with self._lock, self.conn:
             if value is None:
                 if expected is None:
-                    self.conn.execute(
-                        "DELETE FROM meta WHERE key = ? AND value IS NULL", (key,)
-                    )
+                    self.conn.execute("DELETE FROM meta WHERE key = ? AND value IS NULL", (key,))
                     return (
-                        self.conn.execute(
-                            "SELECT 1 FROM meta WHERE key = ?", (key,)
-                        ).fetchone()
+                        self.conn.execute("SELECT 1 FROM meta WHERE key = ?", (key,)).fetchone()
                         is None
                     )
                 cur = self.conn.execute(
@@ -522,8 +509,7 @@ class State:
                 return cur.rowcount == 1
             if expected is None:
                 cur = self.conn.execute(
-                    "INSERT INTO meta(key, value) VALUES(?, ?) "
-                    "ON CONFLICT(key) DO NOTHING",
+                    "INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO NOTHING",
                     (key, value),
                 )
                 return cur.rowcount == 1
@@ -584,9 +570,7 @@ class State:
                 "VALUES(?,?,?,?)",
                 (repo, rid, "initial", now),
             )
-            row = self.conn.execute(
-                "SELECT * FROM repositories WHERE id=?", (rid,)
-            ).fetchone()
+            row = self.conn.execute("SELECT * FROM repositories WHERE id=?", (rid,)).fetchone()
         else:
             rid = row["id"]
             if row["canonical_key"] != repo:
@@ -605,9 +589,7 @@ class State:
                     "UPDATE repositories SET provider_id=? WHERE id=?",
                     (provider_id, rid),
                 )
-            row = self.conn.execute(
-                "SELECT * FROM repositories WHERE id=?", (rid,)
-            ).fetchone()
+            row = self.conn.execute("SELECT * FROM repositories WHERE id=?", (rid,)).fetchone()
         return row
 
     def resolve_repository_id(self, repo: str) -> str | None:
@@ -695,8 +677,7 @@ class State:
                         conflict = existing is not None
                     elif existing is None:
                         conflict = (
-                            expected_generation not in (None, 0)
-                            or expected_visibility is not None
+                            expected_generation not in (None, 0) or expected_visibility is not None
                         )
                     else:
                         if expected_generation is not None and int(
@@ -781,9 +762,7 @@ class State:
                         now,
                     )
                     invalidate_reason = (
-                        "head_changed"
-                        if visibility == "public"
-                        else f"visibility:{visibility}"
+                        "head_changed" if visibility == "public" else f"visibility:{visibility}"
                     )
                     invalidated = self.conn.execute(
                         "UPDATE current_assessments SET state=?, reason=?, "
@@ -811,9 +790,7 @@ class State:
                             now,
                         )
                     if previous:
-                        self._revoke_approvals_locked(
-                            rid, "head_changed", now, sha=previous
-                        )
+                        self._revoke_approvals_locked(rid, "head_changed", now, sha=previous)
                 else:
                     if visibility != previous_visibility:
                         generation = current_generation + 1
@@ -828,9 +805,7 @@ class State:
                             "updated_at=? WHERE repo_id=?",
                             (f"visibility:{visibility}", now, rid),
                         )
-                        self._revoke_approvals_locked(
-                            rid, f"visibility:{visibility}", now
-                        )
+                        self._revoke_approvals_locked(rid, f"visibility:{visibility}", now)
                     if visibility != previous_visibility:
                         self._touch_change_locked(canonical_repo)
                 # Legacy table kept in sync for existing publisher/poller paths.
@@ -892,10 +867,7 @@ class State:
                         self.conn.rollback()
                         return False
                 elif existing is None:
-                    if (
-                        expected_generation not in (None, 0)
-                        or expected_visibility is not None
-                    ):
+                    if expected_generation not in (None, 0) or expected_visibility is not None:
                         self.conn.rollback()
                         return False
                 else:
@@ -926,9 +898,7 @@ class State:
                         "WHERE repo_id=?",
                         (f"visibility:{visibility}", now, rid),
                     )
-                    self._revoke_approvals_locked(
-                        rid, f"visibility:{visibility}", now
-                    )
+                    self._revoke_approvals_locked(rid, f"visibility:{visibility}", now)
                     self._outbox_locked(
                         f"visibility:{rid}:{visibility}:{now}",
                         "visibility_changed",
@@ -1038,9 +1008,7 @@ class State:
         now: str | None = None,
     ) -> None:
         with self._lock, self.conn:
-            self._outbox_locked(
-                idempotency_key, kind, payload, now or utcnow()
-            )
+            self._outbox_locked(idempotency_key, kind, payload, now or utcnow())
 
     def pending_outbox(self, consumer: str, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock, self.conn:
@@ -1050,9 +1018,7 @@ class State:
             ).fetchone()
             last = int(row["last_seq"]) if row else 0
             max_seq = int(
-                self.conn.execute(
-                    "SELECT COALESCE(MAX(seq),0) FROM events_outbox"
-                ).fetchone()[0]
+                self.conn.execute("SELECT COALESCE(MAX(seq),0) FROM events_outbox").fetchone()[0]
             )
             if last > max_seq:
                 # A restored database can have a lower sequence.  Replay with
@@ -1087,21 +1053,17 @@ class State:
             ).fetchone()
             if row is None:
                 self.conn.execute(
-                    "INSERT INTO consumer_checkpoints(consumer,last_seq,updated_at) "
-                    "VALUES(?,?,?)",
+                    "INSERT INTO consumer_checkpoints(consumer,last_seq,updated_at) VALUES(?,?,?)",
                     (consumer, int(seq), now),
                 )
             elif int(row["last_seq"]) < int(seq):
                 self.conn.execute(
-                    "UPDATE consumer_checkpoints SET last_seq=?, updated_at=? "
-                    "WHERE consumer=?",
+                    "UPDATE consumer_checkpoints SET last_seq=?, updated_at=? WHERE consumer=?",
                     (int(seq), now, consumer),
                 )
 
     # -- specs / assessments / approvals ----------------------------------
-    def register_spec(
-        self, doc: dict[str, Any], *, approval: str | None = None
-    ) -> str:
+    def register_spec(self, doc: dict[str, Any], *, approval: str | None = None) -> str:
         fid = specs.fingerprint(doc)
         version = specs.spec_schema_version(fid)
         action = specs.infer_action(doc)
@@ -1124,16 +1086,10 @@ class State:
 
     def attempt_bindings(self, attempt_id: int) -> dict[str, Any]:
         """Derive immutable approval bindings from a stored attempt."""
-        if (
-            not isinstance(attempt_id, int)
-            or isinstance(attempt_id, bool)
-            or attempt_id <= 0
-        ):
+        if not isinstance(attempt_id, int) or isinstance(attempt_id, bool) or attempt_id <= 0:
             raise ValueError("invalid attempt id")
         with self._lock:
-            scan = self.conn.execute(
-                "SELECT * FROM scans WHERE id=?", (attempt_id,)
-            ).fetchone()
+            scan = self.conn.execute("SELECT * FROM scans WHERE id=?", (attempt_id,)).fetchone()
             if scan is None:
                 raise ValueError("unknown attempt")
             if scan["status"] != "completed":
@@ -1146,9 +1102,7 @@ class State:
             if scan["spec_json"]:
                 try:
                     spec_doc = json.loads(scan["spec_json"])
-                    if isinstance(spec_doc, dict) and isinstance(
-                        spec_doc.get("selection"), str
-                    ):
+                    if isinstance(spec_doc, dict) and isinstance(spec_doc.get("selection"), str):
                         scope = spec_doc["selection"]
                 except ValueError:
                     pass
@@ -1206,11 +1160,7 @@ class State:
         """Conditionally select an attempt only if it is still the current head."""
         now = utcnow()
         identity(repo)
-        if (
-            not isinstance(attempt_id, int)
-            or isinstance(attempt_id, bool)
-            or attempt_id <= 0
-        ):
+        if not isinstance(attempt_id, int) or isinstance(attempt_id, bool) or attempt_id <= 0:
             return False
         if (
             not isinstance(head_generation, int)
@@ -1324,9 +1274,7 @@ class State:
             ).fetchone()
             return dict(row) if row else None
 
-    def invalidate_assessments(
-        self, repo: str, reason: str, *, sha: str | None = None
-    ) -> int:
+    def invalidate_assessments(self, repo: str, reason: str, *, sha: str | None = None) -> int:
         rid = self.resolve_repository_id(repo)
         if not rid:
             return 0
@@ -1388,11 +1336,7 @@ class State:
         ):
             if value in (None, ""):
                 raise ValueError(f"{field} binding is required")
-        if (
-            not isinstance(attempt_id, int)
-            or isinstance(attempt_id, bool)
-            or attempt_id <= 0
-        ):
+        if not isinstance(attempt_id, int) or isinstance(attempt_id, bool) or attempt_id <= 0:
             raise ValueError("invalid attempt id")
         if (
             not isinstance(head_generation, int)
@@ -1433,9 +1377,7 @@ class State:
                     (repo, sha, bindings["action"]),
                 ).fetchone()[0]
                 if latest_attempt != attempt_id:
-                    raise ValueError(
-                        "attempt is superseded by a newer completed attempt"
-                    )
+                    raise ValueError("attempt is superseded by a newer completed attempt")
                 cur = self.conn.execute(
                     "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
                     "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
@@ -1475,9 +1417,7 @@ class State:
         sha: str | None = None,
         reviewer: str = "system",
     ) -> int:
-        query = (
-            "SELECT * FROM approvals WHERE repo_id=? AND decision='approved'"
-        )
+        query = "SELECT * FROM approvals WHERE repo_id=? AND decision='approved'"
         args: list[Any] = [repo_id]
         if sha is not None:
             query += " AND sha=?"
@@ -1560,9 +1500,7 @@ class State:
                         (f"withdrawn:{reason}", now, rid, repo, sha),
                     )
                 if settled_marker_raw is None:
-                    self.conn.execute(
-                        "DELETE FROM meta WHERE key = ?", (marker_key,)
-                    )
+                    self.conn.execute("DELETE FROM meta WHERE key = ?", (marker_key,))
                 else:
                     self.conn.execute(
                         "INSERT INTO meta(key, value) VALUES(?, ?) "
@@ -1584,9 +1522,7 @@ class State:
             return 0
         now = utcnow()
         with self._lock, self.conn:
-            count = self._revoke_approvals_locked(
-                rid, reason, now, sha=sha, reviewer=reviewer
-            )
+            count = self._revoke_approvals_locked(rid, reason, now, sha=sha, reviewer=reviewer)
             if count:
                 self._outbox_locked(
                     f"approval-revoked:{rid}:{sha}:{now}",
@@ -1615,18 +1551,10 @@ class State:
         if not rid:
             return None
         with self._lock:
-            rep = self.conn.execute(
-                "SELECT * FROM repositories WHERE id=?", (rid,)
-            ).fetchone()
-            if (
-                rep is None
-                or rep["visibility"] != "public"
-                or rep["latest_observed_sha"] != sha
-            ):
+            rep = self.conn.execute("SELECT * FROM repositories WHERE id=?", (rid,)).fetchone()
+            if rep is None or rep["visibility"] != "public" or rep["latest_observed_sha"] != sha:
                 return None
-            query = (
-                "SELECT * FROM approvals WHERE repo_id=? AND sha=? AND raw_digest=?"
-            )
+            query = "SELECT * FROM approvals WHERE repo_id=? AND sha=? AND raw_digest=?"
             args: list[Any] = [rid, sha, raw_digest]
             if disclosure_digest is not None:
                 query += " AND disclosure_digest=?"
@@ -1652,15 +1580,11 @@ class State:
                 query += " AND coverage=?"
                 args.append(coverage)
             if head_generation is not None:
-                if not isinstance(head_generation, int) or isinstance(
-                    head_generation, bool
-                ):
+                if not isinstance(head_generation, int) or isinstance(head_generation, bool):
                     return None
                 query += " AND head_generation=?"
                 args.append(head_generation)
-            row = self.conn.execute(
-                query + " ORDER BY id DESC LIMIT 1", args
-            ).fetchone()
+            row = self.conn.execute(query + " ORDER BY id DESC LIMIT 1", args).fetchone()
             if row is None or row["decision"] != "approved":
                 return None
             if int(row["head_generation"] or 0) != int(rep["head_generation"] or 0):
@@ -1800,9 +1724,7 @@ class State:
             self.conn.execute(sql, args)
 
     def _finish_locked(self, repo, sha, lease, generation=None):
-        sql = (
-            "DELETE FROM queue WHERE repo=? AND sha=? AND spec=? AND lease=? AND expires>?"
-        )
+        sql = "DELETE FROM queue WHERE repo=? AND sha=? AND spec=? AND lease=? AND expires>?"
         args: list[Any] = [repo, sha, self.spec, lease, utcnow()]
         if generation is not None:
             sql += " AND lease_generation=?"
@@ -1849,9 +1771,7 @@ class State:
         outcome: str | None = None,
     ) -> int:
         ruleset_version = str(meta.get("ruleset_version") or "unknown")
-        scanner_version = str(
-            meta.get("scanner_version") or meta.get("version") or "unknown"
-        )
+        scanner_version = str(meta.get("scanner_version") or meta.get("version") or "unknown")
         identity(repo)
         revision(sha)
         action_value = action if action is not None else meta.get("action")
@@ -1924,7 +1844,13 @@ class State:
                 "INSERT INTO revisions(repo_id,sha,first_observed,last_observed,availability) "
                 "VALUES(?,?,?,?,?) ON CONFLICT(repo_id,sha) DO UPDATE SET "
                 "last_observed=excluded.last_observed, availability=excluded.availability",
-                (rid, sha, scanned_at, scanned_at, "assessed" if status == "completed" else "attempted"),
+                (
+                    rid,
+                    sha,
+                    scanned_at,
+                    scanned_at,
+                    "assessed" if status == "completed" else "attempted",
+                ),
             )
             self._outbox_locked(
                 f"attempt:{rid}:{scan_id}",
@@ -2005,7 +1931,11 @@ class State:
             else:
                 decision_id = int(existing["id"])
                 changed = previous_decision != decision
-                if changed or existing["reason"] != reason or existing["earliest_eligible"] != earliest_eligible:
+                if (
+                    changed
+                    or existing["reason"] != reason
+                    or existing["earliest_eligible"] != earliest_eligible
+                ):
                     self.conn.execute(
                         "UPDATE admission_decisions SET decision=?,reason=?,priority=?,"
                         "earliest_eligible=?,estimated_cost=?,observed_at=? WHERE id=?",
@@ -2022,20 +1952,23 @@ class State:
             enqueued = False
             if decision in ("enqueue", "repair") and changed:
                 generation = int(rep["head_generation"] or 0)
-                inserted = self.conn.execute(
-                    "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
-                    "estimated_cost,request_generation) VALUES(?,?,?,?,?,?,?,?)",
-                    (
-                        repo,
-                        sha,
-                        now,
-                        spec,
-                        int(priority),
-                        reason,
-                        estimated_cost,
-                        generation,
-                    ),
-                ).rowcount > 0
+                inserted = (
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
+                        "estimated_cost,request_generation) VALUES(?,?,?,?,?,?,?,?)",
+                        (
+                            repo,
+                            sha,
+                            now,
+                            spec,
+                            int(priority),
+                            reason,
+                            estimated_cost,
+                            generation,
+                        ),
+                    ).rowcount
+                    > 0
+                )
                 if inserted:
                     enqueued = True
                     self._outbox_locked(
@@ -2068,9 +2001,7 @@ class State:
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def get_discovery_checkpoint(
-        self, provider: str, stream: str
-    ) -> dict[str, Any] | None:
+    def get_discovery_checkpoint(self, provider: str, stream: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute(
                 "SELECT * FROM discovery_checkpoints WHERE provider=? AND stream=?",
@@ -2340,11 +2271,14 @@ class State:
         row_identity = hashlib.sha256(
             f"{repo}\x00{sha}\x00{source}\x00{now}".encode("utf-8")
         ).hexdigest()[:32]
-        event_key = event_key or hashlib.sha256(
-            f"{provider}\x00{repo}\x00{sha}\x00{sweep_id}\x00{now}\x00{row_identity}".encode(
-                "utf-8"
-            )
-        ).hexdigest()
+        event_key = (
+            event_key
+            or hashlib.sha256(
+                f"{provider}\x00{repo}\x00{sha}\x00{sweep_id}\x00{now}\x00{row_identity}".encode(
+                    "utf-8"
+                )
+            ).hexdigest()
+        )
         with self._lock, self.conn:
             cur = self.conn.execute(
                 "INSERT OR IGNORE INTO discovery_candidates(provider,host,repo,sha,"
@@ -2379,8 +2313,10 @@ class State:
         with self._lock, self.conn:
             for source in sources:
                 self.conn.execute(
-                    "INSERT OR IGNORE INTO curated_sources(name,path,source_commit,"
-                    "digest,imported_at,active) VALUES(?,?,?,?,?,1)",
+                    "INSERT INTO curated_sources(name,path,source_commit,"
+                    "digest,imported_at,active) VALUES(?,?,?,?,?,1) "
+                    "ON CONFLICT(name,source_commit,digest) DO UPDATE SET "
+                    "path=excluded.path,imported_at=excluded.imported_at,active=1",
                     (
                         source["name"],
                         source["path"],
@@ -2389,9 +2325,17 @@ class State:
                         now,
                     ),
                 )
+                self.conn.execute(
+                    "UPDATE curated_sources SET active=0 WHERE name=? AND "
+                    "(source_commit IS NOT ? OR digest!=?)",
+                    (
+                        source["name"],
+                        source.get("source_commit"),
+                        source["digest"],
+                    ),
+                )
             existing = {
-                r["repo"]: dict(r)
-                for r in self.conn.execute("SELECT * FROM curated_members")
+                r["repo"]: dict(r) for r in self.conn.execute("SELECT * FROM curated_members")
             }
             added = sorted(set(proposed) - set(existing))
             removed = sorted(
@@ -2464,9 +2408,7 @@ class State:
         with self._lock:
             return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
-    def mark_curated_checked(
-        self, repo: str, next_due: str, *, now: str | None = None
-    ) -> None:
+    def mark_curated_checked(self, repo: str, next_due: str, *, now: str | None = None) -> None:
         now = now or utcnow()
         with self._lock, self.conn:
             self.conn.execute(
@@ -2478,9 +2420,7 @@ class State:
         with self._lock:
             return [
                 dict(r)
-                for r in self.conn.execute(
-                    "SELECT * FROM curated_members ORDER BY repo"
-                ).fetchall()
+                for r in self.conn.execute("SELECT * FROM curated_members ORDER BY repo").fetchall()
             ]
 
     def record_manual_request(
@@ -2579,19 +2519,22 @@ class State:
                 ).fetchone()
                 if exists:
                     continue
-                inserted = self.conn.execute(
-                    "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
-                    "request_generation) VALUES(?,?,?,?,?,?,?)",
-                    (
-                        repo_key,
-                        sha,
-                        now,
-                        new_spec,
-                        50,
-                        f"policy_change:{reason}",
-                        int(head["head_generation"] or 0),
-                    ),
-                ).rowcount > 0
+                inserted = (
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
+                        "request_generation) VALUES(?,?,?,?,?,?,?)",
+                        (
+                            repo_key,
+                            sha,
+                            now,
+                            new_spec,
+                            50,
+                            f"policy_change:{reason}",
+                            int(head["head_generation"] or 0),
+                        ),
+                    ).rowcount
+                    > 0
+                )
                 if inserted:
                     enqueued += 1
             self._outbox_locked(
@@ -2654,9 +2597,7 @@ class State:
             ).fetchone()
             return row is not None
 
-    def has_eligible_scan(
-        self, repo: str, sha: str, *, require_complete: bool = True
-    ) -> bool:
+    def has_eligible_scan(self, repo: str, sha: str, *, require_complete: bool = True) -> bool:
         return self.eligible_attempt(repo, sha, require_complete=require_complete) is not None
 
     def eligible_attempt(
@@ -2671,9 +2612,7 @@ class State:
             row = self.conn.execute(sql, (repo, sha, self.spec)).fetchone()
             return dict(row) if row else None
 
-    def should_enqueue(
-        self, repo: str, sha: str, *, max_repair_attempts: int = 2
-    ) -> bool:
+    def should_enqueue(self, repo: str, sha: str, *, max_repair_attempts: int = 2) -> bool:
         """Bounded repair policy: stop retrying deterministic partial coverage."""
         if self.eligible_attempt(repo, sha) is not None:
             return False
@@ -2740,20 +2679,12 @@ class State:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            scans = int(
-                self.conn.execute("SELECT COUNT(*) AS n FROM scans").fetchone()["n"]
-            )
+            scans = int(self.conn.execute("SELECT COUNT(*) AS n FROM scans").fetchone()["n"])
             repos = int(
-                self.conn.execute(
-                    "SELECT COUNT(DISTINCT repo) AS n FROM scans"
-                ).fetchone()["n"]
+                self.conn.execute("SELECT COUNT(DISTINCT repo) AS n FROM scans").fetchone()["n"]
             )
-            seen = int(
-                self.conn.execute("SELECT COUNT(*) AS n FROM repos").fetchone()["n"]
-            )
-            queue = int(
-                self.conn.execute("SELECT COUNT(*) AS n FROM queue").fetchone()["n"]
-            )
+            seen = int(self.conn.execute("SELECT COUNT(*) AS n FROM repos").fetchone()["n"])
+            queue = int(self.conn.execute("SELECT COUNT(*) AS n FROM queue").fetchone()["n"])
             verdicts = {
                 r["verdict"]: int(r["n"])
                 for r in self.conn.execute(
