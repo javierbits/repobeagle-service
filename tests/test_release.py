@@ -3003,6 +3003,114 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
         self.assertIsNone(origin.pointer())
 
+    def test_post_cas_superseded_by_release_preserves_marker_for_recovery(self):
+        entry = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        origin = LocalOrigin(self.root / "origin-post-cas-superseded")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        failed = {"done": False}
+
+        def replace_then_release_then_raise(data, expected):
+            result = real_atomic(data, expected)
+            if result and not failed["done"]:
+                failed["done"] = True
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                    expected_previous_digest=origin.pointer_digest(), now=NOW,
+                )
+                raise OSError("post-cas failure after unrelated generation")
+            return result
+
+        origin.atomic_pointer = replace_then_release_then_raise
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertTrue(marker.get("cas_indeterminate"))
+        self.assertEqual(json.loads(origin.pointer())["generation"], 3)
+        origin.atomic_pointer = real_atomic
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertEqual(marker["manifest_digest"], receipt["manifest_digest"])
+        self.assertIn("settled_at", marker)
+        approvals = self.state.conn.execute(
+            "SELECT decision FROM approvals WHERE sha=? ORDER BY id", (A,)
+        ).fetchall()
+        self.assertEqual(approvals[-1]["decision"], "revoked")
+
+    def test_submitted_object_origin_failure_aborts_publication(self):
+        entry = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        origin = LocalOrigin(self.root / "origin-submitted-origin-failure")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        original_valid = release._object_origin_valid
+        active = {"on": False, "calls": 0}
+
+        def before_pointer():
+            active["on"] = True
+
+        def hook(*args):
+            if active["on"]:
+                active["calls"] += 1
+                if active["calls"] == 7:
+                    return False
+            return original_valid(*args)
+
+        with mock.patch.object(release, "_object_origin_valid", hook):
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                    expected_previous_digest=pointer1, before_pointer=before_pointer,
+                    now=NOW,
+                )
+        self.assertEqual(ctx.exception.code, "destination_object_mismatch")
+        self.assertEqual(origin.pointer_digest(), pointer1)
+
+    def test_fractional_attempt_id_object_is_not_carried(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-fractional-attempt")
+        original_build = release.build_manifest
+
+        def fractional_manifest(**kwargs):
+            kwargs["objects"] = [
+                dict(obj, attempt_id=obj["attempt_id"] + 0.5)
+                for obj in kwargs["objects"]
+            ]
+            return original_build(**kwargs)
+
+        with mock.patch.object(release, "build_manifest", fractional_manifest):
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+            )
+        pointer1 = origin.pointer_digest()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        receipt = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual([o["repo"] for o in receipt["objects"]], [REPO2])
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])
