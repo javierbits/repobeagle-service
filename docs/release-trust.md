@@ -86,10 +86,10 @@
   performs a compare-and-swap pointer update. Any failure before the pointer
   leaves the previous generation serving; a retry after a successful pointer
   CAS with a missing receipt recovers and writes the receipt/event when the
-  current pointer is the attempted generation. Withdrawal receipts are also
-  recovered across later generations by a bounded lineage walk (128 manifests).
-  Retries are idempotent because immutable object and manifest writes
-  verify/reuse existing bytes.
+  current pointer is the attempted generation, including when carried objects
+  were later revoked. Withdrawal receipts are also recovered across later
+  generations by a cycle-checked lineage walk. Retries are idempotent because
+  immutable object and manifest writes verify/reuse existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the
   revoked repo/SHA from current objects, records the withdrawal with a
   reference to the prior manifest digest, updates the pointer, invalidates the

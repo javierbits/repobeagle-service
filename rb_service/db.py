@@ -504,21 +504,34 @@ class State:
     ) -> bool:
         """Atomically replace a meta value only if it still matches expected."""
         with self._lock, self.conn:
-            row = self.conn.execute(
-                "SELECT value FROM meta WHERE key = ?", (key,)
-            ).fetchone()
-            current = row["value"] if row else None
-            if current != expected:
-                return False
             if value is None:
-                self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
-            else:
-                self.conn.execute(
+                if expected is None:
+                    self.conn.execute(
+                        "DELETE FROM meta WHERE key = ? AND value IS NULL", (key,)
+                    )
+                    return (
+                        self.conn.execute(
+                            "SELECT 1 FROM meta WHERE key = ?", (key,)
+                        ).fetchone()
+                        is None
+                    )
+                cur = self.conn.execute(
+                    "DELETE FROM meta WHERE key = ? AND value = ?",
+                    (key, expected),
+                )
+                return cur.rowcount == 1
+            if expected is None:
+                cur = self.conn.execute(
                     "INSERT INTO meta(key, value) VALUES(?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    "ON CONFLICT(key) DO NOTHING",
                     (key, value),
                 )
-            return True
+                return cur.rowcount == 1
+            cur = self.conn.execute(
+                "UPDATE meta SET value = ? WHERE key = ? AND value = ?",
+                (value, key, expected),
+            )
+            return cur.rowcount == 1
 
     # -- repositories / observations --------------------------------------
     def _ensure_repository_locked(
