@@ -11,7 +11,7 @@ from unittest import mock
 
 from ops import backup as backup_mod
 from ops import restore as restore_mod
-from rb_service import archive, deploy, migrate, observation_report, publish, roles
+from rb_service import archive, deploy, disclosure, migrate, observation_report, publish, roles
 from rb_service.db import State
 from rb_service.observe import SCHEMA as OBSERVE_SCHEMA, WEEK
 from rb_service.providers.base import ChangePage, ChangeRecord, RepoRef, utc_iso
@@ -199,6 +199,37 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
                 attempt_id=attempt, spec="legacy", head_generation=2,
             )
         )
+
+
+    def test_superseding_attempt_invalidates_prior_approval(self):
+        attempt = make_scan(self.state, action="load", complete=True, outcome="ALLOW")
+        self.approve(attempt)
+        b = self.state.attempt_bindings(attempt)
+        self.assertIsNotNone(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
+        newer = make_scan(self.state, action="load", complete=True, outcome="BLOCK")
+        self.assertGreater(newer, attempt)
+        self.assertIsNone(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
+        with self.assertRaisesRegex(ValueError, "superseded"):
+            self.state.record_approval(
+                attempt_id=attempt,
+                repo=REPO,
+                sha=A,
+                raw_digest=b["raw_digest"],
+                disclosure_digest="c" * 64,
+                reviewer="operator",
+                policy_revision="p1",
+                decision="approved",
+                action=b["action"],
+                scope=b["scope"],
+                coverage=b["coverage"],
+                head_generation=b["head_generation"],
+                spec_hash=b["spec_hash"],
+                release_policy="release-1",
+            )
 
 
 class DiscoveryBoundaryTests(unittest.TestCase):
@@ -396,6 +427,8 @@ class DeployProvenanceTests(unittest.TestCase):
         (root / "rb_service").mkdir(parents=True)
         (root / "ops" / "tools").mkdir(parents=True)
         (root / "rb_service" / "x.py").write_text("VALUE = 1\n")
+        (root / "rb_service" / "providers").mkdir()
+        (root / "rb_service" / "providers" / "__init__.py").write_text("VALUE = 1\n")
         (root / "ops" / "spec.json").write_text('{"image":"i"}\n')
         (root / "ops" / "run.sh").write_text("#!/bin/bash\n")
         (root / "ops" / "unit.service").write_text("[Service]\n")
@@ -415,6 +448,9 @@ class DeployProvenanceTests(unittest.TestCase):
         dest = Path(td.name) / "release"
         manifest = deploy.stage_release(root, dest, commit=head)
         self.assertEqual(manifest["commit"], head)
+        self.assertIn("rb_service/providers/__init__.py", manifest["files"])
+        upgrade = (Path(__file__).resolve().parent.parent / "ops" / "upgrade.sh").read_text()
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", upgrade)
         with self.assertRaisesRegex(ValueError, "commit does not match"):
             deploy.stage_release(root, Path(td.name) / "release2", commit="0" * 40)
         (root / "rb_service" / "x.py").unlink()
@@ -577,6 +613,27 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.assertEqual(index2["counts"]["pending"], 0)
         self.assertEqual(index2["counts"]["partial"], 1)
         self.assertEqual(index2["counts"]["repos"], 4)
+
+    def test_weight_metadata_does_not_forward_arbitrary_strings_or_lists(self):
+        for value in (
+            '{"private_note":"INTERNAL_CANARY"}',
+            ["INTERNAL_CANARY"],
+        ):
+            doc = raw_doc()
+            doc["meta"]["weight"] = {
+                "format": "gguf",
+                "parsed_metadata": value,
+            }
+            check = disclosure.disclosure_check(json.dumps(doc).encode())
+            self.assertNotIn(b"INTERNAL_CANARY", check["public_bytes"])
+        doc = raw_doc()
+        doc["meta"]["weight"] = {
+            "format": "gguf",
+            "parsed_metadata": "architecture=qwen, private_note=INTERNAL_CANARY",
+        }
+        check = disclosure.disclosure_check(json.dumps(doc).encode())
+        self.assertIn(b"architecture=qwen", check["public_bytes"])
+        self.assertNotIn(b"INTERNAL_CANARY", check["public_bytes"])
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())
@@ -791,6 +848,72 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         )
         self.assertEqual(second["enqueued"], 1)
         self.assertEqual(self.state.queue_size(), 1)
+
+
+    def test_private_resolution_revokes_prior_approval(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        attempt = make_scan(self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        b = self.state.attempt_bindings(attempt)
+        self.state.record_approval(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=b["raw_digest"],
+            disclosure_digest="c" * 64,
+            reviewer="operator",
+            policy_revision="p1",
+            decision="approved",
+            action=b["action"],
+            scope=b["scope"],
+            coverage=b["coverage"],
+            head_generation=b["head_generation"],
+            spec_hash=b["spec_hash"],
+            release_policy="release-1",
+        )
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        result = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"error": "private"},
+            modes=modes,
+            now=NOW,
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.repository(REPO)["visibility"], "private")
+        self.assertIsNone(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
+        revoked = self.state.conn.execute(
+            "SELECT decision,reason FROM approvals WHERE sha=? ORDER BY id DESC LIMIT 1",
+            (A,),
+        ).fetchone()
+        self.assertEqual(revoked["decision"], "revoked")
+        self.assertIn("visibility", revoked["reason"])
+
+    def test_delayed_resolver_cannot_overwrite_newer_head(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+
+        def delayed(repo):
+            self.state.record_observation(REPO, B, observed_at=TS2)
+            return {"sha": A, "visibility": "public"}
+
+        result = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=delayed,
+            modes=modes,
+            now=NOW,
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        repo = self.state.repository(REPO)
+        self.assertEqual(repo["latest_observed_sha"], B)
+        self.assertEqual(repo["head_generation"], 2)
+        deferred = self.state.list_discovery_candidates(state="deferred")
+        self.assertEqual(len(deferred), 1)
 
 
 class WriterFenceTests(unittest.TestCase):

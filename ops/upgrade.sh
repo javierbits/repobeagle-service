@@ -4,6 +4,7 @@
 #        bash ops/upgrade.sh rollback --release-id ID [--data-dir DIR]
 set -euo pipefail
 umask 077
+export PYTHONDONTWRITEBYTECODE=1
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 export PYTHONPATH="$repo_root"
 cmd=${1:-upgrade}

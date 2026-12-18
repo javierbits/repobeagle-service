@@ -197,6 +197,8 @@ def decide(
 
     if event.get("lookup_failed"):
         return result("hold", "authoritative_lookup_failed")
+    if event.get("resolution_conflict"):
+        return result("hold", "authoritative_resolution_conflict")
     if event.get("deleted") or event.get("visibility", "public") != "public":
         return result("hold", "unavailable_or_private")
     if not sha or not spec or not action:

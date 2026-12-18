@@ -6,14 +6,16 @@ import argparse
 import hashlib
 import json
 import re
+import time
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from . import disclosure
 from .pilot import asset
 from .sources import HOSTS, identity, legacy, source
-from .worker import tool_gaps
+from .worker import SUCCESS_STATES, TOOL_STATES, tool_gaps
 
 ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "inspect-isolated")
 
@@ -61,6 +63,21 @@ def _action(doc: dict[str, Any], meta: dict[str, Any]) -> str:
         if isinstance(value, str) and value:
             return value
     return "advisory"
+
+
+def _epoch(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.timestamp()
 
 
 def load_reports_checked(
@@ -117,13 +134,32 @@ def load_reports_checked(
             missing_tools_raw = coverage.get("missing_tools")
             missing_checks_raw = coverage.get("missing_checks")
             required_missing_raw = coverage.get("required_missing")
-            if not all(
-                isinstance(value, list)
-                for value in (missing_tools_raw, missing_checks_raw, required_missing_raw)
+            tool_states = coverage.get("tool_states")
+            public_allow = coverage.get("public_allow_eligible")
+            if (
+                not all(
+                    isinstance(value, list)
+                    for value in (missing_tools_raw, missing_checks_raw, required_missing_raw)
+                )
+                or not isinstance(tool_states, dict)
+                or not isinstance(public_allow, bool)
+                or any(
+                    not isinstance(state, str) or state not in TOOL_STATES
+                    for state in tool_states.values()
+                )
             ):
                 errors.append({"path": rel, "reason": "invalid_public_coverage"})
                 continue
-            missing_tools = [str(v) for v in missing_tools_raw]
+            state_gaps = sorted(
+                str(name)
+                for name, state in tool_states.items()
+                if state not in SUCCESS_STATES
+            )
+            missing_tools = sorted(
+                {str(v) for v in missing_tools_raw}
+                | set(state_gaps)
+                | (set() if tool_states else {"tool inventory"})
+            )
             missing_checks = sorted(
                 {
                     str(v)
@@ -132,6 +168,7 @@ def load_reports_checked(
             )
             complete = (
                 coverage.get("report_complete") is True
+                and public_allow is True
                 and not missing_tools
                 and not missing_checks
             )
@@ -381,6 +418,7 @@ def compare_generations(
     stale_or_incomplete_favorable = []
     unresolved_disclosures = []
     signature_failures = []
+    expired_evidence = []
     outcome_changes = []
     for key, old, new in pairs:
         matched += 1
@@ -401,6 +439,14 @@ def compare_generations(
                     "baseline_complete": old["complete"],
                     "candidate_complete": new["complete"],
                 }
+            )
+            add(
+                "coverage_difference",
+                key,
+                baseline_gaps=old["tool_gaps"],
+                candidate_gaps=new["tool_gaps"],
+                baseline_complete=old["complete"],
+                candidate_complete=new["complete"],
             )
         outcome_differs = (
             (old["outcome"] is not None and new["outcome"] is not None and old["outcome"] != new["outcome"])
@@ -426,72 +472,65 @@ def compare_generations(
             )
         elif not comparable:
             add("spec_difference", key, baseline_spec=old_spec, candidate_spec=new_spec)
-        if new["outcome"] == "ALLOW" and (
-            not new["complete"] or new["tool_gaps"] or new["missing_checks"]
-        ):
-            stale_or_incomplete_favorable.append(
-                {
-                    "repository": key[1],
-                    "sha": key[2],
-                    "action": key[3],
-                    "tool_gaps": new["tool_gaps"],
-                    "missing_checks": new["missing_checks"],
-                }
-            )
-            add("incomplete_favorable_authorization", key)
-        if not new["pii_redacted"] or new["disclosure_issues"]:
-            unresolved_disclosures.append(
-                {
-                    "repository": key[1],
-                    "sha": key[2],
-                    "path": new["path"],
-                    "issues": new["disclosure_issues"],
-                    "pii_redacted": new["pii_redacted"],
-                }
-            )
-            add("unresolved_disclosure", key, path=new["path"])
-        if not new["signature_present"]:
-            signature_failures.append(
-                {"repository": key[1], "sha": key[2], "path": new["path"]}
-            )
-            add("missing_signature", key, path=new["path"])
-
     missing_in_candidate = sorted(set(baseline) - used_baseline)
     extra_in_candidate = sorted(set(candidate) - used_candidate)
     for key in missing_in_candidate:
         add("missing_in_candidate", key, baseline_path=baseline[key]["path"])
     for key in extra_in_candidate:
-        new = candidate[key]
-        add("extra_in_candidate", key, candidate_path=new["path"])
-        if new["outcome"] == "ALLOW" and (
-            not new["complete"] or new["tool_gaps"] or new["missing_checks"]
+        add("extra_in_candidate", key, candidate_path=candidate[key]["path"])
+    now_epoch = _epoch(now) if now is not None else time.time()
+    if now_epoch is None:
+        now_epoch = time.time()
+    for report in candidate_reports:
+        key = _key(report)
+        if report["outcome"] == "ALLOW" and (
+            not report["complete"] or report["tool_gaps"] or report["missing_checks"]
         ):
             stale_or_incomplete_favorable.append(
                 {
                     "repository": key[1],
                     "sha": key[2],
                     "action": key[3],
-                    "tool_gaps": new["tool_gaps"],
-                    "missing_checks": new["missing_checks"],
+                    "path": report["path"],
+                    "tool_gaps": report["tool_gaps"],
+                    "missing_checks": report["missing_checks"],
                 }
             )
-            add("incomplete_favorable_authorization", key)
-        if not new["pii_redacted"] or new["disclosure_issues"]:
+            add("incomplete_favorable_authorization", key, path=report["path"])
+        if not report["pii_redacted"] or report["disclosure_issues"]:
             unresolved_disclosures.append(
                 {
                     "repository": key[1],
                     "sha": key[2],
-                    "path": new["path"],
-                    "issues": new["disclosure_issues"],
-                    "pii_redacted": new["pii_redacted"],
+                    "path": report["path"],
+                    "issues": report["disclosure_issues"],
+                    "pii_redacted": report["pii_redacted"],
                 }
             )
-            add("unresolved_disclosure", key, path=new["path"])
-        if not new["signature_present"]:
+            add("unresolved_disclosure", key, path=report["path"])
+        if not report["signature_present"]:
             signature_failures.append(
-                {"repository": key[1], "sha": key[2], "path": new["path"]}
+                {"repository": key[1], "sha": key[2], "path": report["path"]}
             )
-            add("missing_signature", key, path=new["path"])
+            add("missing_signature", key, path=report["path"])
+        if report.get("expiry"):
+            expiry_epoch = _epoch(report["expiry"])
+            if expiry_epoch is None or expiry_epoch <= now_epoch:
+                expired_evidence.append(
+                    {
+                        "repository": key[1],
+                        "sha": key[2],
+                        "action": key[3],
+                        "path": report["path"],
+                        "expiry": report["expiry"],
+                    }
+                )
+                add(
+                    "expired_evidence",
+                    key,
+                    path=report["path"],
+                    expiry=report["expiry"],
+                )
     baseline_shas: dict[str, set[str]] = {}
     candidate_shas: dict[str, set[str]] = {}
     for r in baseline_reports:
@@ -566,6 +605,7 @@ def compare_generations(
             "incomplete_favorable": len(stale_or_incomplete_favorable),
             "unresolved_disclosures": len(unresolved_disclosures),
             "signature_failures": len(signature_failures),
+            "expired_evidence": len(expired_evidence),
             "broken_links": len(candidate_links["broken"]),
             "discrepancies": len(discrepancies),
             "open_discrepancies": len(open_discrepancies),
@@ -577,6 +617,7 @@ def compare_generations(
         "incomplete_favorable": stale_or_incomplete_favorable,
         "unresolved_disclosures": unresolved_disclosures,
         "signature_failures": signature_failures,
+        "expired_evidence": expired_evidence,
         "operational": operational or {
             "baseline": {},
             "candidate": {},
@@ -714,6 +755,7 @@ def go_no_go(
         "open_discrepancies",
         "incomplete_favorable",
         "unresolved_disclosures",
+        "expired_evidence",
         "parse_errors",
     )
     nonempty = positive_counters("baseline_reports", "candidate_reports", "matched")
@@ -724,7 +766,7 @@ def go_no_go(
         if difference_counts is None or nonempty is None
         else bool(difference_counts and nonempty),
         f"open={summary.get('open_discrepancies')} incomplete_favorable={summary.get('incomplete_favorable')} "
-        f"disclosures={summary.get('unresolved_disclosures')} parse_errors={summary.get('parse_errors')} "
+        f"disclosures={summary.get('unresolved_disclosures')} expired={summary.get('expired_evidence')} parse_errors={summary.get('parse_errors')} "
         f"baseline_reports={summary.get('baseline_reports')} candidate_reports={summary.get('candidate_reports')} "
         f"matched={summary.get('matched')}",
     )

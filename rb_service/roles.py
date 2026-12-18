@@ -100,7 +100,10 @@ def role_admission(
         "withdrawn",
     }
     for event in events:
+        before = None
         if resolver is not None:
+            if not dry_run:
+                before = state.repository(event["repo"])
             try:
                 info = resolver(event["repo"])
             except Exception:
@@ -113,7 +116,19 @@ def role_admission(
             sha = info.get("sha")
             if error or not sha:
                 if isinstance(error, str) and error in withdrawn_errors:
-                    event["visibility"] = "unavailable"
+                    visibility = (
+                        error
+                        if error in ("private", "gated", "disabled")
+                        else "unavailable"
+                    )
+                    if not dry_run:
+                        state.set_visibility(
+                            event["repo"],
+                            visibility,
+                            source="admission",
+                            observed_at=now_iso,
+                        )
+                    event["visibility"] = visibility
                     event["authoritative"] = True
                 else:
                     # Transient lookup failure: retry later, do not consume.
@@ -128,15 +143,26 @@ def role_admission(
                 else:
                     visibility = str(info.get("visibility") or "public")
                     if not dry_run:
+                        expected = (
+                            int(before["head_generation"] or 0)
+                            if before is not None
+                            else None
+                        )
                         # Authoritative resolution advances provenance and
-                        # revokes prior-head approvals before admission.
-                        state.record_observation(
+                        # revokes prior-head approvals before admission. The
+                        # expected generation fences a slow resolver against a
+                        # newer observation recorded while it was in flight.
+                        observed = state.record_observation(
                             event["repo"],
                             sha,
                             source="admission",
                             observed_at=now_iso,
                             visibility=visibility,
+                            expected_generation=expected,
                         )
+                        if not observed.get("applied", True):
+                            event["resolution_conflict"] = True
+                            event["authoritative"] = True
                     event["sha"] = sha
                     event["visibility"] = visibility
                     event["authoritative"] = True
@@ -156,6 +182,7 @@ def role_admission(
             elif decision["decision"] == "hold" and decision["reason"] in (
                 "authoritative_head_required",
                 "authoritative_lookup_failed",
+                "authoritative_resolution_conflict",
             ):
                 until = time.strftime(
                     "%Y-%m-%dT%H:%M:%SZ",

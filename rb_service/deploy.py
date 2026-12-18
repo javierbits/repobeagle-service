@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fnmatch
 import hashlib
 import json
 import os
@@ -12,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 RELEASE_MANIFEST = "release.json"
@@ -20,6 +19,7 @@ RELEASE_SCHEMA = "service-release"
 RELEASE_SCHEMA_VERSION = 1
 ALLOWED_PATTERNS = (
     "rb_service/*.py",
+    "rb_service/providers/*.py",
     "ops/*.py",
     "ops/*.sh",
     "ops/*.service",
@@ -81,7 +81,7 @@ def _verify_git_commit(root: Path, files: list[Path], commit: str) -> None:
     tracked = {
         rel
         for rel in (line.strip() for line in tree.stdout.splitlines())
-        if rel and any(fnmatch.fnmatchcase(rel, pattern) for pattern in ALLOWED_PATTERNS)
+        if rel and any(PurePosixPath(rel).match(pattern) for pattern in ALLOWED_PATTERNS)
     }
     present = {f.relative_to(root).as_posix() for f in files}
     missing = sorted(tracked - present)

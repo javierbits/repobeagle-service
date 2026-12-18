@@ -188,6 +188,7 @@ class ShadowTests(unittest.TestCase):
                 "open_discrepancies": 0,
                 "incomplete_favorable": 0,
                 "unresolved_disclosures": 0,
+                "expired_evidence": 0,
             }
         }
         evidence = {
@@ -319,6 +320,106 @@ class ShadowTests(unittest.TestCase):
         gates = shadow.go_no_go(resolved, evidence)
         self.assertFalse(gates["ready"])
         self.assertIn("zero_unexplained_differences", gates["blockers"])
+
+    def _all_evidence(self):
+        return {
+            "historical_accounted": True,
+            "urls_preserved": True,
+            "verifier_released": True,
+            "trust_migration_tested": True,
+            "isolation_demonstrated": True,
+            "throughput_demonstrated": True,
+            "freshness_approved": True,
+            "signed_publication_tested": True,
+            "rollback_drills_passed": True,
+            "restore_drills_passed": True,
+            "operations_owner_agreed": True,
+            "monitoring_agreed": True,
+            "hosting_limits_agreed": True,
+            "retention_agreed": True,
+            "budget_agreed": True,
+            "domain_tls_checked": True,
+            "docs_updated": True,
+            "previous_generation_retained": True,
+            "approval_recorded": True,
+        }
+
+    def test_public_assessment_inventory_bypass_is_rejected(self):
+        site = self.root / "public-bypass"
+        doc = disclosure.project_report(report(outcome="ALLOW", risk="GREEN"))
+        doc["coverage"].pop("tool_states", None)
+        doc["coverage"]["public_allow_eligible"] = False
+        doc["coverage"]["missing_tools"] = []
+        doc["coverage"]["missing_checks"] = []
+        doc["coverage"]["required_missing"] = []
+        path = site / "evidence" / "owner" / "model" / A / "public.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps(doc).encode())
+        (path.with_name("public.sigstore.json")).write_bytes(b"bundle")
+        _, errors = shadow.load_reports_checked(site)
+        self.assertIn("invalid_public_coverage", {e["reason"] for e in errors})
+
+    def test_duplicate_candidate_safety_is_checked(self):
+        baseline = self.root / "dup-base"
+        candidate = self.root / "dup-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW"),
+        )
+        older = report(outcome="ALLOW", risk="GREEN", complete=False)
+        older["meta"]["scanned_at"] = "2026-12-17T09:00:00Z"
+        write_report(
+            candidate,
+            f"evidence/owner/model/{A}/older.json",
+            older,
+            bundle=False,
+        )
+        newer = report(outcome="REVIEW", risk="YELLOW")
+        newer["meta"]["scanned_at"] = "2026-12-17T10:00:00Z"
+        write_report(candidate, f"evidence/owner/model/{A}/newer.json", newer)
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_expiry_and_coverage_regressions_do_not_fail_open(self):
+        baseline = self.root / "reg-base"
+        candidate = self.root / "reg-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW", tools={"agent": {"ok": True}}),
+        )
+        expired = report(outcome="ALLOW", risk="GREEN")
+        expired["meta"]["expiry"] = "2020-01-01T00:00:00Z"
+        write_report(candidate, f"evidence/owner/model/{A}/expired.json", expired)
+        result = shadow.compare_generations(baseline, candidate, now=TS)
+        self.assertGreaterEqual(result["summary"]["expired_evidence"], 1)
+        self.assertIn("expired_evidence", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        # Coverage regression on a matched REVIEW is a discrepancy, not a pass.
+        base2 = self.root / "cov-base"
+        cand2 = self.root / "cov-cand"
+        write_report(
+            base2,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW", tools={"agent": {"ok": True}}),
+        )
+        write_report(
+            cand2,
+            f"evidence/owner/model/{A}/reg.json",
+            report(
+                outcome="REVIEW",
+                risk="YELLOW",
+                tools={"agent": {"ok": True}, "osv": {"ok": False}},
+            ),
+        )
+        cov = shadow.compare_generations(base2, cand2)
+        self.assertGreaterEqual(cov["summary"]["coverage_deltas"], 1)
+        self.assertIn("coverage_difference", {d["kind"] for d in cov["discrepancies"]})
+        self.assertGreaterEqual(cov["summary"]["open_discrepancies"], 1)
+        self.assertFalse(shadow.go_no_go(cov, self._all_evidence())["ready"])
 
     def test_failed_signing_leaves_pointer_intact(self):
         state = State(self.root / "state.sqlite3")
