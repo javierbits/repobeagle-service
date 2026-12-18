@@ -132,10 +132,20 @@ branches before this handback:
   projections include required-check omissions; expiry 0/invalid fails closed
   in the read model; weight metadata values exclude paths/emails; signed
   withdrawal history is carried into later manifests.
+- **Seventh Codex review findings:** expected-absent fences always apply and
+  same-SHA public observations touch the change stream; visibility withdrawals
+  use an explicit catalog flag so manual withdrawals (even visibility-looking
+  reasons) survive; selection/approval require the active spec and use
+  immediate write transactions; publisher tracks attempt ids (newer same-digest
+  attempts clear selection), fences head generation across signing, retires
+  renamed entries and excludes first-seen private repositories from public
+  catalogs; expiry is evaluated at render/read time with one-time dirty
+  marking; malformed required-check values fail closed; all weight summary
+  fields reject paths/emails.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **192 tests passed on Python 3.11 and
+- Local full suite after final edits: **197 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

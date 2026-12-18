@@ -629,7 +629,11 @@ class State:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                if expected_generation is not None:
+                if (
+                    expected_generation is not None
+                    or expected_visibility is not None
+                    or expected_absent
+                ):
                     existing = self.conn.execute(
                         "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
                         "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
@@ -651,7 +655,10 @@ class State:
                     if expected_absent:
                         conflict = existing is not None
                     elif existing is None:
-                        conflict = int(expected_generation) != 0
+                        conflict = (
+                            expected_generation not in (None, 0)
+                            or expected_visibility is not None
+                        )
                     else:
                         if int(existing["head_generation"] or 0) != int(
                             expected_generation
@@ -676,6 +683,17 @@ class State:
                             else None,
                             "transitioned": False,
                         }
+                existing_visibility_row = self.conn.execute(
+                    "SELECT r.visibility FROM repositories r WHERE r.canonical_key=? "
+                    "UNION SELECT r.visibility FROM repository_aliases a "
+                    "JOIN repositories r ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+                    (repo, repo),
+                ).fetchone()
+                previous_visibility = (
+                    existing_visibility_row["visibility"]
+                    if existing_visibility_row is not None
+                    else None
+                )
                 rep = self._ensure_repository_locked(
                     repo,
                     visibility=visibility,
@@ -771,6 +789,7 @@ class State:
                         self._revoke_approvals_locked(
                             rid, f"visibility:{visibility}", now
                         )
+                    if visibility != previous_visibility:
                         self._touch_change_locked(repo)
                 # Legacy table kept in sync for existing publisher/poller paths.
                 self.conn.execute(
@@ -924,8 +943,14 @@ class State:
             self.conn.execute(
                 "INSERT INTO repository_aliases(alias_key,repo_id,reason,created_at) "
                 "VALUES(?,?,?,?) ON CONFLICT(alias_key) DO UPDATE SET repo_id=excluded.repo_id",
-                (new_repo, old_row["id"], "renamed", now),
+                (old_repo, old_row["id"], "renamed", now),
             )
+            self.conn.execute(
+                "UPDATE OR REPLACE repos SET repo=? WHERE repo=?",
+                (new_repo, old_repo),
+            )
+            self._touch_change_locked(old_repo)
+            self._touch_change_locked(new_repo)
             self._outbox_locked(
                 f"rename:{old_row['id']}:{old_repo}:{new_repo}",
                 "repository_renamed",
@@ -1129,79 +1154,97 @@ class State:
         """Conditionally select an attempt only if it is still the current head."""
         now = utcnow()
         identity(repo)
-        with self._lock, self.conn:
-            rep = self._ensure_repository_locked(repo, now=now)
-            rid = rep["id"]
-            if rep["visibility"] != "public":
-                return False
-            if int(rep["head_generation"] or 0) != int(head_generation):
-                return False
-            scan = self.conn.execute(
-                "SELECT * FROM scans WHERE id=? AND repo=?", (int(attempt_id), repo)
-            ).fetchone()
-            if scan is None:
-                return False
-            if rep["latest_observed_sha"] != scan["sha"]:
-                return False
-            if scan["status"] != "completed":
-                return False
-            if scan["action"] != action or scan["spec"] != spec:
-                return False
-            latest_attempt = self.conn.execute(
-                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND action=? "
-                "AND status='completed'",
-                (repo, scan["sha"], action),
-            ).fetchone()[0]
-            if latest_attempt != int(attempt_id):
-                return False
-            if scan["outcome"] == "ALLOW":
-                try:
-                    missing = json.loads(scan["missing_checks"] or "[]")
-                except ValueError:
+        if spec != self.spec:
+            return False
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                rep = self._ensure_repository_locked(repo, now=now)
+                rid = rep["id"]
+                if rep["visibility"] != "public":
+                    self.conn.rollback()
                     return False
-                if not scan["complete"] or not scan["tools_ok"] or missing:
+                if int(rep["head_generation"] or 0) != int(head_generation):
+                    self.conn.rollback()
                     return False
-            self.conn.execute(
-                "INSERT INTO current_assessments(repo_id,action,policy_family,desired_spec,"
-                "head_generation,chosen_evidence_id,release_id,expiry,state,reason,updated_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(repo_id,action,policy_family) DO UPDATE SET "
-                "desired_spec=excluded.desired_spec, head_generation=excluded.head_generation, "
-                "chosen_evidence_id=excluded.chosen_evidence_id, release_id=excluded.release_id, "
-                "expiry=excluded.expiry, state=excluded.state, reason=excluded.reason, "
-                "updated_at=excluded.updated_at",
-                (
-                    rid,
-                    action,
-                    policy_family,
-                    spec,
-                    int(head_generation),
-                    int(attempt_id),
-                    release_id,
-                    expiry,
-                    state,
-                    reason,
+                scan = self.conn.execute(
+                    "SELECT * FROM scans WHERE id=? AND repo=?",
+                    (int(attempt_id), repo),
+                ).fetchone()
+                if scan is None:
+                    self.conn.rollback()
+                    return False
+                if rep["latest_observed_sha"] != scan["sha"]:
+                    self.conn.rollback()
+                    return False
+                if scan["status"] != "completed":
+                    self.conn.rollback()
+                    return False
+                if scan["action"] != action or scan["spec"] != spec:
+                    self.conn.rollback()
+                    return False
+                latest_attempt = self.conn.execute(
+                    "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND action=? "
+                    "AND status='completed'",
+                    (repo, scan["sha"], action),
+                ).fetchone()[0]
+                if latest_attempt != int(attempt_id):
+                    self.conn.rollback()
+                    return False
+                if scan["outcome"] == "ALLOW":
+                    try:
+                        missing = json.loads(scan["missing_checks"] or "[]")
+                    except ValueError:
+                        self.conn.rollback()
+                        return False
+                    if not scan["complete"] or not scan["tools_ok"] or missing:
+                        self.conn.rollback()
+                        return False
+                self.conn.execute(
+                    "INSERT INTO current_assessments(repo_id,action,policy_family,desired_spec,"
+                    "head_generation,chosen_evidence_id,release_id,expiry,state,reason,updated_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(repo_id,action,policy_family) DO UPDATE SET "
+                    "desired_spec=excluded.desired_spec, head_generation=excluded.head_generation, "
+                    "chosen_evidence_id=excluded.chosen_evidence_id, release_id=excluded.release_id, "
+                    "expiry=excluded.expiry, state=excluded.state, reason=excluded.reason, "
+                    "updated_at=excluded.updated_at",
+                    (
+                        rid,
+                        action,
+                        policy_family,
+                        spec,
+                        int(head_generation),
+                        int(attempt_id),
+                        release_id,
+                        expiry,
+                        state,
+                        reason,
+                        now,
+                    ),
+                )
+                self._outbox_locked(
+                    f"assessment:{rid}:{action}:{policy_family}:{attempt_id}:{head_generation}",
+                    "assessment_selected",
+                    {
+                        "repo_id": rid,
+                        "repo": repo,
+                        "action": action,
+                        "policy_family": policy_family,
+                        "attempt_id": int(attempt_id),
+                        "spec": spec,
+                        "head_generation": int(head_generation),
+                        "release_id": release_id,
+                        "state": state,
+                        "observed_at": now,
+                    },
                     now,
-                ),
-            )
-            self._outbox_locked(
-                f"assessment:{rid}:{action}:{policy_family}:{attempt_id}:{head_generation}",
-                "assessment_selected",
-                {
-                    "repo_id": rid,
-                    "repo": repo,
-                    "action": action,
-                    "policy_family": policy_family,
-                    "attempt_id": int(attempt_id),
-                    "spec": spec,
-                    "head_generation": int(head_generation),
-                    "release_id": release_id,
-                    "state": state,
-                    "observed_at": now,
-                },
-                now,
-            )
-            return True
+                )
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def current_assessment(
         self, repo: str, action: str = "load", policy_family: str = "builtin"
@@ -1278,60 +1321,70 @@ class State:
             if value in (None, ""):
                 raise ValueError(f"{field} binding is required")
         now = utcnow()
-        with self._lock, self.conn:
-            bindings = self.attempt_bindings(attempt_id)
-            if bindings["repo"] != repo or bindings["sha"] != sha:
-                raise ValueError("attempt repository or revision mismatch")
-            if raw_digest != bindings["raw_digest"]:
-                raise ValueError("raw digest does not match attempt")
-            if action != bindings["action"]:
-                raise ValueError("action does not match attempt")
-            if spec_hash != bindings["spec_hash"]:
-                raise ValueError("specification does not match attempt")
-            if scope != bindings["scope"]:
-                raise ValueError("scope does not match attempt")
-            if coverage != bindings["coverage"]:
-                raise ValueError("coverage does not match attempt")
-            rep = self._ensure_repository_locked(repo, now=now)
-            if rep["latest_observed_sha"] != sha:
-                raise ValueError("attempt is not the current observed head")
-            if rep["visibility"] != "public":
-                raise ValueError("repository is not public")
-            current_generation = int(rep["head_generation"] or 0)
-            if int(head_generation) != current_generation:
-                raise ValueError("head generation mismatch")
-            latest_attempt = self.conn.execute(
-                "SELECT max(id) FROM scans WHERE repo=? AND sha=? "
-                "AND action=? AND status='completed'",
-                (repo, sha, bindings["action"]),
-            ).fetchone()[0]
-            if latest_attempt != int(attempt_id):
-                raise ValueError("attempt is superseded by a newer completed attempt")
-            cur = self.conn.execute(
-                "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
-                "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
-                "reviewer,policy_revision,decision,reviewed_at,reason) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (
-                    int(attempt_id),
-                    rep["id"],
-                    sha,
-                    bindings["action"],
-                    bindings["scope"],
-                    bindings["coverage"],
-                    current_generation,
-                    bindings["spec_hash"],
-                    bindings["raw_digest"],
-                    disclosure_digest,
-                    release_policy,
-                    reviewer,
-                    policy_revision,
-                    decision,
-                    now,
-                    reason,
-                ),
-            )
-            return int(cur.lastrowid)
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                bindings = self.attempt_bindings(attempt_id)
+                if bindings["repo"] != repo or bindings["sha"] != sha:
+                    raise ValueError("attempt repository or revision mismatch")
+                if raw_digest != bindings["raw_digest"]:
+                    raise ValueError("raw digest does not match attempt")
+                if action != bindings["action"]:
+                    raise ValueError("action does not match attempt")
+                if spec_hash != bindings["spec_hash"]:
+                    raise ValueError("specification does not match attempt")
+                if spec_hash != self.spec:
+                    raise ValueError("attempt specification is not active")
+                if scope != bindings["scope"]:
+                    raise ValueError("scope does not match attempt")
+                if coverage != bindings["coverage"]:
+                    raise ValueError("coverage does not match attempt")
+                rep = self._ensure_repository_locked(repo, now=now)
+                if rep["latest_observed_sha"] != sha:
+                    raise ValueError("attempt is not the current observed head")
+                if rep["visibility"] != "public":
+                    raise ValueError("repository is not public")
+                current_generation = int(rep["head_generation"] or 0)
+                if int(head_generation) != current_generation:
+                    raise ValueError("head generation mismatch")
+                latest_attempt = self.conn.execute(
+                    "SELECT max(id) FROM scans WHERE repo=? AND sha=? "
+                    "AND action=? AND status='completed'",
+                    (repo, sha, bindings["action"]),
+                ).fetchone()[0]
+                if latest_attempt != int(attempt_id):
+                    raise ValueError(
+                        "attempt is superseded by a newer completed attempt"
+                    )
+                cur = self.conn.execute(
+                    "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
+                    "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
+                    "reviewer,policy_revision,decision,reviewed_at,reason) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        int(attempt_id),
+                        rep["id"],
+                        sha,
+                        bindings["action"],
+                        bindings["scope"],
+                        bindings["coverage"],
+                        current_generation,
+                        bindings["spec_hash"],
+                        bindings["raw_digest"],
+                        disclosure_digest,
+                        release_policy,
+                        reviewer,
+                        policy_revision,
+                        decision,
+                        now,
+                        reason,
+                    ),
+                )
+                self.conn.commit()
+                return int(cur.lastrowid)
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def _revoke_approvals_locked(
         self,

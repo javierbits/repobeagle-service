@@ -142,6 +142,16 @@ class ToolStateTests(unittest.TestCase):
         decision_required["decision"]["required_checks"] = ["osv"]
         with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
             validate(decision_required, REPO, A, 0, "download")
+        malformed = consumer_report(0, tools={"agent": {"ok": True}})
+        malformed["meta"]["required_checks"] = "digest"
+        with self.assertRaisesRegex(ScanError, "invalid metadata required checks"):
+            validate(malformed, REPO, A, 0, "download")
+        coverage = coverage_summary(
+            {"complete": True, "required_checks": "digest", "tools": {"agent": {"ok": True}}},
+            {"outcome": "ALLOW", "missing_checks": []},
+        )
+        self.assertFalse(coverage["public_allow_eligible"])
+        self.assertIn("required_checks_malformed", coverage["required_missing"])
         # Partial BLOCK remains a valid consumer outcome.
         block = consumer_report(2, verdict="RED", missing=["digest"])
         self.assertEqual(validate(block, REPO, A, 2, "download")["outcome"], "BLOCK")

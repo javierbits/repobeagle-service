@@ -42,6 +42,8 @@ SECRET_PATTERNS = [
 ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+ABS_PATH_PATTERN = re.compile(r"(?:^|[\s(])/(?:[^\s/]+/)+[^\s]*|(?:^|[\s(])~/")
 ALLOWED_FINDING_FIELDS = (
     "rule",
     "id",
@@ -186,7 +188,12 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
     def scalar(value: Any) -> str | None:
         if not isinstance(value, (str, int, float, bool)):
             return None
-        return sanitize_text(value)
+        text = sanitize_text(value)
+        if text is None:
+            return None
+        if EMAIL_PATTERN.search(text) or ABS_PATH_PATTERN.search(text):
+            return None
+        return text
 
     def safe_metadata_scalar(value: Any) -> str | None:
         if isinstance(value, bool):
