@@ -140,6 +140,7 @@ def backup(
         }
         data = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
         (out / "inventory.json").write_bytes(data)
+        inventory_digest = hashlib.sha256(data).hexdigest()
         if key:
             signature = hmac.new(key.encode(), data, hashlib.sha256).hexdigest()
             (out / "inventory.sig").write_text(signature + "\n")
@@ -150,6 +151,7 @@ def backup(
             "bytes": sum(f["size"] for f in files),
             "observer_included": observer_db is not None,
             "signed": bool(key),
+            "inventory_digest": inventory_digest,
         }
     finally:
         if lock_handle is not None:

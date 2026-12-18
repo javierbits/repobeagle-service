@@ -76,6 +76,60 @@ def verify_inventory(backup_dir: str | Path, *, require_signature: bool = True) 
     return _verify_inventory(Path(backup_dir).resolve(), require_signature=require_signature)
 
 
+def _atomic_copy(source: Path, target: Path) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_name(target.name + f".restore-{os.getpid()}.tmp")
+    try:
+        shutil.copyfile(source, temp)
+        os.chmod(temp, 0o600)
+        os.replace(temp, target)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
+    """Restore the exact pre-restore runtime files saved in a rollback dir."""
+    rollback_dir = Path(rollback_dir).resolve()
+    data_dir = Path(data_dir).resolve()
+    manifest_path = rollback_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError("missing restore rollback manifest")
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except ValueError as exc:
+        raise ValueError("invalid restore rollback manifest") from exc
+    targets = manifest.get("targets")
+    files = manifest.get("files")
+    if not isinstance(targets, list) or not isinstance(files, list):
+        raise ValueError("invalid restore rollback manifest")
+    for rel in targets:
+        if not isinstance(rel, str) or rel.startswith("/") or ".." in rel.split("/"):
+            raise ValueError("unsafe restore target")
+        for candidate in (rel, rel + "-wal", rel + "-shm"):
+            path = data_dir / candidate
+            if path.is_file():
+                path.unlink()
+    for candidate in files:
+        if (
+            not isinstance(candidate, str)
+            or candidate.startswith("/")
+            or ".." in candidate.split("/")
+        ):
+            raise ValueError("unsafe restore rollback file")
+        _atomic_copy(rollback_dir / candidate, data_dir / candidate)
+    return {"ok": True, "restored": targets}
+
+
+def discard_rollback(rollback_dir: str | Path) -> dict:
+    path = Path(rollback_dir).resolve()
+    if not path.name.startswith(".restore-rollback-"):
+        raise ValueError("not a restore rollback directory")
+    if path.exists():
+        shutil.rmtree(path)
+    return {"ok": True, "discarded": str(path)}
+
+
 def restore_runtime_data(
     backup_dir: str | Path,
     data_dir: str | Path,
@@ -83,48 +137,99 @@ def restore_runtime_data(
     require_signature: bool = True,
     restore_databases: bool = True,
     restore_modes: bool = True,
+    keep_rollback: bool = False,
 ) -> dict:
-    """Restore verified runtime databases/config from a sealed backup.
+    """Transactionally restore verified runtime databases/config from a backup.
 
     Only called by an operator rollback while all writers are stopped and the
-    exclusive writer lock is held. Immutable raw/site/vault objects are left
-    untouched so post-upgrade audit evidence is not silently discarded.
+    exclusive writer lock is held. All replacements are staged and validated
+    before any live file changes; the previous files and sidecars are kept in
+    a rollback directory until the caller commits or compensates.
     """
     backup_dir = Path(backup_dir).resolve()
     data_dir = Path(data_dir).resolve()
     inventory = verify_inventory(backup_dir, require_signature=require_signature)
+    inventory_digest = hashlib.sha256((backup_dir / "inventory.json").read_bytes()).hexdigest()
     if not data_dir.is_dir():
         raise ValueError("data directory missing")
-    restored: list[str] = []
+    targets: list[str] = []
     if restore_databases:
         databases = inventory.get("databases")
         if not isinstance(databases, dict) or "state.sqlite3" not in databases:
             raise ValueError("backup missing state.sqlite3")
         for rel in ("state.sqlite3", "vault/archive.sqlite3", "vault/publisher.sqlite3"):
-            source = backup_dir / rel
-            if rel not in databases or not source.is_file():
-                continue
-            target = data_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            for suffix in ("-wal", "-shm"):
-                sidecar = Path(str(target) + suffix)
-                if sidecar.exists():
-                    sidecar.unlink()
-            temp = target.with_name(target.name + ".restore.tmp")
-            shutil.copyfile(source, temp)
-            os.chmod(temp, 0o600)
-            os.replace(temp, target)
-            restored.append(rel)
-    if restore_modes:
-        source = backup_dir / "modes.json"
-        if source.is_file():
-            target = data_dir / "modes.json"
-            temp = target.with_name(target.name + ".restore.tmp")
-            shutil.copyfile(source, temp)
-            os.chmod(temp, 0o600)
-            os.replace(temp, target)
-            restored.append("modes.json")
-    return {"ok": True, "restored": restored}
+            if rel in databases and (backup_dir / rel).is_file():
+                targets.append(rel)
+    if restore_modes and (backup_dir / "modes.json").is_file():
+        targets.append("modes.json")
+    if not targets:
+        return {
+            "ok": True,
+            "restored": [],
+            "inventory_digest": inventory_digest,
+            "rollback_dir": None,
+        }
+    stage = Path(tempfile.mkdtemp(prefix=".restore-stage-", dir=data_dir))
+    rollback = Path(tempfile.mkdtemp(prefix=".restore-rollback-", dir=data_dir))
+    preserve_rollback = False
+    try:
+        os.chmod(stage, 0o700)
+        os.chmod(rollback, 0o700)
+        for rel in targets:
+            staged = stage / rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(backup_dir / rel, staged)
+            os.chmod(staged, 0o600)
+            if rel.endswith(".sqlite3"):
+                expected = (inventory.get("databases", {}).get(rel) or {}).get("tables")
+                _check_db(staged, expected)
+        manifest = {"targets": targets, "files": []}
+        for rel in targets:
+            for candidate in (rel, rel + "-wal", rel + "-shm"):
+                current = data_dir / candidate
+                if current.is_file():
+                    saved = rollback / candidate
+                    saved.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(current, saved)
+                    os.chmod(saved, 0o600)
+                    manifest["files"].append(candidate)
+        (rollback / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True), encoding="utf-8"
+        )
+        try:
+            for rel in targets:
+                target = data_dir / rel
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(target) + suffix)
+                    if sidecar.exists():
+                        sidecar.unlink()
+                _atomic_copy(stage / rel, target)
+        except Exception:
+            try:
+                restore_previous(rollback, data_dir)
+            except Exception as restore_exc:
+                preserve_rollback = True
+                raise RuntimeError(
+                    f"restore failed and compensation failed; rollback preserved at {rollback}: {restore_exc}"
+                ) from restore_exc
+            raise
+        if not keep_rollback:
+            shutil.rmtree(rollback, ignore_errors=True)
+            rollback_result = None
+        else:
+            rollback_result = str(rollback)
+        return {
+            "ok": True,
+            "restored": targets,
+            "inventory_digest": inventory_digest,
+            "rollback_dir": rollback_result,
+        }
+    except Exception:
+        if not preserve_rollback:
+            shutil.rmtree(rollback, ignore_errors=True)
+        raise
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def _check_db(path: Path, expected_counts: dict | None) -> dict:
@@ -321,16 +426,27 @@ def rehearse(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--backup", required=True, type=Path)
+    parser.add_argument("--backup", type=Path)
     parser.add_argument("--dest", type=Path)
     parser.add_argument("--verify-only", action="store_true")
     parser.add_argument("--restore-data", action="store_true")
     parser.add_argument("--data-dir", type=Path)
     parser.add_argument("--restore-databases", action="store_true")
     parser.add_argument("--restore-modes", action="store_true")
+    parser.add_argument("--keep-rollback", action="store_true")
+    parser.add_argument("--restore-previous", type=Path)
+    parser.add_argument("--discard-rollback", type=Path)
     args = parser.parse_args(argv)
     try:
-        if args.verify_only:
+        if args.restore_previous is not None:
+            if args.data_dir is None:
+                parser.error("--restore-previous requires --data-dir")
+            report = restore_previous(args.restore_previous, args.data_dir)
+        elif args.discard_rollback is not None:
+            report = discard_rollback(args.discard_rollback)
+        elif args.verify_only:
+            if args.backup is None:
+                parser.error("--verify-only requires --backup")
             inventory = verify_inventory(args.backup)
             report = {
                 "ok": True,
@@ -338,17 +454,21 @@ def main(argv: list[str] | None = None) -> int:
                 "databases": sorted(inventory.get("databases", {})),
             }
         elif args.restore_data:
-            if args.data_dir is None:
-                parser.error("--restore-data requires --data-dir")
+            if args.backup is None or args.data_dir is None:
+                parser.error("--restore-data requires --backup and --data-dir")
             report = restore_runtime_data(
                 args.backup,
                 args.data_dir,
                 restore_databases=args.restore_databases,
                 restore_modes=args.restore_modes,
+                keep_rollback=args.keep_rollback,
             )
         else:
-            if args.dest is None:
-                parser.error("--dest is required unless --verify-only or --restore-data")
+            if args.backup is None or args.dest is None:
+                parser.error(
+                    "--dest and --backup are required unless --verify-only, "
+                    "--restore-data, --restore-previous or --discard-rollback"
+                )
             report = rehearse(args.backup, args.dest)
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))

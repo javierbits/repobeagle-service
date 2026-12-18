@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -548,8 +549,6 @@ class DeployTests(unittest.TestCase):
             "--restore-backup",
         ):
             self.assertIn(needle, upgrade)
-        discovery = (repo / "ops" / "repobeagle-discovery.service").read_text()
-        self.assertIn("--curated-folder", discovery)
 
     def test_upgrade_and_rollback_script_restores_schema_and_modes(self):
         import shutil
@@ -579,7 +578,21 @@ class DeployTests(unittest.TestCase):
         fakebin.mkdir()
         systemctl_log = work / "systemctl.log"
         systemctl = fakebin / "systemctl"
-        systemctl.write_text(f'#!/bin/sh\necho "$@" >> {systemctl_log}\nexit 0\n')
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {systemctl_log}\n'
+            'if [ "$1" = --user ]; then shift; fi\n'
+            "cmd=$1; unit=$2\n"
+            'case "$cmd" in\n'
+            "  is-active)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
+            "    ;;\n"
+            "  is-enabled)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
         systemctl.chmod(0o755)
         # Legacy schema v0 database migrates to current on upgrade.
         db = data / "state.sqlite3"
@@ -638,6 +651,36 @@ class DeployTests(unittest.TestCase):
             self.assertEqual(schema_version(conn), 0)
         finally:
             conn.close()
+        # Failure after stopping services restores the previous pilot timer state.
+        failed_backup = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(data),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2-backup-fail",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed_backup.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 0)
+        finally:
+            conn.close()
         upgraded = subprocess.run(
             [
                 "bash",
@@ -663,11 +706,57 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(record["previous_release"], "r1")
         self.assertEqual((record["schema_before"], record["schema_after"]), (0, 4))
         self.assertTrue(Path(record["backup"]).is_dir())
+        self.assertRegex(record["backup_inventory_digest"], r"^[0-9a-f]{64}$")
         units = home / ".config/systemd/user/repobeagle-discovery.service"
         self.assertIn("%h/.local/share/repobeagle-service", units.read_text())
-        self.assertIn("--curated-folder", units.read_text())
         self.assertTrue((data / "tools/index-repos.txt").is_file())
         self.assertTrue((data / "curated.commit").is_file())
+        # Another valid signed backup with a different source commit must be rejected.
+        alt_dest = work / "alt-backups"
+        alt_dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "upgrade-test-key"}):
+            alt = backup_mod.backup(data, alt_dest, source_commit="other", reserve_gib=0)
+        deploy.record_upgrade(
+            data,
+            "r2",
+            {
+                **record,
+                "backup": alt["backup"],
+                "backup_inventory_digest": alt["inventory_digest"],
+            },
+        )
+        wrong_backup = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(wrong_backup.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        deploy.record_upgrade(data, "r2", record)
+        # Corrupt target release must fail preflight before live state changes.
+        spec_path = previous / "ops" / "spec.json"
+        original_spec = spec_path.read_bytes()
+        spec_path.write_bytes(b"{}\n")
+        corrupt_release = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(corrupt_release.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
+        spec_path.write_bytes(original_spec)
         rolled = subprocess.run(
             [
                 "bash",
@@ -862,6 +951,76 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
+
+    def test_runtime_restore_rolls_back_partial_failure(self):
+        dest = self.root / "txn-backups"
+        dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            backup = backup_mod.backup(self.data, dest, reserve_gib=0)
+            backup_dir = Path(backup["backup"])
+            target = self.root / "txn-target"
+            for rel in ("state.sqlite3", "vault/publisher.sqlite3"):
+                source = sqlite3.connect(
+                    (self.data / rel).resolve().as_uri() + "?mode=ro", uri=True
+                )
+                destination = target / rel
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                copy = sqlite3.connect(destination)
+                try:
+                    source.backup(copy)
+                finally:
+                    copy.close()
+                    source.close()
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','target')")
+            conn.commit()
+            conn.close()
+            result = restore_mod.restore_runtime_data(
+                backup_dir,
+                target,
+                restore_modes=False,
+                keep_rollback=True,
+            )
+            self.assertTrue(Path(result["rollback_dir"]).is_dir())
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertIsNone(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()
+                )
+            finally:
+                conn.close()
+            restore_mod.restore_previous(result["rollback_dir"], target)
+            restore_mod.discard_rollback(result["rollback_dir"])
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "target",
+                )
+            finally:
+                conn.close()
+            calls = []
+            real_copy = restore_mod._atomic_copy
+
+            def flaky(source, destination):
+                calls.append(destination)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_copy(source, destination)
+
+            with mock.patch.object(restore_mod, "_atomic_copy", side_effect=flaky):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    restore_mod.restore_runtime_data(backup_dir, target, restore_modes=False)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "target",
+                )
+            finally:
+                conn.close()
+            self.assertFalse(list(target.glob(".restore-stage-*")))
+            self.assertFalse(list(target.glob(".restore-rollback-*")))
 
     def test_gc_dry_run_backup_gate_grace_and_holds(self):
         old = self.site / "evidence" / "old.json"

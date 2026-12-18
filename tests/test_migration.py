@@ -1,6 +1,5 @@
 """Offline checks for continuous scanning, immutable history and publication."""
 
-import contextlib
 import json
 import os
 import shutil
@@ -400,15 +399,9 @@ class Migration(unittest.TestCase):
         doc = report(3)
         doc["version"] = "v1"
         doc["meta"].update(profile="balanced", ruleset="v1", tools={"osv": {"ok": False}})
-        with (
-            patch(
-                "rb_service.isolation.isolated", return_value=(3, json.dumps(doc).encode())
-            ) as run,
-            patch(
-                "rb_service.isolation.relay_for",
-                lambda spec: contextlib.nullcontext(),
-            ),
-        ):
+        with patch(
+            "rb_service.isolation.isolated", return_value=(3, json.dumps(doc).encode())
+        ) as run:
             self.assertEqual(
                 main(
                     [
