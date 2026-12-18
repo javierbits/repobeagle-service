@@ -285,6 +285,31 @@ only. Syncing #35 into the topic branch at `e6067e6` preserved the exact
 tree, cleared the conflict and passed both jobs in [run 50250814766](https://github.com/javierbits/repobeagle-service/actions/runs/50250814766).
 Check each subsequent head with `gh pr checks 36` before integration.
 
+### Stack review and integration decision
+
+After the gate and parent verification fixes, `cb96165` passed 273 tests
+locally on each interpreter with cosign v3.1.3. The counts below are
+cumulative test methods in each branch, including 25 from #18.
+
+| PR | Tests | Review focus and remaining boundary |
+| --- | ---: | --- |
+| #28 | 35 | Read-only observation, fixed time, gaps and incomplete samples. A metadata sample cannot establish shadow equivalence. |
+| #29 | 62 | Provider budgets, revision pinning and incomplete-tree comparisons. Git LFS pointers remain unresolved. |
+| #30 | 77 | Migration backup, failure rollback and identity history. Rehearse on a copy of the real database before deployment. |
+| #31 | 104 | Checkpoint recovery and admission caps. The measured simulation does not establish backlog recovery. |
+| #32 | 117 | Lease loss, bounded worker output and incomplete coverage. Keep pilot OSV and trust gaps visible. |
+| #33 | 127 | Disclosure, generation verification, pointer failures and withdrawals. Signing remains rehearsal-only. |
+| #34 | 135 | Incremental rebuilds and link checks. Prefix cost and the narrow repository page still need measurement. |
+| #35 | 146 | Role locks, backup integrity and alerts. Check the stock unit and rollback limitations in [operations](operations.md). |
+| #36 | 273 | Cross-stack hardening, shadow coverage and explicit evidence gates. See [release gates](release-gates.md) for the blocked production decision. |
+
+Integrate only after owner review. The dependency path is main → #16 →
+#18 → #28 through #36. Preserve ancestry, verify each next base after
+integration and rerun checks on changed heads. For #32–#35 the separate
+base-side migration assertion repairs produced identical trees to the
+respective heads in local `git merge-tree --write-tree` checks. Keep
+intermediate heads undeployed because #36 contains fixes across the stack.
+
 ### Original offline snapshot
 
 - Local full suite after final edits: **272 tests passed on Python 3.11 and
