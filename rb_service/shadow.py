@@ -8,6 +8,7 @@ import json
 import math
 import re
 import sqlite3
+import sys
 import time
 from collections import Counter
 from datetime import datetime
@@ -685,6 +686,29 @@ def compare_generations(
     baseline, baseline_dupes = _index(baseline_reports)
     candidate, candidate_dupes = _index(candidate_reports)
     resolutions = resolutions or {}
+    if isinstance(resolutions, list):
+        normalized: dict[str, dict[str, Any]] = {}
+        for entry in resolutions:
+            if not isinstance(entry, dict):
+                raise ValueError("invalid resolution entry")
+            rid = entry.get("id")
+            if not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{12}", rid):
+                raise ValueError("invalid resolution id")
+            if rid in normalized:
+                raise ValueError("duplicate resolution id: " + rid)
+            normalized[rid] = entry
+        resolutions = normalized
+    elif not isinstance(resolutions, dict):
+        raise ValueError("resolutions must be an object or list")
+    for key, entry in resolutions.items():
+        if not isinstance(entry, dict):
+            raise ValueError("invalid resolution entry")
+        embedded = entry.get("id")
+        if embedded is not None:
+            if not isinstance(embedded, str) or not re.fullmatch(r"[0-9a-f]{12}", embedded):
+                raise ValueError("invalid resolution id")
+            if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{12}", key) and embedded != key:
+                raise ValueError("resolution embedded id does not match key")
     discrepancies: list[dict[str, Any]] = []
 
     def add(kind: str, key: tuple[str, str, str, str] | None, **details: Any) -> None:
@@ -692,6 +716,9 @@ def compare_generations(
         resolution = (
             resolutions.get(ident) or resolutions.get("|".join(key) if key else ident) or {}
         )
+        embedded = resolution.get("id") if isinstance(resolution, dict) else None
+        if embedded is not None and embedded != ident:
+            raise ValueError("resolution id does not match discrepancy")
         owner_value = resolution.get("owner")
         explanation = resolution.get("resolution")
         resolved = (
@@ -2052,14 +2079,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     resolutions = json.loads(args.resolutions.read_bytes()) if args.resolutions else None
     operational = json.loads(args.operational.read_bytes()) if args.operational else None
-    report = compare_generations(
-        args.baseline,
-        args.candidate,
-        resolutions=resolutions,
-        operational=operational,
-        post_refresh_dir=args.post_refresh,
-        generated_manifest=args.generated_manifest,
-    )
+    try:
+        report = compare_generations(
+            args.baseline,
+            args.candidate,
+            resolutions=resolutions,
+            operational=operational,
+            post_refresh_dir=args.post_refresh,
+            generated_manifest=args.generated_manifest,
+        )
+    except ValueError as exc:
+        print(f"shadow comparison rejected: {exc}", file=sys.stderr)
+        return 2
     if args.format == "markdown":
         print(to_markdown(report), end="")
     else:

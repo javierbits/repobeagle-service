@@ -234,6 +234,33 @@ class ShadowTests(unittest.TestCase):
             self.baseline, self.candidate, resolutions=resolutions
         )
         self.assertEqual(resolved["summary"]["open_discrepancies"], 0)
+        bad_id = result["discrepancies"][0]["id"]
+        contradictory = {
+            bad_id: {
+                "id": "f" * 12,
+                "owner": "operator",
+                "resolution": "reviewed",
+                "status": "resolved",
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            shadow.compare_generations(self.baseline, self.candidate, resolutions=contradictory)
+        resolutions_path = self.root / "bad-resolutions.json"
+        resolutions_path.write_text(json.dumps(contradictory))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = shadow.main(
+                [
+                    "--baseline",
+                    str(self.baseline),
+                    "--candidate",
+                    str(self.candidate),
+                    "--resolutions",
+                    str(resolutions_path),
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("resolution", err.getvalue())
         markdown = shadow.to_markdown(result)
         self.assertIn("# Shadow comparison", markdown)
         self.assertIn("Color/outcome totals are not proof of equivalence", markdown)
