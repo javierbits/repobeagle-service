@@ -49,6 +49,8 @@ timer_state_file=""
 units_backup_file=""
 staging=""
 release_root=""
+data_real_root=""
+release_fd=""
 
 has_systemctl() {
   command -v systemctl >/dev/null 2>&1
@@ -138,7 +140,108 @@ resolve_release_root() {
     return 1
   fi
   release_root=$releases_real
+  data_real_root=$data_real
   return 0
+}
+
+verify_release_root_fd() {
+  python3 - "$release_root" "$release_fd" <<'PY'
+import os
+import sys
+
+root, fd = sys.argv[1], int(sys.argv[2])
+try:
+    path_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    raise SystemExit("releases root changed during validation")
+try:
+    if not os.path.samestat(os.fstat(fd), os.fstat(path_fd)):
+        raise SystemExit("releases root changed during validation")
+finally:
+    os.close(path_fd)
+PY
+}
+
+open_release_root_fd() {
+  exec {release_fd}<"$release_root" || return 1
+  verify_release_root_fd
+}
+
+check_release_slot() {
+  python3 - "$release_fd" "$1" <<'PY'
+import os
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+raise SystemExit("release already exists: " + name)
+PY
+}
+
+release_exists_fd() {
+  python3 - "$release_fd" "$1" <<'PY'
+import os
+import stat
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except OSError:
+    raise SystemExit(1)
+raise SystemExit(0 if stat.S_ISDIR(info.st_mode) else 1)
+PY
+}
+
+move_release_fd() {
+  python3 - "$release_fd" "$1" "$2" <<'PY'
+import os
+import sys
+
+fd, source, destination = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+try:
+    os.stat(destination, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit("release already exists: " + destination)
+os.rename(source, destination, dst_dir_fd=fd)
+PY
+}
+
+copy_release_file() {
+  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+import os
+import shutil
+import sys
+
+fd, rid, rel, dest = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+src = os.path.join(f"/proc/self/fd/{fd}", rid, rel)
+shutil.copyfile(src, dest)
+os.chmod(dest, 0o600)
+PY
+}
+
+copy_release_glob() {
+  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+import glob
+import os
+import shutil
+import sys
+
+fd, rid, pattern, dest_dir = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+base = os.path.join(f"/proc/self/fd/{fd}", rid)
+matches = sorted(glob.glob(os.path.join(base, pattern)))
+if not matches:
+    raise SystemExit("missing release files: " + pattern)
+for src in matches:
+    dest = os.path.join(dest_dir, os.path.basename(src))
+    shutil.copyfile(src, dest)
+    os.chmod(dest, 0o600)
+PY
 }
 
 stop_timers() {
@@ -200,7 +303,7 @@ restore_runtime_from_backup() {
 cleanup() {
   rc=$?
   trap - EXIT
-  if [[ -n "$staging" && -n "$release_root" && "$staging" == "$release_root"/.* && -d "$staging" ]]; then
+  if [[ -n "$staging" && -n "$data_real_root" && "$staging" == "$data_real_root"/.release-stage-* ]]; then
     rm -rf -- "$staging"
   fi
   if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
@@ -213,13 +316,13 @@ cleanup() {
           if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
             python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
           fi
-          if [[ -n "$release_root" && -n "$rollback_previous_release" && -d "$release_root/$rollback_previous_release" ]]; then
+          if [[ -n "$release_fd" && -n "$rollback_previous_release" ]] && release_exists_fd "$rollback_previous_release"; then
             python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
           else
             safe_to_restart=0
           fi
         else
-          if [[ -z "$release_root" || -z "$previous_release" || ! -d "$release_root/$previous_release" ]]; then
+          if [[ -z "$release_fd" || -z "$previous_release" ]] || ! release_exists_fd "$previous_release"; then
             safe_to_restart=0
           else
             if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
@@ -305,21 +408,15 @@ case "$cmd" in
     release_id=${release_id:-$(date -u +%Y%m%dT%H%M%SZ)}
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     resolve_release_root create || exit 1
-    [[ ! -e "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
-      echo "release already exists: $release_id" >&2
-      exit 1
-    }
-    staging="$release_root/.$release_id.tmp"
-    [[ "$staging" == "$release_root"/.* ]] || { echo "unsafe staging path" >&2; exit 1; }
-    rm -rf -- "$staging"
+    open_release_root_fd || exit 1
+    check_release_slot "$release_id" || exit 1
+    staging=$(mktemp -d "$data_real_root/.release-stage-${release_id}-XXXXXX") || exit 1
     python3 -m rb_service.deploy stage "$repo_root" "$staging" --commit "$commit"
-    [[ ! -e "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
-      echo "release already exists: $release_id" >&2
-      exit 1
-    }
-    mv "$staging" "$release_root/$release_id"
+    verify_release_root_fd || exit 1
+    check_release_slot "$release_id" || exit 1
+    move_release_fd "$staging" "$release_id"
     staging=""
-    release="$release_root/$release_id"
+    release="/proc/self/fd/$release_fd/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
     python3 -m rb_service.deploy render-units "$release/ops" "$data_dir" >/dev/null
@@ -346,8 +443,14 @@ case "$cmd" in
     }
     schema_before=$(schema_version)
     migration_done=1
-    (cd "$release" && PYTHONPATH="$release" python3 -m rb_service.migrate \
-      "$data_dir/state.sqlite3" --apply >/dev/null)
+    python3 - "$data_dir/state.sqlite3" "$release" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from rb_service.migrate import migrate
+
+migrate(sys.argv[1], True)
+PY
     schema_after=$(schema_version)
     python3 - "$data_dir" "$release_id" "$commit" "$previous_release" "$backup_path" \
       "$schema_before" "$schema_after" "$modes_before" "$backup_inventory_digest" <<'PY'
@@ -387,10 +490,10 @@ PY
     mkdir -p "$units"
     python3 -m rb_service.deploy install-units "$release/ops" "$units" "$data_dir" \
       --backup-file "$units_backup_file" >/dev/null
-    [[ -f "$data_dir/modes.json" ]] || install -m600 "$release/ops/modes.example.json" "$data_dir/modes.json"
+    [[ -f "$data_dir/modes.json" ]] || copy_release_file "ops/modes.example.json" "$data_dir/modes.json"
     mkdir -p "$data_dir/tools"
     if [[ ! -f "$data_dir/tools/index-repos.txt" ]]; then
-      install -m600 "$release"/ops/tools/index-*.txt "$data_dir/tools/"
+      copy_release_glob "ops/tools/index-*.txt" "$data_dir/tools"
     fi
     if [[ ! -s "$data_dir/curated.commit" ]]; then
       printf '%s\n' "$commit" > "$data_dir/curated.commit"
@@ -409,7 +512,8 @@ PY
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     [[ -d "$data_dir" ]] || { echo "data directory missing" >&2; exit 2; }
     resolve_release_root || exit 1
-    [[ -d "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
+    open_release_root_fd || exit 1
+    release_exists_fd "$release_id" || {
       echo "unknown release: $release_id" >&2
       exit 1
     }
@@ -417,7 +521,7 @@ PY
       echo "rollback requires RB_BACKUP_SIGNING_KEY to verify the backup" >&2
       exit 1
     }
-    target_release="$release_root/$release_id"
+    target_release="/proc/self/fd/$release_fd/$release_id"
     python3 -m rb_service.deploy verify "$target_release" >/dev/null
     python3 -m rb_service.deploy check-spec "$target_release" "$data_dir/spec.json"
     python3 -m rb_service.deploy render-units "$target_release/ops" "$data_dir" >/dev/null

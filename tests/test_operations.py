@@ -1023,6 +1023,97 @@ class DeployTests(unittest.TestCase):
         new_log = systemctl_log.read_text()[len(log_before) :]
         self.assertNotIn("start repobeagle-pilot.timer", new_log)
 
+    def test_upgrade_release_root_replacement_during_staging_is_safe(self):
+        import shutil
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "upgrade-root-race"
+        checkout = work / "checkout"
+        shutil.copytree(repo / "rb_service", checkout / "rb_service")
+        shutil.copytree(repo / "ops", checkout / "ops")
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test Operator"], cwd=checkout, check=True)
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture release"], cwd=checkout, check=True)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        data.mkdir(parents=True)
+        backups = work / "backups"
+        backups.mkdir()
+        external = work / "external"
+        external.mkdir()
+        sentinel = external / "sentinel"
+        sentinel.write_text("keep")
+        (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        sqlite3.connect(data / "state.sqlite3").close()
+        (data / "releases").mkdir()
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        swap_flag = work / "swap"
+        fail_flag = work / "fail"
+        real_python = shutil.which("python3")
+        wrapper = fakebin / "python3"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "-m" ] && [ "$2" = "rb_service.deploy" ] && [ "$3" = "stage" ] && [ -f "{swap_flag}" ]; then\n'
+            f'  rm -f "{swap_flag}"\n'
+            f'  mv "{data}/releases" "{data}/orig"\n'
+            f'  ln -s "{external}" "{data}/releases"\n'
+            f'  if [ -f "{fail_flag}" ]; then exit 1; fi\n'
+            "fi\n"
+            f'exec "{real_python}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        env["RB_BACKUP_SIGNING_KEY"] = "upgrade-test-key"
+        script = checkout / "ops" / "upgrade.sh"
+        for failing in (True, False):
+            if (data / "releases").is_symlink():
+                (data / "releases").unlink()
+            if (data / "orig").exists():
+                shutil.rmtree(data / "orig")
+            if (data / "releases").exists():
+                shutil.rmtree(data / "releases")
+            (data / "releases").mkdir()
+            swap_flag.write_text("1")
+            if failing:
+                fail_flag.write_text("1")
+            elif fail_flag.exists():
+                fail_flag.unlink()
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "upgrade",
+                    "--data-dir",
+                    str(data),
+                    "--backup-dir",
+                    str(backups),
+                    "--commit",
+                    commit,
+                    "--release-id",
+                    "r1",
+                ],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(sentinel.read_text(), "keep")
+            self.assertFalse((external / "r1").exists())
+            self.assertFalse((external / ".r1.tmp").exists())
+            self.assertEqual(list(data.glob(".release-stage-*")), [])
+
     def test_install_units_transaction_and_symlink_validation(self):
         ops = self.src / "ops"
         (ops / "repobeagle-a.service").write_text("A=%h/.local/share/repobeagle-service\n")

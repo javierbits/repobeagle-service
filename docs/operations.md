@@ -53,8 +53,10 @@ bash ops/upgrade.sh rollback --release-id "$PREVIOUS_RELEASE_ID"
 `ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
 SHA-256 file manifest (`rb_service.deploy`), verifies it, refuses a spec
 mismatch between release and data directory, refuses unknown/missing files,
-symlinked or escaping release roots before staging/removal, or a non-symlink
-legacy `app` directory, stops timers including the legacy pilot timer, takes
+symlinked or escaping release roots before staging/removal, binds staging,
+cleanup and release moves to a verified release-root directory descriptor so
+path replacement cannot redirect them, or a non-symlink legacy `app`
+directory, stops timers including the legacy pilot timer, takes
 the exclusive writer lock, runs a required signed backup, migrates
 SQLite with the new release code, records a private deployment record under
 `upgrades/<id>.json` (previous release, backup path, inventory digest, schema
