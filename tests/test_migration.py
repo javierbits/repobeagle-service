@@ -158,7 +158,9 @@ class Migration(unittest.TestCase):
             cursor + "2": ([item("other/model", A, TS)], cursor + "3"),
             cursor + "3": ([item("last/model", A, "2026-12-01T09:00:00Z")], None),
         }
-        with patch.object(hub, "list_models_page", side_effect=lambda url, **kw: pages[url]):
+        with patch.object(
+            hub, "list_models_page", side_effect=lambda url, **kw: pages[url]
+        ):
             poll_once(self.db, max_pages=2, log=lambda _: None)
             self.assertIsNone(self.db.get_meta("last_modified_watermark"))
             pages[None] = ([item(REPO, B, "2026-12-01T11:00:00Z")], cursor + "2")
@@ -168,7 +170,9 @@ class Migration(unittest.TestCase):
             self.assertEqual(s["queued"], 1)
             self.assertEqual(resumed.get_meta("last_modified_watermark"), TS)
             self.assertEqual(
-                poll_once(resumed, overlap_minutes=0, max_pages=4, log=lambda _: None)["queued"],
+                poll_once(resumed, overlap_minutes=0, max_pages=4, log=lambda _: None)[
+                    "queued"
+                ],
                 1,
             )
             self.assertEqual(resumed.queue_size(), 4)
@@ -195,18 +199,26 @@ class Migration(unittest.TestCase):
         ]
         for name in names:
             self.assertEqual(source(target(name)), name)
-        self.assertEqual(reconcile(self.db, names, lookup=lambda _: A, delay=0)["queued"], 4)
-        self.assertEqual(reconcile(self.db, names, lookup=lambda _: A, delay=0)["queued"], 0)
+        self.assertEqual(
+            reconcile(self.db, names, lookup=lambda _: A, delay=0)["queued"], 4
+        )
+        self.assertEqual(
+            reconcile(self.db, names, lookup=lambda _: A, delay=0)["queued"], 0
+        )
         self.pub.sync(self.db)
         self.assertEqual(self.pub.render(), 4)
         self.assertEqual(self.pub.render(), 0)
         self.pub.observe(REPO, B)
         self.assertEqual(self.pub.render(), 1)
-        self.assertIn("pending", (self.out / "repo/huggingface.co/owner/model.html").read_text())
+        self.assertIn(
+            "pending", (self.out / "repo/huggingface.co/owner/model.html").read_text()
+        )
 
     def test_import_idempotence_and_missing_bundle(self):
         raw = report(3)
-        raw["meta"].update(scanned_sha=A, scanned_repo=REPO, index={"mode": "huggingface"})
+        raw["meta"].update(
+            scanned_sha=A, scanned_repo=REPO, index={"mode": "huggingface"}
+        )
         folder = self.root / "snapshot"
         rel = f"results/{REPO}@{A}.json"
         file = folder / rel
@@ -309,7 +321,9 @@ class Migration(unittest.TestCase):
             self.pub.approve(*args)
             self.pub.render()
             page = self.out / "repo/huggingface.co/owner/model.html"
-            self.assertIn("Current assessment GREEN · load · INSUFFICIENT", page.read_text())
+            self.assertIn(
+                "Current assessment GREEN · load · INSUFFICIENT", page.read_text()
+            )
             with self.assertRaisesRegex(ValueError, "already published"):
                 self.pub.approve(*args)
             self.scan(2)
@@ -343,8 +357,12 @@ class Migration(unittest.TestCase):
         self.assertEqual(self.pub.sync(self.db), 0)
         self.db.set_meta("unavailable:sample/r20", "")
         self.assertEqual(self.pub.sync(self.db), 1)
-        self.assertEqual(self.db.conn.execute("select count(*) from changes").fetchone()[0], 500)
-        row = self.pub.db.execute("SELECT * FROM catalog WHERE repo='sample/r20'").fetchone()
+        self.assertEqual(
+            self.db.conn.execute("select count(*) from changes").fetchone()[0], 500
+        )
+        row = self.pub.db.execute(
+            "SELECT * FROM catalog WHERE repo='sample/r20'"
+        ).fetchone()
         self.assertEqual(row["head"], B)
         self.assertFalse(row["unavailable"])
 
@@ -371,7 +389,9 @@ class Migration(unittest.TestCase):
         self.db.enqueue(REPO, A)
         doc = report(3)
         doc["version"] = "v1"
-        doc["meta"].update(profile="balanced", ruleset="v1", tools={"osv": {"ok": False}})
+        doc["meta"].update(
+            profile="balanced", ruleset="v1", tools={"osv": {"ok": False}}
+        )
         with patch(
             "rb_service.isolation.isolated", return_value=(3, json.dumps(doc).encode())
         ) as run:
@@ -428,7 +448,9 @@ class Migration(unittest.TestCase):
         from rb_service.cli import main
         from rb_service.health import measure
 
-        self.assertIn("discovery_stale", measure(self.db.conn, "legacy", 30, TS)["reasons"])
+        self.assertIn(
+            "discovery_stale", measure(self.db.conn, "legacy", 30, TS)["reasons"]
+        )
         self.db.set_meta("last_poll:legacy", TS)
         self.assertTrue(measure(self.db.conn, "legacy", 30, TS)["ok"])
         self.db.enqueue(REPO, A)
