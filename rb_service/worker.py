@@ -110,19 +110,34 @@ def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = Non
     missing_checks = (
         list(decision.get("missing_checks") or []) if isinstance(decision, dict) else []
     )
-    required = meta.get("required_checks")
-    if not isinstance(required, list):
-        required = (
-            list(decision.get("required_checks") or [])
-            if isinstance(decision, dict) and isinstance(decision.get("required_checks"), list)
-            else []
-        )
+    def required_list(container, key):
+        if not isinstance(container, dict) or key not in container:
+            return [], False
+        value = container[key]
+        if isinstance(value, list) and all(
+            isinstance(item, str) and item for item in value
+        ):
+            return list(value), False
+        return [], True
+
+    meta_required, meta_bad = required_list(meta, "required_checks")
+    decision_required, decision_bad = required_list(
+        decision if isinstance(decision, dict) else {}, "required_checks"
+    )
+    required = sorted(set(meta_required) | set(decision_required))
+    malformed_required = meta_bad or decision_bad
     required_missing = sorted(
         {
             item
             for item in (missing_checks + gaps)
             if (not required and item) or item in required
         }
+        | {
+            str(req)
+            for req in required
+            if states.get(str(req)) not in SUCCESS_STATES
+        }
+        | ({"required_checks_malformed"} if malformed_required else set())
     )
     counts = {state: 0 for state in TOOL_STATES}
     for state in states.values():
@@ -196,8 +211,23 @@ def validate(report, repo, sha, code, action=None):
         and (code != 0 or not d["missing_checks"])
     ):
         raise ScanError("inconsistent consumer decision")
-    if code == 0 and OUTCOMES[code] == "ALLOW" and tool_gaps(meta):
-        raise ScanError("incomplete tool coverage cannot authorize ALLOW")
+    for label, container in (("metadata", meta), ("decision", d)):
+        if "required_checks" in container:
+            source = container["required_checks"]
+            if not (
+                isinstance(source, list)
+                and all(isinstance(item, str) and item for item in source)
+            ):
+                raise ScanError(f"invalid {label} required checks")
+    if code == 0 and OUTCOMES[code] == "ALLOW":
+        coverage = coverage_summary(meta, d)
+        if (
+            meta.get("complete") is not True
+            or coverage["missing_tools"]
+            or coverage["missing_checks"]
+            or coverage["required_missing"]
+        ):
+            raise ScanError("incomplete tool coverage cannot authorize ALLOW")
     if OUTCOMES[code] == "INSUFFICIENT" and not d["missing_checks"]:
         raise ScanError("INSUFFICIENT requires explicit missing checks")
     return d
@@ -355,10 +385,14 @@ def run_scan(
     fingerprint = hashlib.sha256(raw).hexdigest()
     rel = report_relpath(repo, sha, fingerprint)
     store(Path(out_dir) / rel, raw)
-    gaps = tool_gaps(meta)
-    tools_ok = not gaps
-    complete = meta.get("complete") is True and bool(tools_ok)
     coverage = coverage_summary(meta, decision)
+    gaps = coverage["missing_tools"]
+    tools_ok = not gaps
+    complete = (
+        meta.get("complete") is True
+        and bool(tools_ok)
+        and not coverage["required_missing"]
+    )
     meta = dict(meta)
     meta["report_digest"] = fingerprint
     meta["outcome"] = decision["outcome"] if decision else None
@@ -366,6 +400,9 @@ def run_scan(
     meta["scanner_version"] = str(report.get("version") or "unknown")
     meta["tool_states"] = coverage["tool_states"]
     missing_checks = list(decision.get("missing_checks") or []) if decision else []
+    for name in coverage["required_missing"]:
+        if name not in missing_checks:
+            missing_checks.append(name)
     missing_checks.extend("tool: " + name for name in gaps)
     meta["missing_checks"] = missing_checks
     return {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -112,12 +113,26 @@ def _observer_component(path: str | Path | None, now: str) -> dict[str, Any]:
     ends = started + 7 * 86400
     now_epoch = parse_ts(now).timestamp()
     if now_epoch >= ends:
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                last_success = conn.execute(
+                    "SELECT max(at) FROM passes WHERE at<=? AND (error IS NULL OR error='')",
+                    (ends,),
+                ).fetchone()[0]
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            last_success = None
+        covered = last_success is not None and int(last_success) >= ends - 1800
         return {
-            "ok": True,
-            "status": "completed",
+            "ok": covered,
+            "status": "completed" if covered else "incomplete",
+            "reason": None if covered else "observer_coverage_incomplete",
             "started": started,
             "ends": ends,
             "last_pass": last,
+            "last_success": last_success,
             "watermark": watermark,
         }
     age = max(0, int(now_epoch - last)) if last else None
@@ -132,14 +147,39 @@ def _observer_component(path: str | Path | None, now: str) -> dict[str, Any]:
     }
 
 
+def _verify_bundle(verifier: Any, data: bytes, bundle: bytes) -> bool | None:
+    if verifier is None:
+        return None
+    try:
+        if hasattr(verifier, "verify"):
+            return bool(verifier.verify(data, bundle))
+        return bool(verifier(data, bundle))
+    except Exception:
+        return False
+
+
+def _safe_under(base: Path, rel: str) -> Path | None:
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+        return None
+    full = (base / rel).resolve()
+    if not full.is_relative_to(base.resolve()):
+        return None
+    return full
+
+
 def _signed_component(
-    root: Path | None, now: str, *, require_signed: bool
+    root: Path | None,
+    now: str,
+    *,
+    require_signed: bool,
+    verifier: Any = None,
+    expected_authority: str | None = None,
 ) -> dict[str, Any]:
     if root is None:
         return {"ok": None, "status": "not_configured"}
     candidates = [
-        root / "site" / "v1" / "manifest.json",
         root / "origin" / "manifest.json",
+        root / "site" / "v1" / "manifest.json",
         root / "v1" / "manifest.json",
     ]
     path = next((p for p in candidates if p.is_file()), None)
@@ -153,31 +193,164 @@ def _signed_component(
         doc = json.loads(path.read_bytes())
     except (OSError, ValueError):
         return {"ok": False, "status": "invalid", "reason": "unreadable_manifest"}
-    freshness = doc.get("freshness") if isinstance(doc.get("freshness"), dict) else {}
-    expires = freshness.get("expires_at")
-    signed = freshness.get("signed_manifest") or doc.get("authority")
+    if not isinstance(doc, dict):
+        return {"ok": False, "status": "invalid", "reason": "unreadable_manifest"}
+    now_epoch = parse_ts(now).timestamp()
+    signed = False
+    verified: bool | None = None
+    expires = None
+    authority = None
+    generation = doc.get("generation")
+    as_of = doc.get("as_of")
+    signed_path = None
+    try:
+        if doc.get("schema") == "release-pointer":
+            signed = True
+            base = path.parent
+            manifest_path = _safe_under(base, doc.get("manifest_path", ""))
+            bundle_path = _safe_under(base, doc.get("bundle_path", ""))
+            if manifest_path is None or bundle_path is None:
+                raise ValueError("unsafe_pointer_path")
+            manifest_bytes = manifest_path.read_bytes()
+            bundle_bytes = bundle_path.read_bytes()
+            import hashlib
+
+            if hashlib.sha256(manifest_bytes).hexdigest() != doc.get("manifest_digest"):
+                return {"ok": False, "status": "invalid", "reason": "pointer_manifest_mismatch"}
+            if hashlib.sha256(bundle_bytes).hexdigest() != doc.get("bundle_digest"):
+                return {"ok": False, "status": "invalid", "reason": "pointer_bundle_mismatch"}
+            manifest_doc = json.loads(manifest_bytes)
+            expires = manifest_doc.get("expires_at") or doc.get("expires_at")
+            authority = manifest_doc.get("authority") or doc.get("authority")
+            generation = manifest_doc.get("generation", generation)
+            as_of = manifest_doc.get("issued_at") or as_of
+            signed_path = str(manifest_path.relative_to(root))
+            verified = _verify_bundle(verifier, manifest_bytes, bundle_bytes)
+        else:
+            freshness = doc.get("freshness") if isinstance(doc.get("freshness"), dict) else {}
+            expires = freshness.get("expires_at") or doc.get("expires_at")
+            as_of = freshness.get("as_of") or doc.get("as_of")
+            authority = doc.get("authority") or freshness.get("authority")
+            signed_ref = freshness.get("signed_manifest") or doc.get("authority")
+            if isinstance(signed_ref, str) and signed_ref:
+                signed = True
+                # Resolve a signed manifest relative to the site root or root.
+                bases = [path.parent.parent, path.parent, root]
+                manifest_path = None
+                for base in bases:
+                    candidate = _safe_under(base, signed_ref)
+                    if candidate is not None and candidate.is_file():
+                        manifest_path = candidate
+                        break
+                if manifest_path is None:
+                    return {"ok": False, "status": "invalid", "reason": "signed_manifest_missing"}
+                bundle_ref = (
+                    signed_ref[:-5] + ".sigstore.json"
+                    if signed_ref.endswith(".json")
+                    else signed_ref + ".sigstore.json"
+                )
+                bundle_path = None
+                for base in bases:
+                    candidate = _safe_under(base, bundle_ref)
+                    if candidate is not None and candidate.is_file():
+                        bundle_path = candidate
+                        break
+                if bundle_path is None:
+                    return {"ok": False, "status": "invalid", "reason": "signed_bundle_missing"}
+                manifest_bytes = manifest_path.read_bytes()
+                bundle_bytes = bundle_path.read_bytes()
+                try:
+                    manifest_doc = json.loads(manifest_bytes)
+                    if isinstance(manifest_doc, dict):
+                        expires = manifest_doc.get("expires_at") or expires
+                        authority = manifest_doc.get("authority") or authority
+                        generation = manifest_doc.get("generation", generation)
+                except ValueError:
+                    pass
+                signed_path = str(manifest_path.relative_to(root))
+                verified = _verify_bundle(verifier, manifest_bytes, bundle_bytes)
+            else:
+                verified = None
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "reason": "signed_generation_invalid",
+            "detail": type(exc).__name__,
+            "path": str(path.relative_to(root)),
+        }
     expired = False
     if expires:
         try:
-            expired = parse_ts(expires).timestamp() <= parse_ts(now).timestamp()
-        except ValueError:
+            expired = parse_ts(expires).timestamp() <= now_epoch
+        except (ValueError, TypeError):
             expired = True
-    ok = not expired and (bool(signed) or not require_signed)
+    if expired:
+        return {
+            "ok": False,
+            "status": "expired",
+            "reason": "signed_generation_expired",
+            "path": str(path.relative_to(root)),
+            "signed_manifest": signed_path,
+            "as_of": as_of,
+            "expires_at": expires,
+            "signed": signed,
+            "verified": verified,
+            "generation": generation,
+            "authority": authority,
+        }
+    if signed and verified is False:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "reason": "signature_invalid",
+            "path": str(path.relative_to(root)),
+            "signed_manifest": signed_path,
+            "as_of": as_of,
+            "expires_at": expires,
+            "signed": signed,
+            "verified": False,
+            "generation": generation,
+            "authority": authority,
+        }
+    if expected_authority and authority != expected_authority:
+        return {
+            "ok": False,
+            "status": "invalid",
+            "reason": "authority_mismatch",
+            "path": str(path.relative_to(root)),
+            "signed_manifest": signed_path,
+            "as_of": as_of,
+            "expires_at": expires,
+            "signed": signed,
+            "verified": verified,
+            "generation": generation,
+            "authority": authority,
+        }
+    if require_signed and not signed:
+        ok = False
+        status = "unsigned"
+        reason = "unsigned_generation"
+    elif signed and verified is None:
+        ok = False
+        status = "unverified"
+        reason = "signature_unverified"
+    else:
+        ok = True
+        status = "valid" if signed else "unsigned"
+        reason = None
     return {
         "ok": ok,
-        "status": "expired" if expired else "valid" if ok else "unsigned",
+        "status": status,
         "path": str(path.relative_to(root)),
-        "as_of": freshness.get("as_of") or doc.get("as_of"),
+        "signed_manifest": signed_path,
+        "as_of": as_of,
         "expires_at": expires,
-        "signed": bool(signed),
-        "generation": doc.get("generation"),
-        "reason": (
-            "signed_generation_expired"
-            if expired
-            else "unsigned_generation"
-            if require_signed and not signed
-            else None
-        ),
+        "signed": signed,
+        "verified": verified,
+        "generation": generation,
+        "authority": authority,
+        "reason": reason,
     }
 
 
@@ -216,6 +389,8 @@ def components(
     image_inspector: Any = None,
     alert_state: str | Path | dict[str, Any] | None = None,
     require_signed: bool = False,
+    verifier: Any = None,
+    expected_authority: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate liveness/readiness signals without mutating state."""
     now = now or utcnow()
@@ -231,7 +406,7 @@ def components(
         db_component = {"ok": False, "reason": type(exc).__name__}
         reasons.append("database_unavailable")
 
-    # Discovery progress per provider (provider keys optional).
+    # Discovery progress per provider, checkpoints and curated reconciliation.
     providers: dict[str, Any] = {}
     for row in conn.execute(
         "SELECT key,value FROM meta WHERE key LIKE 'provider_reconcile:%' "
@@ -239,14 +414,45 @@ def components(
     ):
         kind, _, provider = row["key"].partition(":")
         providers.setdefault(provider, {})[kind] = row["value"]
-    discovery_age = base["discovery_age_seconds"]
+    checkpoints: dict[str, Any] = {}
+    discovery_times = [t for t in (base["last_reconcile"], base["last_poll"]) if t]
+    try:
+        for row in conn.execute(
+            "SELECT provider,stream,cursor,complete_watermark,sweep_id,status,reason,"
+            "updated_at,last_modified FROM discovery_checkpoints"
+        ):
+            checkpoints.setdefault(row["provider"], {})[row["stream"]] = {
+                "cursor": row["cursor"],
+                "complete_watermark": row["complete_watermark"],
+                "sweep_id": row["sweep_id"],
+                "status": row["status"],
+                "reason": row["reason"],
+                "updated_at": row["updated_at"],
+                "last_modified": row["last_modified"],
+            }
+            if row["updated_at"]:
+                discovery_times.append(row["updated_at"])
+    except sqlite3.Error:
+        checkpoints = {}
+    curated_latest = None
+    try:
+        curated_latest = conn.execute(
+            "SELECT max(last_seen) FROM curated_members"
+        ).fetchone()[0]
+        if curated_latest:
+            discovery_times.append(curated_latest)
+    except sqlite3.Error:
+        curated_latest = None
+    discovery_age = _age(now, max(discovery_times)) if discovery_times else None
     discovery_ok = discovery_age is not None and discovery_age <= max_age
     discovery = {
         "ok": discovery_ok,
         "age_seconds": discovery_age,
         "last_reconcile": base["last_reconcile"],
         "last_poll": base["last_poll"],
+        "last_curated_reconcile": curated_latest,
         "providers": providers,
+        "checkpoints": checkpoints,
         "no_work": base["queued"] == 0,
         "reason": "discovery_stale" if not discovery_ok else None,
     }
@@ -334,7 +540,13 @@ def components(
         reasons.append("observations_stale")
 
     # Signed generation/freshness.
-    signed = _signed_component(root_path, now_iso, require_signed=require_signed)
+    signed = _signed_component(
+        root_path,
+        now_iso,
+        require_signed=require_signed,
+        verifier=verifier,
+        expected_authority=expected_authority,
+    )
     if signed["ok"] is False:
         reasons.append(signed.get("reason") or "signed_generation_invalid")
 
@@ -420,11 +632,27 @@ def components(
     }
 
 
+def env_verifier() -> Any:
+    key = os.environ.get("RB_RELEASE_PUBLIC_KEY")
+    if not key:
+        return None
+    from .release import CosignVerifier
+
+    try:
+        return CosignVerifier(key)
+    except (OSError, ValueError):
+        return None
+
+
 def components_from_path(
     db_path: str | Path,
     spec: str,
     **kwargs: Any,
 ) -> dict[str, Any]:
+    if kwargs.get("verifier") is None:
+        kwargs["verifier"] = env_verifier()
+    if kwargs.get("expected_authority") is None:
+        kwargs["expected_authority"] = os.environ.get("RB_RELEASE_AUTHORITY") or None
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
@@ -455,6 +683,8 @@ if __name__ == "__main__":
             max_age=a.max_age,
             goal_queue_age=a.goal_queue_age,
             require_signed=a.require_signed,
+            verifier=env_verifier(),
+            expected_authority=os.environ.get("RB_RELEASE_AUTHORITY") or None,
         )
         print(json.dumps(result, sort_keys=True))
     finally:

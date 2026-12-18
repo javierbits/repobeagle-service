@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-from .sources import HOSTS, identity, source
+from .sources import HOSTS, identity, revision, source
 from .worker import coverage_summary
 
 DISCLOSURE_SCHEMA_VERSION = 1
@@ -33,6 +33,7 @@ FORBIDDEN_KEYS = {
 }
 SECRET_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"hf_[A-Za-z0-9]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"sk-[A-Za-z0-9]{20,}"),
@@ -41,6 +42,14 @@ SECRET_PATTERNS = [
 ]
 ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
+EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+PATHISH_PATTERN = re.compile(
+    r"""[\\]|(?:^|[\s=:\[(\"'`])/{1,2}[^\s\"'`]+|"""
+    r"""(?:^|[\s=(\"'`])(?:file|path|https?|ftp):|"""
+    r"""(?:^|[\s=(\"'`])~/""",
+    re.IGNORECASE,
+)
 ALLOWED_FINDING_FIELDS = (
     "rule",
     "id",
@@ -54,6 +63,27 @@ ALLOWED_FINDING_FIELDS = (
     "category",
     "implications",
 )
+WEIGHT_METADATA_KEYS = {
+    "architecture",
+    "architectures",
+    "model_type",
+    "format",
+    "quantization",
+    "quantization_config",
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_layers",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "max_position_embeddings",
+    "torch_dtype",
+    "dtype",
+    "parameters",
+    "parameter_count",
+    "context_length",
+    "sliding_window",
+}
 LIMITATIONS = [
     "Static analysis can flag malicious code, sketchy serialization, hidden instructions and inconsistent metadata.",
     "It cannot establish that learned weights are free of poisoning.",
@@ -133,6 +163,20 @@ def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
     return text
 
 
+def coverage_token(value: Any) -> str | None:
+    """Allow only simple, non-secret check/tool identifiers in projected coverage."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", text):
+        return None
+    if EMAIL_PATTERN.search(text) or any(
+        pattern.search(text) for pattern in SECRET_PATTERNS
+    ):
+        return None
+    return text
+
+
 def _sanitize_finding(finding: Any) -> dict[str, Any]:
     if not isinstance(finding, dict):
         return {}
@@ -157,6 +201,98 @@ def _sanitize_finding(finding: Any) -> dict[str, Any]:
     return out
 
 
+def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
+    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+    weight = meta.get("weight") if isinstance(meta.get("weight"), dict) else {}
+
+    def scalar(value: Any) -> str | None:
+        if not isinstance(value, (str, int, float, bool)):
+            return None
+        text = sanitize_text(value)
+        if text is None:
+            return None
+        if (
+            EMAIL_PATTERN.search(text)
+            or "\\" in text
+            or "~" in text
+            or ("/" in text and not re.fullmatch(r"\d+/\d+", text))
+            or re.search(r"(?<![A-Za-z0-9_])(?:file|path|https?|ftp):", text, re.I)
+            or re.search(r"(?<![A-Za-z0-9_])[A-Za-z]:", text)
+        ):
+            return None
+        return text
+
+    def safe_metadata_scalar(value: Any) -> str | None:
+        if isinstance(value, bool):
+            return sanitize_text(value)
+        if isinstance(value, (int, float)):
+            return sanitize_text(value)
+        if isinstance(value, str) and SAFE_METADATA_VALUE.fullmatch(value.strip()):
+            return sanitize_text(value.strip())
+        return None
+
+    def metadata(value: Any) -> str | None:
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    return None
+                return metadata(parsed)
+            out: dict[str, str] = {}
+            for part in re.split(r"[\s,;]+", text):
+                if not part:
+                    continue
+                key, sep, item = part.partition("=")
+                if not sep or key not in WEIGHT_METADATA_KEYS:
+                    continue
+                clean = safe_metadata_scalar(item)
+                if clean is not None:
+                    out[key] = clean
+            return (
+                ", ".join(f"{key}={value}" for key, value in sorted(out.items()))
+                if out
+                else None
+            )
+        if isinstance(value, dict):
+            out = {}
+            for key in sorted(value):
+                if key not in WEIGHT_METADATA_KEYS:
+                    continue
+                clean = safe_metadata_scalar(value[key])
+                if clean is not None:
+                    out[str(key)] = clean
+            return (
+                json.dumps(out, sort_keys=True, separators=(",", ":"))
+                if out
+                else None
+            )
+        return None
+
+    def pick(*keys: str, allow_metadata: bool = False) -> str | None:
+        for source in (weight, meta):
+            for key in keys:
+                if key not in source:
+                    continue
+                value = source[key]
+                text = metadata(value) if allow_metadata else scalar(value)
+                if text is not None:
+                    return text
+        return None
+
+    return {
+        "format": pick("format", "model_format", "file_format"),
+        "size": pick("size", "total_size"),
+        "bytes_inspected": pick("bytes_inspected", "inspected_bytes"),
+        "parsed_metadata": pick("parsed_metadata", "metadata", allow_metadata=True),
+        "shard_completeness": pick("shard_completeness", "shards", "shard_complete"),
+        "loader_risk": pick("loader_risk", "loader"),
+        "template_risk": pick("template_risk", "template"),
+        "unsupported": pick("unsupported", "unsupported_portions"),
+    }
+
+
 def project_report(
     raw: bytes | str | dict[str, Any], *, raw_bytes: bytes | None = None
 ) -> dict[str, Any]:
@@ -171,8 +307,130 @@ def project_report(
         raise ValueError("missing report target")
     repo = source(target)
     host, owner, name = identity(repo)
+    commit = meta.get("commit")
+    if not isinstance(commit, str):
+        raise ValueError("missing report commit")
+    revision(commit)
+    for revision_field in ("scanned_sha", "ref", "resolved_revision"):
+        value = meta.get(revision_field)
+        if value is not None and value != commit:
+            raise ValueError("conflicting report revision")
+    artifact = meta.get("artifact_digest")
+    if artifact is not None and artifact != "git-sha1:" + commit:
+        raise ValueError("conflicting report artifact")
     decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
-    coverage = coverage_summary(meta, decision)
+    actions = {
+        value
+        for value in (doc.get("action"), decision.get("action"), meta.get("action"))
+        if isinstance(value, str) and value
+    }
+    if len(actions) > 1:
+        raise ValueError("conflicting report action")
+    outcomes = {
+        value
+        for value in (decision.get("outcome"), meta.get("outcome"))
+        if isinstance(value, str) and value
+    }
+    if len(outcomes) > 1:
+        raise ValueError("conflicting report outcome")
+    safety = meta.get("safety") if isinstance(meta.get("safety"), dict) else {}
+    safety_identity = (
+        safety.get("identity") if isinstance(safety.get("identity"), dict) else {}
+    )
+    if safety_identity.get("commit") not in (None, commit) or safety_identity.get(
+        "target"
+    ) not in (None, target):
+        raise ValueError("conflicting safety identity")
+    safety_request = (
+        safety.get("request") if isinstance(safety.get("request"), dict) else {}
+    )
+    if actions and safety_request.get("action") not in (None, next(iter(actions))):
+        raise ValueError("conflicting report action")
+    safety_decisions = (
+        safety.get("decisions") if isinstance(safety.get("decisions"), dict) else {}
+    )
+    expected_subject = "git-sha1:" + commit
+    outer_missing = decision.get("missing_checks")
+    if "missing_checks" in decision and not isinstance(outer_missing, list):
+        raise ValueError("unsafe coverage metadata")
+    merged_missing = list(outer_missing) if isinstance(outer_missing, list) else []
+    outer_required = decision.get("required_checks")
+    if "required_checks" in decision and not isinstance(outer_required, list):
+        raise ValueError("unsafe coverage metadata")
+    merged_required = (
+        list(outer_required) if isinstance(outer_required, list) else []
+    )
+    meta_required = meta.get("required_checks")
+    if isinstance(meta_required, list):
+        for item in meta_required:
+            if isinstance(item, str) and coverage_token(item) is None:
+                raise ValueError("unsafe coverage metadata")
+    meta_tools = meta.get("tools")
+    if isinstance(meta_tools, dict):
+        for tool_name in meta_tools:
+            if not isinstance(tool_name, str) or coverage_token(tool_name) is None:
+                raise ValueError("unsafe coverage metadata")
+    safety_required_present = False
+    for decision_action, safety_decision in safety_decisions.items():
+        if not isinstance(safety_decision, dict):
+            continue
+        if safety_decision.get("action") not in (None, decision_action):
+            raise ValueError("conflicting safety decision")
+        if outcomes and safety_decision.get("outcome") not in (
+            None,
+            next(iter(outcomes)),
+        ):
+            raise ValueError("conflicting safety decision")
+        if safety_decision.get("subject_digest") not in (None, expected_subject):
+            raise ValueError("conflicting safety decision")
+        if "missing_checks" in safety_decision:
+            safety_missing = safety_decision.get("missing_checks")
+            if not isinstance(safety_missing, list) or not all(
+                isinstance(item, str) for item in safety_missing
+            ):
+                raise ValueError("conflicting safety decision")
+            if isinstance(outer_missing, list) and safety_missing != outer_missing:
+                raise ValueError("conflicting safety decision")
+            if outcomes and next(iter(outcomes)) == "ALLOW" and safety_missing:
+                raise ValueError("conflicting safety decision")
+            merged_missing.extend(safety_missing)
+        if "required_checks" in safety_decision:
+            safety_required = safety_decision.get("required_checks")
+            if not isinstance(safety_required, list) or not all(
+                isinstance(item, str) for item in safety_required
+            ):
+                raise ValueError("conflicting safety decision")
+            safety_required_present = True
+            merged_required.extend(safety_required)
+        risk_value = safety_decision.get("risk")
+        if risk_value is not None and risk_value != (
+            doc.get("risk") or doc.get("verdict")
+        ):
+            raise ValueError("conflicting safety decision")
+    clean_missing: list[str] = []
+    for item in merged_missing:
+        clean = coverage_token(item)
+        if clean is None:
+            raise ValueError("unsafe coverage metadata")
+        clean_missing.append(clean)
+    clean_required: list[str] = []
+    for item in merged_required:
+        clean = coverage_token(item)
+        if clean is None:
+            raise ValueError("unsafe coverage metadata")
+        clean_required.append(clean)
+    if (
+        safety_required_present
+        and outer_required is not None
+        and not isinstance(outer_required, list)
+    ):
+        raise ValueError("conflicting safety decision")
+    effective_decision = dict(decision)
+    if merged_missing or safety_required_present:
+        effective_decision["missing_checks"] = sorted(set(clean_missing))
+    if safety_required_present or isinstance(outer_required, list):
+        effective_decision["required_checks"] = sorted(set(clean_required))
+    coverage = coverage_summary(meta, effective_decision)
     findings = doc.get("findings")
     public_findings = []
     if isinstance(findings, list):
@@ -187,8 +445,8 @@ def project_report(
                 continue
             if isinstance(key, str) and re.fullmatch(r"[a-z_]{1,32}", key):
                 counts[key] = value
-    action = doc.get("action") or decision.get("action") or meta.get("action")
-    outcome = decision.get("outcome") or meta.get("outcome")
+    action = next(iter(actions)) if actions else None
+    outcome = next(iter(outcomes)) if outcomes else None
     risk = doc.get("risk") or doc.get("verdict")
     return {
         "schema": PUBLIC_SCHEMA,
@@ -216,10 +474,23 @@ def project_report(
             "tool_states": coverage["tool_states"],
             "missing_tools": coverage["missing_tools"],
             "missing_checks": coverage["missing_checks"],
+            "required_checks": coverage["required_checks"],
             "required_missing": coverage["required_missing"],
             "report_complete": coverage["report_complete"],
             "public_allow_eligible": coverage["public_allow_eligible"],
         },
+        "spec": {
+            "ruleset": sanitize_text(meta.get("ruleset")),
+            "ruleset_version": sanitize_text(meta.get("ruleset_version")),
+            "profile": sanitize_text(meta.get("profile")),
+            "scanner_version": sanitize_text(
+                doc.get("version")
+                or meta.get("scanner_version")
+                or meta.get("version")
+            ),
+            "schema_version": sanitize_text(doc.get("schema_version")),
+        },
+        "weight": weight_summary(doc),
         "limitations": LIMITATIONS,
     }
 

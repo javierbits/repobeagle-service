@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import time
 from collections import Counter
@@ -11,11 +12,14 @@ from typing import Any
 
 from . import admission, curated, discovery, modes as mode_flags
 from .db import State
+from .health import components as health_components
+from .health import env_verifier as health_env_verifier
 from .health import measure
-from .providers import HuggingFaceAdapter, adapter_for
+from .providers import Budget, HuggingFaceAdapter, adapter_for
 from .providers.base import RepoRef
 from .publish import Publisher
 from .scheduler import spec_id
+from .sources import revision
 
 
 def role_discovery(
@@ -61,6 +65,9 @@ def role_discovery(
 def role_admission(
     state: State,
     *,
+    spec: str | None = None,
+    action: str | None = None,
+    resolver=None,
     config: admission.AdmissionConfig | None = None,
     modes: dict[str, bool] | None = None,
     now: float | None = None,
@@ -71,19 +78,131 @@ def role_admission(
     if dry_run is None:
         dry_run = modes["admission_dry_run"] or not modes["admission_enabled"]
     now = now if now is not None else time.time()
+    spec = spec or state.spec
+    if not action:
+        raise ValueError("admission requires a configured action")
     counts: Counter[str] = Counter()
     enqueued = 0
-    events = discovery.candidates_to_events(state, limit=limit)
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    events = discovery.candidates_to_events(
+        state,
+        limit=limit,
+        spec=spec,
+        action=action,
+        now=now_iso,
+    )
+    withdrawn_errors = {
+        "inaccessible",
+        "gated",
+        "private",
+        "disabled",
+        "not_found",
+        "withdrawn",
+    }
     for event in events:
-        decision = admission.admit(
-            state, event, config, now=now, dry_run=dry_run
-        )
+        before = None
+        expected = 0
+        expected_visibility = None
+        expected_absent = False
+        if resolver is not None:
+            if not dry_run:
+                before = state.repository(event["repo"])
+                expected = (
+                    int(before["head_generation"] or 0) if before is not None else 0
+                )
+                expected_visibility = before["visibility"] if before is not None else None
+                expected_absent = before is None
+            try:
+                info = resolver(event["repo"])
+            except Exception:
+                info = {"error": "lookup_failed"}
+            if isinstance(info, str):
+                info = {"sha": info}
+            if not isinstance(info, dict):
+                info = {"error": "invalid_lookup"}
+            error = info.get("error")
+            sha = info.get("sha")
+            if error or not sha:
+                if isinstance(error, str) and error in withdrawn_errors:
+                    visibility = (
+                        error
+                        if error in ("private", "gated", "disabled")
+                        else "unavailable"
+                    )
+                    if not dry_run:
+                        applied = state.set_visibility(
+                            event["repo"],
+                            visibility,
+                            source="admission",
+                            observed_at=now_iso,
+                            expected_generation=expected,
+                            expected_visibility=expected_visibility,
+                            expected_absent=expected_absent,
+                        )
+                        if not applied:
+                            event["resolution_conflict"] = True
+                            event["authoritative"] = True
+                    if not event.get("resolution_conflict"):
+                        event["visibility"] = visibility
+                        event["authoritative"] = True
+                else:
+                    # Transient lookup failure: retry later, do not consume.
+                    event["lookup_failed"] = True
+                    event["authoritative"] = True
+            else:
+                try:
+                    sha = revision(str(sha))
+                except ValueError:
+                    event["lookup_failed"] = True
+                    event["authoritative"] = True
+                else:
+                    visibility = str(info.get("visibility") or "public")
+                    if not dry_run:
+                        # Authoritative resolution advances provenance and
+                        # revokes prior-head approvals before admission. The
+                        # expected generation/visibility fences a slow resolver
+                        # against concurrent head or visibility changes.
+                        observed = state.record_observation(
+                            event["repo"],
+                            sha,
+                            source="admission",
+                            observed_at=now_iso,
+                            visibility=visibility,
+                            expected_generation=expected,
+                            expected_visibility=expected_visibility,
+                            expected_absent=expected_absent,
+                        )
+                        if not observed.get("applied", True):
+                            event["resolution_conflict"] = True
+                            event["authoritative"] = True
+                    event["sha"] = sha
+                    event["visibility"] = visibility
+                    event["authoritative"] = True
+        else:
+            # Recent listings are not authoritative heads until resolved.
+            event["authoritative"] = bool(event.get("curated"))
+        decision = admission.admit(state, event, config, now=now, dry_run=dry_run)
         counts[decision["decision"]] += 1
         if decision.get("enqueued"):
             enqueued += 1
         candidate_id = event.get("candidate_id")
         if not dry_run and candidate_id:
-            state.mark_candidate_state(candidate_id, "processed")
+            if decision["decision"] == "defer":
+                state.mark_candidate_state(
+                    candidate_id, "deferred", deferred_until=decision["earliest_eligible"]
+                )
+            elif decision["decision"] == "hold" and decision["reason"] in (
+                "authoritative_head_required",
+                "authoritative_lookup_failed",
+                "authoritative_resolution_conflict",
+            ):
+                until = time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ",
+                    time.gmtime(now + (config or admission.AdmissionConfig()).defer_seconds),
+                )
+                state.mark_candidate_state(candidate_id, "deferred", deferred_until=until)
+            else:
+                state.mark_candidate_state(candidate_id, "processed")
     return {
         "processed": len(events),
         "dry_run": dry_run,
@@ -146,8 +265,165 @@ def role_health(
     spec: str,
     max_age: int,
     now: str | None = None,
+    root: str | Path | None = None,
+    observer_db: str | Path | None = None,
+    image: str | None = None,
+    require_signed: bool = False,
+    verifier: Any = None,
+    expected_authority: str | None = None,
+    metrics_db: str | Path | None = None,
+    alert_db: str | Path | None = None,
+    alert_state: str | Path | None = None,
+    alert_config: Any = None,
+    goal_queue_age: int = 900,
+    disk_reserve_gib: int = 32,
 ) -> dict[str, Any]:
-    return measure(state.conn, spec, max_age, now)
+    """Run component checks, record metrics/alerts and refresh the heartbeat."""
+    from datetime import datetime, UTC
+    import sqlite3
+    from . import alerts as alerts_mod, metrics as metrics_mod
+    from .publish import atomic, encode
+
+    started = time.time()
+    now_iso = now or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    root_path = Path(root).resolve() if root is not None else None
+    if verifier is None:
+        verifier = health_env_verifier()
+    if expected_authority is None:
+        expected_authority = __import__("os").environ.get("RB_RELEASE_AUTHORITY") or None
+    status = health_components(
+        state.conn,
+        spec,
+        root=root_path,
+        observer_db=observer_db,
+        now=now_iso,
+        max_age=max_age,
+        goal_queue_age=goal_queue_age,
+        disk_reserve_gib=disk_reserve_gib,
+        image=image,
+        alert_state=alert_state,
+        require_signed=require_signed,
+        verifier=verifier,
+        expected_authority=expected_authority,
+    )
+    now_epoch = time.mktime(time.strptime(now_iso, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+    try:
+        from .db import parse_ts
+
+        now_epoch = parse_ts(now_iso).timestamp()
+    except Exception:
+        pass
+    found = alerts_mod.evaluate_alerts(status, alert_config, now=now_epoch)
+    alert_summary = None
+    if alert_db is not None:
+        manager = alerts_mod.AlertManager(
+            alert_db,
+            state_path=alert_state
+            if isinstance(alert_state, (str, Path))
+            else (root_path / "alerts.json" if root_path is not None else None),
+        )
+        try:
+            alert_summary = manager.process(
+                found, now=now_epoch, config=alert_config, sink=None
+            )
+        finally:
+            manager.close()
+        status["components"]["alerts"] = {
+            "ok": alert_summary.get("delivery_failures", 0) == 0,
+            "status": "active" if alert_summary.get("sink_enabled") else "disabled",
+            "active_alerts": len(alert_summary.get("active", [])),
+            "promote_blocked": alert_summary.get("promote_blocked"),
+            "delivery_failures": alert_summary.get("delivery_failures"),
+            "updated": now_iso,
+        }
+        if alert_summary.get("delivery_failures", 0):
+            status["reasons"] = sorted(
+                set(status.get("reasons", [])) | {"alert_delivery_failed"}
+            )
+        else:
+            status["reasons"] = [
+                reason
+                for reason in status.get("reasons", [])
+                if reason
+                not in ("alert_delivery_failed", "delivery_failed", "alert_state_unreadable")
+            ]
+        components_ok = all(
+            not (isinstance(component, dict) and component.get("ok") is False)
+            for component in status.get("components", {}).values()
+        )
+        status["ok"] = bool(components_ok and not status["reasons"])
+        status["ready"] = status["ok"]
+    status["active_alerts"] = len(found)
+    if alert_summary is not None:
+        status["alert_summary"] = alert_summary
+    if metrics_db is not None:
+        conn = sqlite3.connect(str(metrics_db))
+        try:
+            metrics_mod.record_pass(
+                conn,
+                {
+                    "role": "health",
+                    "started_at": now_iso,
+                    "ended_at": now_iso,
+                    "wall_seconds": max(0.0, time.time() - started),
+                    "failure_class": None if status.get("ok") else "unhealthy",
+                    "notes": {
+                        "reasons": status.get("reasons", []),
+                        "alerts": len(found),
+                    },
+                },
+            )
+        finally:
+            conn.close()
+    if root_path is not None:
+        heartbeat_doc = {
+            "ok": bool(status.get("ok")),
+            "live": True,
+            "reasons": status.get("reasons", []),
+            "spec": spec,
+            "updated": now_epoch,
+            "components": status.get("components", {}),
+        }
+        atomic(root_path / "heartbeat.json", encode(heartbeat_doc))
+    return status
+
+
+def provider_resolver(repo: str) -> dict[str, Any]:
+    """Resolve an authoritative provider head with one bounded request."""
+    ref = RepoRef.from_key(repo)
+    adapter = adapter_for(ref)
+    budget = Budget(max_pages=1, max_requests=1, max_total_bytes=2 * 1024 * 1024, deadline_seconds=10)
+    try:
+        result = adapter.resolve_head(ref, budget)
+    except Exception:
+        return {"error": "lookup_failed"}
+    if not result.ok:
+        return {
+            "error": result.error_class or "lookup_failed",
+            "visibility": result.visibility,
+        }
+    return {"sha": result.sha, "visibility": result.visibility}
+
+
+def _spec_action(spec_path: Path) -> str | None:
+    if not spec_path.is_file():
+        return None
+    try:
+        doc = json.loads(spec_path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if isinstance(doc.get("action"), str) and doc["action"]:
+        return doc["action"]
+    args = doc.get("args")
+    if isinstance(args, list):
+        for index, item in enumerate(args):
+            if item == "--action" and index + 1 < len(args):
+                return str(args[index + 1])
+            if isinstance(item, str) and item.startswith("--action="):
+                return item.split("=", 1)[1]
+    return None
 
 
 def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None, **kwargs):
@@ -156,15 +432,34 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
     db_path = root / "state.sqlite3"
     spec_path = root / "spec.json"
     spec_id_value = spec_id(spec_path) if spec_path.is_file() else "legacy"
-    state = State(db_path, spec_id_value)
+    # All roles share a writer fence with backup/upgrade (exclusive writer.lock).
+    lock_handle = open(root / "writer.lock", "a+")
     try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_handle.close()
+        raise RuntimeError("writer lock is held; maintenance in progress") from exc
+    state = None
+    try:
+        state = State(db_path, spec_id_value)
         if role == "discovery":
             adapter = kwargs.pop("adapter", None)
             if adapter is None:
                 adapter = HuggingFaceAdapter()
             return role_discovery(state, adapter=adapter, **kwargs)
         if role == "admission":
-            return role_admission(state, modes=modes, **kwargs)
+            action = kwargs.pop("action", None) or __import__("os").environ.get(
+                "RB_ADMISSION_ACTION"
+            ) or _spec_action(spec_path)
+            resolver = kwargs.pop("resolver", None) or provider_resolver
+            return role_admission(
+                state,
+                spec=kwargs.pop("spec", None) or spec_id_value,
+                action=action,
+                resolver=resolver,
+                modes=modes,
+                **kwargs,
+            )
         if role == "worker":
             spec_doc = (
                 json.loads(spec_path.read_bytes()) if spec_path.is_file() else None
@@ -185,15 +480,37 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 **kwargs,
             )
         if role == "health":
+            spec_doc = (
+                json.loads(spec_path.read_bytes()) if spec_path.is_file() else {}
+            )
+            image = spec_doc.get("image") if isinstance(spec_doc, dict) else None
             return role_health(
                 state,
                 spec=spec_id_value,
                 max_age=int(kwargs.pop("max_age", 1500)),
+                root=kwargs.pop("root", root),
+                observer_db=kwargs.pop(
+                    "observer_db",
+                    __import__("os").environ.get("RB_OBSERVER_DB"),
+                ),
+                image=kwargs.pop("image", image),
+                require_signed=kwargs.pop(
+                    "require_signed",
+                    __import__("os").environ.get("RB_REQUIRE_SIGNED") == "1",
+                ),
+                metrics_db=kwargs.pop("metrics_db", root / "metrics.sqlite3"),
+                alert_db=kwargs.pop("alert_db", root / "alerts.sqlite3"),
+                alert_state=kwargs.pop("alert_state", root / "alerts.json"),
                 **kwargs,
             )
         raise ValueError("unknown role")
     finally:
-        state.close()
+        if state is not None:
+            state.close()
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -206,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-age", type=int, default=1500)
     parser.add_argument("--curated-folder", type=Path)
     parser.add_argument("--curated-commit")
+    parser.add_argument("--action")
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
@@ -217,6 +535,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.role == "admission":
         kwargs["limit"] = args.limit or 100
+        if args.action:
+            kwargs["action"] = args.action
     elif args.role == "worker":
         kwargs["limit"] = args.limit or 1
     elif args.role == "staging":

@@ -1,0 +1,563 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from rb_service import disclosure, release, shadow
+from rb_service.db import State
+from rb_service.origin import LocalOrigin
+from rb_service.publish import Publisher
+from rb_service.release import ReleaseError, publish_release
+from rb_service.sources import legacy, target
+
+REPO = "owner/model"
+A = "a" * 40
+B = "b" * 40
+TS = "2026-12-17T10:00:00Z"
+NOW = 1797501900.0
+
+
+def report(
+    repo=REPO,
+    sha=A,
+    *,
+    risk="YELLOW",
+    outcome="REVIEW",
+    complete=True,
+    tools=None,
+    enforced=True,
+    findings=None,
+    version="9.9.9",
+):
+    decision = (
+        {
+            "schema": "decision",
+            "schema_version": 1,
+            "risk": risk,
+            "action": "download",
+            "enforcement": "enforced",
+            "outcome": outcome,
+            "missing_checks": [],
+        }
+        if enforced
+        else {}
+    )
+    doc = {
+        "schema": "report",
+        "schema_version": 2,
+        "version": version,
+        "verdict": risk,
+        "risk": risk,
+        "findings": findings or [],
+        "counts": {"medium": 1},
+        "meta": {
+            "target": target(repo),
+            "commit": sha,
+            "scanned_at": TS,
+            "complete": complete,
+            "ruleset": "r1",
+            "ruleset_version": "1.0.0",
+            "profile": "balanced",
+            "pii_redacted": True,
+            "tools": tools if tools is not None else {"agent": {"ok": True}},
+        },
+    }
+    if enforced:
+        doc.update(action="download", decision=decision, meta={**doc["meta"], "action": "download", "outcome": outcome})
+    return doc
+
+
+def write_report(site: Path, rel: str, doc: dict, *, bundle=True):
+    path = site / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(doc).encode())
+    if bundle:
+        bundle_path = site / (rel[:-5] + ".sigstore.json")
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(b"bundle")
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.baseline = self.root / "baseline"
+        self.candidate = self.root / "candidate"
+        self.baseline.mkdir()
+        self.candidate.mkdir()
+        (self.baseline / "index.html").write_text(
+            '<a href="results/owner/model@' + A + '.json">r</a>'
+        )
+        # Matched, comparable, advisory vs enforced only.
+        write_report(self.baseline, f"results/owner/model@{A}.json", report(enforced=False))
+        write_report(self.candidate, f"evidence/owner/model/{A}/base.json", report(enforced=True))
+        # Outcome difference.
+        write_report(self.baseline, f"results/owner/out@{B}.json", report(repo="owner/out", sha=B, risk="GREEN", outcome=None, enforced=False))
+        write_report(self.candidate, f"evidence/owner/out/{B}/out.json", report(repo="owner/out", sha=B, risk="RED", outcome="BLOCK"))
+        # Coverage delta only.
+        write_report(self.baseline, f"results/owner/cov@{A}.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}}))
+        write_report(self.candidate, f"evidence/owner/cov/{A}/cov.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}, "osv": {"ok": False}}))
+        # Incomplete favorable authorization.
+        write_report(self.baseline, f"results/owner/allow@{A}.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW"))
+        write_report(self.candidate, f"evidence/owner/allow/{A}/allow.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW", complete=False))
+        # Unresolved disclosure (seeded secret).
+        secret = "token ghp_" + "a" * 24
+        write_report(self.baseline, f"results/owner/secret@{A}.json", report(repo="owner/secret", sha=A))
+        write_report(
+            self.candidate,
+            f"evidence/owner/secret/{A}/secret.json",
+            report(repo="owner/secret", sha=A, findings=[{"rule": "r", "severity": "high", "message": secret}]),
+        )
+        # Missing signature.
+        write_report(self.baseline, f"results/owner/sig@{A}.json", report(repo="owner/sig", sha=A), bundle=True)
+        write_report(self.candidate, f"evidence/owner/sig/{A}/sig.json", report(repo="owner/sig", sha=A), bundle=False)
+        # Missing in candidate.
+        write_report(self.baseline, f"results/owner/missing@{A}.json", report(repo="owner/missing", sha=A))
+        # Extra in candidate.
+        write_report(self.candidate, f"evidence/owner/extra/{A}/extra.json", report(repo="owner/extra", sha=A))
+        # Unmatched revisions for one repo.
+        write_report(self.baseline, f"results/owner/moved@{A}.json", report(repo="owner/moved", sha=A))
+        write_report(self.candidate, f"evidence/owner/moved/{B}/moved.json", report(repo="owner/moved", sha=B))
+        # Broken link in candidate page.
+        broken = self.candidate / "repo" / "broken.html"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text('<a href="/missing-file.json">broken</a>')
+
+    def test_compare_discrepancies_resolutions_and_markdown(self):
+        result = shadow.compare_generations(self.baseline, self.candidate)
+        self.assertEqual(result["schema"], "shadow-reconciliation")
+        self.assertGreater(result["summary"]["matched"], 5)
+        self.assertGreater(result["summary"]["advisory_vs_enforced"], 0)
+        self.assertGreater(result["summary"]["coverage_deltas"], 0)
+        self.assertEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertEqual(result["summary"]["unresolved_disclosures"], 1)
+        self.assertEqual(result["summary"]["signature_failures"], 1)
+        self.assertEqual(result["summary"]["broken_links"], 1)
+        kinds = {d["kind"] for d in result["discrepancies"]}
+        for kind in (
+            "outcome_difference",
+            "incomplete_favorable_authorization",
+            "unresolved_disclosure",
+            "missing_signature",
+            "missing_in_candidate",
+            "extra_in_candidate",
+            "broken_link",
+        ):
+            self.assertIn(kind, kinds)
+        for d in result["discrepancies"]:
+            self.assertIn("owner", d)
+            self.assertIn("resolution", d)
+            self.assertEqual(d["status"], "open")
+        self.assertTrue(any(u["repository"] == "owner/moved" for u in result["unmatched_revisions"]))
+        # Resolve all discrepancies by id; open count drops to zero.
+        resolutions = {
+            d["id"]: {"owner": "operator", "resolution": "reviewed", "status": "resolved"}
+            for d in result["discrepancies"]
+        }
+        resolved = shadow.compare_generations(
+            self.baseline, self.candidate, resolutions=resolutions
+        )
+        self.assertEqual(resolved["summary"]["open_discrepancies"], 0)
+        markdown = shadow.to_markdown(result)
+        self.assertIn("# Shadow comparison", markdown)
+        self.assertIn("Color/outcome totals are not proof of equivalence", markdown)
+        self.assertIn("unassigned", markdown)
+
+    def test_go_no_go_gates(self):
+        result = shadow.compare_generations(self.baseline, self.candidate)
+        gates = shadow.go_no_go(result)
+        self.assertFalse(gates["ready"])
+        self.assertIn("zero_unexplained_differences", gates["blockers"])
+        self.assertIn("historical_accounted", gates["blockers"])
+        # Even with discrepancies resolved, incomplete favorable/disclosure counts
+        # are summary facts, so build a clean report for the pass path.
+        clean = {
+            "summary": {
+                "baseline_reports": 1,
+                "candidate_reports": 1,
+                "matched": 1,
+                "parse_errors": 0,
+                "broken_links": 0,
+                "signature_failures": 0,
+                "open_discrepancies": 0,
+                "incomplete_favorable": 0,
+                "unresolved_disclosures": 0,
+                "expired_evidence": 0,
+            }
+        }
+        evidence = self._all_evidence()
+        ready = shadow.go_no_go(clean, evidence)
+        self.assertTrue(ready["ready"], ready["blockers"])
+        self.assertEqual(ready["blockers"], [])
+        for key in evidence:
+            with self.subTest(key=key):
+                missing = evidence.copy()
+                del missing[key]
+                self.assertFalse(shadow.go_no_go(clean, missing)["ready"])
+                self.assertFalse(shadow.go_no_go(clean, {**evidence, key: "true"})["ready"])
+        partial = dict(evidence, verifier_released=False)
+        blocked = shadow.go_no_go(clean, partial)
+        self.assertFalse(blocked["ready"])
+        self.assertIn("verifier_released", blocked["blockers"])
+        # Unknown evidence is a blocker, not a pass.
+        unknown = shadow.go_no_go(clean, {})
+        self.assertFalse(unknown["ready"])
+        self.assertTrue(all(item["passed"] is None for item in unknown["checklist"] if item["id"] != "zero_unexplained_differences"))
+        self.assertTrue(all(entry[1].startswith("tests.") for entry in shadow.REHEARSAL_MATRIX))
+        # Missing summary/inputs cannot satisfy gates.
+        blocked_empty = shadow.go_no_go({}, evidence)
+        self.assertFalse(blocked_empty["ready"])
+        self.assertIn("zero_unexplained_differences", blocked_empty["blockers"])
+        self.assertIn("historical_accounted", blocked_empty["blockers"])
+        # Missing site directories and malformed reports are surfaced.
+        missing_dir = self.root / "missing-site"
+        with self.assertRaisesRegex(ValueError, "missing site directory"):
+            shadow.compare_generations(self.baseline, missing_dir)
+        malformed = self.root / "malformed"
+        (malformed / "results").mkdir(parents=True)
+        (malformed / "results" / "bad.json").write_text("{not json")
+        result = shadow.compare_generations(self.baseline, malformed)
+        self.assertGreaterEqual(result["summary"]["parse_errors"], 1)
+        self.assertIn("invalid_report", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, evidence)["ready"])
+
+    def test_public_assessment_evidence_is_accepted(self):
+        site = self.root / "public"
+        doc = disclosure.project_report(report())
+        path = site / "evidence" / "owner" / "model" / A / "public.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps(doc).encode())
+        (path.with_name("public.sigstore.json")).write_bytes(b"bundle")
+        reports, errors = shadow.load_reports_checked(site)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(reports), 1)
+        loaded = reports[0]
+        self.assertEqual(loaded["repository"], REPO)
+        self.assertEqual(loaded["sha"], A)
+        self.assertEqual(loaded["outcome"], "REVIEW")
+        self.assertTrue(loaded["complete"])
+        self.assertTrue(loaded["pii_redacted"])
+
+    def test_missing_tool_inventory_blocks_favorable_authorization(self):
+        baseline = self.root / "tools-base"
+        candidate = self.root / "tools-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}}),
+        )
+        write_report(
+            candidate,
+            f"evidence/owner/model/{A}/cand.json",
+            report(outcome="ALLOW", risk="GREEN", tools={}),
+        )
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertIn("incomplete_favorable_authorization", {d["kind"] for d in result["discrepancies"]})
+
+    def test_zero_matched_and_status_only_resolution_cannot_pass(self):
+        baseline = self.root / "zero-base"
+        candidate = self.root / "zero-cand"
+        write_report(baseline, f"results/owner/one@{A}.json", report(repo="owner/one", sha=A))
+        write_report(
+            candidate,
+            f"evidence/owner/two/{B}/two.json",
+            report(repo="owner/two", sha=B, outcome="ALLOW", risk="GREEN", complete=False),
+            bundle=False,
+        )
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertEqual(result["summary"]["matched"], 0)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
+        evidence = self._all_evidence()
+        status_only = {
+            d["id"]: {"status": "resolved"} for d in result["discrepancies"]
+        }
+        resolved = shadow.compare_generations(
+            baseline, candidate, resolutions=status_only
+        )
+        self.assertEqual(resolved["summary"]["open_discrepancies"], result["summary"]["discrepancies"])
+        gates = shadow.go_no_go(resolved, evidence)
+        self.assertFalse(gates["ready"])
+        self.assertIn("zero_unexplained_differences", gates["blockers"])
+
+    def _all_evidence(self):
+        return {
+            "historical_accounted": True,
+            "urls_preserved": True,
+            "verifier_released": True,
+            "trust_migration_tested": True,
+            "isolation_demonstrated": True,
+            "throughput_demonstrated": True,
+            "freshness_approved": True,
+            "signed_publication_tested": True,
+            "rollback_drills_passed": True,
+            "restore_drills_passed": True,
+            "operations_owner_agreed": True,
+            "monitoring_agreed": True,
+            "hosting_limits_agreed": True,
+            "retention_agreed": True,
+            "budget_agreed": True,
+            "domain_tls_checked": True,
+            "docs_updated": True,
+            "previous_generation_retained": True,
+            "approval_recorded": True,
+            "signatures_verified": True,
+            "shadow_refresh_completed": True,
+            "backlog_recovered": True,
+            "incident_contact_agreed": True,
+            "alerts_tested": True,
+            "change_window_recorded": True,
+        }
+
+    def test_public_assessment_inventory_bypass_is_rejected(self):
+        site = self.root / "public-bypass"
+        doc = disclosure.project_report(report(outcome="ALLOW", risk="GREEN"))
+        doc["coverage"].pop("tool_states", None)
+        doc["coverage"]["public_allow_eligible"] = False
+        doc["coverage"]["missing_tools"] = []
+        doc["coverage"]["missing_checks"] = []
+        doc["coverage"]["required_missing"] = []
+        path = site / "evidence" / "owner" / "model" / A / "public.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps(doc).encode())
+        (path.with_name("public.sigstore.json")).write_bytes(b"bundle")
+        _, errors = shadow.load_reports_checked(site)
+        self.assertIn("invalid_public_coverage", {e["reason"] for e in errors})
+
+    def test_duplicate_candidate_safety_is_checked(self):
+        baseline = self.root / "dup-base"
+        candidate = self.root / "dup-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW"),
+        )
+        older = report(outcome="ALLOW", risk="GREEN", complete=False)
+        older["meta"]["scanned_at"] = "2026-12-17T09:00:00Z"
+        write_report(
+            candidate,
+            f"evidence/owner/model/{A}/older.json",
+            older,
+            bundle=False,
+        )
+        newer = report(outcome="REVIEW", risk="YELLOW")
+        newer["meta"]["scanned_at"] = "2026-12-17T10:00:00Z"
+        write_report(candidate, f"evidence/owner/model/{A}/newer.json", newer)
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_nonfinite_expiry_blocks_shadow(self):
+        for value in (float("inf"), float("nan"), 10**400):
+            with self.subTest(value=value):
+                doc = report(outcome="ALLOW", risk="GREEN")
+                doc["meta"]["expiry"] = value
+                write_report(self.candidate, "evidence/invalid.json", doc)
+                result = shadow.compare_generations(self.baseline, self.candidate, now=TS)
+                self.assertGreater(result["summary"]["expired_evidence"], 0)
+
+    def test_expiry_and_coverage_regressions_do_not_fail_open(self):
+        baseline = self.root / "reg-base"
+        candidate = self.root / "reg-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW", tools={"agent": {"ok": True}}),
+        )
+        expired = report(outcome="ALLOW", risk="GREEN")
+        expired["meta"]["expiry"] = "2020-01-01T00:00:00Z"
+        write_report(candidate, f"evidence/owner/model/{A}/expired.json", expired)
+        result = shadow.compare_generations(baseline, candidate, now=TS)
+        self.assertGreaterEqual(result["summary"]["expired_evidence"], 1)
+        self.assertIn("expired_evidence", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        # Coverage regression on a matched REVIEW is a discrepancy, not a pass.
+        base2 = self.root / "cov-base"
+        cand2 = self.root / "cov-cand"
+        write_report(
+            base2,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW", tools={"agent": {"ok": True}}),
+        )
+        write_report(
+            cand2,
+            f"evidence/owner/model/{A}/reg.json",
+            report(
+                outcome="REVIEW",
+                risk="YELLOW",
+                tools={"agent": {"ok": True}, "osv": {"ok": False}},
+            ),
+        )
+        cov = shadow.compare_generations(base2, cand2)
+        self.assertGreaterEqual(cov["summary"]["coverage_deltas"], 1)
+        self.assertIn("coverage_difference", {d["kind"] for d in cov["discrepancies"]})
+        self.assertGreaterEqual(cov["summary"]["open_discrepancies"], 1)
+        self.assertFalse(shadow.go_no_go(cov, self._all_evidence())["ready"])
+
+    def test_public_spec_differences_and_required_tool_omission(self):
+        base_site = self.root / "pub-spec-base"
+        cand_site = self.root / "pub-spec-cand"
+        base_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}, "osv": {"ok": True}})
+        base_doc["meta"]["ruleset"] = "r1"
+        base_doc["meta"]["required_checks"] = ["osv"]
+        cand_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}})
+        cand_doc["meta"]["ruleset"] = "r2"
+        cand_doc["meta"]["required_checks"] = ["osv"]
+        for site, doc, name in (
+            (base_site, disclosure.project_report(base_doc), "base"),
+            (cand_site, disclosure.project_report(cand_doc), "cand"),
+        ):
+            path = site / "evidence" / "owner" / "model" / A / f"{name}.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(json.dumps(doc).encode())
+            (path.with_name(f"{name}.sigstore.json")).write_bytes(b"bundle")
+        result = shadow.compare_generations(base_site, cand_site)
+        self.assertGreaterEqual(result["summary"]["different_specs"], 1)
+        self.assertIn("spec_difference", {d["kind"] for d in result["discrepancies"]})
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_publisher_expiry_and_numeric_zero_are_flagged(self):
+        from rb_service.publish import Publisher
+        from rb_service.db import State
+        from rb_service.sources import identity
+        base_db = self.root / "base-pub.sqlite3"
+        cand_db = self.root / "cand-pub.sqlite3"
+        base_site = self.root / "base-pub"
+        cand_site = self.root / "cand-pub"
+        raw = json.dumps(report(outcome="ALLOW", risk="GREEN")).encode()
+        for db, site, expiry in (
+            (base_db, base_site, "2030-01-01T00:00:00Z"),
+            (cand_db, cand_site, "2020-01-01T00:00:00Z"),
+        ):
+            pub = Publisher(db, site)
+            try:
+                pub.observe(REPO, A)
+                path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+                pub._add(REPO, A, raw, b"sig", path, expiry=expiry)
+                rid = pub.db.execute(
+                    "SELECT id FROM evidence WHERE report=?",
+                    (hashlib.sha256(raw).hexdigest(),),
+                ).fetchone()[0]
+                with pub.db:
+                    pub.db.execute(
+                        "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                        (rid, REPO),
+                    )
+                pub.render()
+            finally:
+                pub.db.close()
+        result = shadow.compare_generations(base_site, cand_site, now=TS)
+        self.assertGreaterEqual(result["summary"]["expired_evidence"], 1)
+        self.assertIn("expired_evidence", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        # Numeric zero expiry is expired, not absent.
+        zero_base = self.root / "zero-base-exp"
+        zero_cand = self.root / "zero-cand-exp"
+        doc = report(outcome="ALLOW", risk="GREEN")
+        doc["meta"]["expiry"] = 0
+        write_report(zero_base, f"results/owner/model@{A}.json", report(outcome="ALLOW", risk="GREEN"))
+        write_report(zero_cand, f"evidence/owner/model/{A}/zero.json", doc)
+        zero = shadow.compare_generations(zero_base, zero_cand, now=TS)
+        self.assertGreaterEqual(zero["summary"]["expired_evidence"], 1)
+
+    def test_missing_checks_coverage_regression_is_a_discrepancy(self):
+        base_site = self.root / "mc-base"
+        cand_site = self.root / "mc-cand"
+        write_report(
+            base_site,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW"),
+        )
+        cand = report(outcome="REVIEW", risk="YELLOW")
+        cand["decision"]["missing_checks"] = ["osv"]
+        write_report(cand_site, f"evidence/owner/model/{A}/mc.json", cand)
+        result = shadow.compare_generations(base_site, cand_site)
+        self.assertGreaterEqual(result["summary"]["coverage_deltas"], 1)
+        self.assertIn("coverage_difference", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_failed_signing_leaves_pointer_intact(self):
+        state = State(self.root / "state.sqlite3")
+        self.addCleanup(state.close)
+        origin = LocalOrigin(self.root / "origin")
+        raw = json.dumps(report()).encode()
+        check = disclosure.disclosure_check(raw)
+        state.record_observation(REPO, A, observed_at=TS)
+        attempt = state.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at=TS,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "scanned_sha": A, "report_digest": check["raw_digest"], "action": "download", "outcome": "REVIEW"},
+            verdict="YELLOW",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/x.json",
+        )
+        bindings = state.attempt_bindings(attempt)
+        state.record_approval(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=bindings["raw_digest"],
+            disclosure_digest=check["public_digest"],
+            reviewer="reviewer",
+            policy_revision="p1",
+            decision="approved",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
+            head_generation=1,
+            spec_hash=bindings["spec_hash"],
+            release_policy="release-1",
+        )
+        entry = {
+            "attempt_id": attempt,
+            "repo": REPO,
+            "sha": A,
+            "action": "download",
+            "head_generation": 1,
+            "scope": bindings["scope"],
+            "coverage": bindings["coverage"],
+            "spec_hash": bindings["spec_hash"],
+            "release_policy": "release-1",
+            "raw_bytes": raw,
+            "disclosure_digest": check["public_digest"],
+            "raw_digest": check["raw_digest"],
+        }
+
+        class FakeSigner:
+            def sign(self, data):
+                return b"bundle"
+
+            def verify(self, data, bundle):
+                return bundle == b"bundle"
+
+        class FailingSigner(FakeSigner):
+            def sign(self, data):
+                raise ReleaseError("signing_failed")
+
+        first = publish_release(
+            state, origin, FakeSigner(), FakeSigner(),
+            authority="auth", fencing_token="t1", entries=[entry],
+            now=NOW, expected_previous_digest=None,
+        )
+        pointer_before = origin.pointer()
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                state, origin, FailingSigner(), FakeSigner(),
+                authority="auth", fencing_token="t1", entries=[entry],
+                now=NOW + 10, expected_previous_digest=origin.pointer_digest(),
+            )
+        self.assertEqual(ctx.exception.code, "signing_failed")
+        self.assertEqual(origin.pointer(), pointer_before)
+        self.assertEqual(json.loads(origin.pointer())["generation"], first["generation"])
+
+
+if __name__ == "__main__":
+    unittest.main()

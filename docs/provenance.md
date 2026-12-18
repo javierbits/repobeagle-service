@@ -2,7 +2,7 @@
 
 ## Schema versions
 
-- `schema_version` lives in `meta`. Current version: **3** (v3 adds admission/discovery/curated/manual/webhook tables; see docs/admission.md).
+- `schema_version` lives in `meta`. Current version: **4** (v3 adds admission/discovery/curated/manual/webhook tables; v4 adds candidate source/deferred state, discovery ordering boundary, approval revocation reason; see docs/admission.md).
 - Fresh databases initialise directly at the latest version with `PRAGMA foreign_keys=ON`.
 - Existing version 0 (legacy Hub schema), version 1 (pilot schema with
   `spec` columns) and version 2 are upgraded only by
@@ -23,7 +23,9 @@ python3 -m rb_service.migrate data/state.sqlite3 --apply
 The migration takes a consistent SQLite backup via the backup API to
 `<db>.pre-migration-v<old>` (mode 0600), preserves `queue`/`repos`/`scans` row
 counts and IDs, backfills `repositories`, aliases, `revisions`, `head_events`,
-`scan_specs`, and verifies row counts, foreign keys and the recorded schema
+`scan_specs`, takes a state-database writer fence (active `State` writers hold
+a shared lock), runs the migration in one transaction, and verifies row counts,
+foreign keys and the recorded schema
 version. Any failure rolls back and restores the original database bytes.
 
 ### Rollback
@@ -56,9 +58,11 @@ version. Any failure rolls back and restores the original database bytes.
   JSON and raw digest. Failed/partial attempts remain auditable.
 - `current_assessments`: keyed by `(repo_id, action, policy_family)` with desired
   spec, head generation, chosen evidence, release, expiry, state and reason.
-- `approvals`: binds attempt, repo, SHA, action, scope, coverage, head
+- `approvals`: binds exact attempt, repo, SHA, action, scope, coverage, head
   generation, spec hash, raw/public digests, release policy, reviewer, policy
-  revision, decision and time.
+  revision, decision, time and reason. Missing mandatory bindings or mismatches
+  are rejected. Visibility withdrawal, head changes and withdrawals append
+  revocation rows superseding prior approvals.
 - `events_outbox`: durable events with unique idempotency key and sequence.
 - `consumer_checkpoints`: per-consumer sequence; a restored database with a
   lower sequence replays idempotency-keyed events instead of stalling.
@@ -68,10 +72,13 @@ version. Any failure rolls back and restores the original database bytes.
 `State.record_observation` updates visibility, current head, head events,
 revision observation, assessment invalidation and outbox in **one transaction**.
 Conditional updates use `expected_generation`; a delayed poll cannot overwrite a
-newer resolution. `select_assessment` only succeeds when the attempt matches the
-current head generation and observed SHA, so a late completion cannot restore an
-earlier result. `valid_approval` additionally requires public visibility and
-matching head generation/digests.
+newer resolution. `select_assessment` only succeeds when the attempt is
+completed, matches the requested action/spec, current head generation and
+observed SHA, repository is public, and an ALLOW attempt is complete with no
+missing checks, so a late or mismatched completion cannot restore an earlier
+result. `valid_approval` additionally requires public visibility, current head
+and matching head generation, raw/disclosure digests and any supplied exact
+bindings.
 
 ## Scan specification fingerprints
 

@@ -19,7 +19,7 @@ Mode flags default to **every outward action off**:
 | `notify_enabled` | `false` | Reserved for future notifications |
 
 Unknown flags or non-boolean values are rejected. Effective mode digests can be
-logged without secrets. `State` schema version 3 adds `admission_decisions`,
+logged without secrets. `State` schema version 4 adds `admission_decisions`,
 `curated_sources`, `curated_members`, `discovery_checkpoints`,
 `discovery_candidates`, `manual_requests` and `webhook_inbox`.
 
@@ -40,9 +40,11 @@ and never enqueues scans; admission is a separate role.
 `discovery_candidates`, never jobs.
 
 - Per-provider/per-stream checkpoint: cursor, complete watermark, sweep ID,
-  local sweep start, status and reason.
-- Page writes (candidates + checkpoint) are one conditional transaction; two
-  schedulers cannot advance the same cursor (`conflict`).
+  local sweep start, status, reason and persisted descending-order boundary
+  (`last_modified`), so a restart cannot accept a newer row on a later page.
+- Page writes (candidates + checkpoint) are one conditional SQL transaction
+  comparing the expected cursor and sweep ID; two schedulers cannot advance
+  the same cursor (`conflict`).
 - A sweep stops when older than the previous complete watermark minus overlap
   on a verified descending stream, or when the stream is exhausted. The new
   complete watermark is the **local sweep start**, never a provider timestamp.
@@ -64,22 +66,35 @@ evidence, partial attempts, cooldowns, provider budget, storage hold), config
 and time.
 
 1. Deleted/private/unknown visibility → `hold` (`unavailable_or_private`).
-2. Missing SHA/spec/action → `hold`.
+2. Missing SHA/spec/action → `hold`; non-authoritative recent listing → `hold`
+   (`authoritative_head_required`).
 3. Future eligibility → `defer` with due time.
 4. Exact valid current evidence → `reuse` (`valid_current_evidence`).
 5. Same work already active → `merge` (`same_work_active`).
 6. Incomplete attempt exists → `repair` under bounded repair policy
    (`max_repair_attempts`, priority ≥ 70) or `defer`
-   (`partial_repair_exhausted`).
+   (`partial_repair_exhausted`); repair still obeys physical/circuit caps.
 7. Storage hold, provider cooldown or exhausted provider budget → `defer` with
    due time.
 8. Normal caps: `max_queue_jobs`, `max_queue_bytes`, `max_per_publisher`
-   burst cap, per-provider fair share (`max_provider_share`).
+   burst cap, per-provider fair share (`max_provider_share`), and a curated
+   reserve so untracked backfill cannot consume all queue slots
+   (`untracked_backfill_cap`).
 9. High-priority work (`≥ reserve_priority`, e.g. watched regressions or
    previously trusted code changes) may use reserved slots/bytes above normal
    caps, but not the hard cap.
 10. Otherwise `enqueue` uniquely and persist the decision + outbox event in one
-    transaction (`State.apply_admission`).
+    transaction (`State.apply_admission`). Deferred decisions are reconsidered
+    when due and update the same decision row; an earlier defer that becomes
+    enqueue inserts the queue row exactly once.
+
+Recent discovery candidates are not treated as authoritative heads: the
+admission role resolves the provider head (or fails closed with a hold) before
+enqueueing. Curated candidates come from authoritative reconciliation. The
+admission role carries the configured state/spec digest (including non-legacy
+specs) into every queue row so workers using the same spec can claim it.
+Deferred candidates are persisted as `deferred` with `deferred_until` and are
+reconsidered after a hold/cap clears rather than being consumed.
 
 Priority bands: incident / previously trusted code change 100; watched or
 high-impact 80; ordinary curated 50; untracked discovery/backfill 10. Bounded
@@ -97,11 +112,14 @@ Hub event stream (the observer only stores latest SHAs).
 
 | Capacity | Admitted | Curated admitted | Deferred total | Deferred reasons (top) | Peak backlog | p50 wait | p95 wait | Starved >1h | Download GB | Wall |
 | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 6/h | 1,517 | 149 | 124,483 | queue cap 101,813; fair share 15,383; burst 6,045 | 510 | 185,707 s | 863,869 s | 1,503 | 25.2 | 6.2 s |
-| 24/h | 4,232 | 412 | 121,768 | fair share 91,393; burst 30,375 | 209 | 313 s | 96,376 s | 1,518 | 73.5 | 6.5 s |
+| 6/h | 1,517 | 154 | 123,862 | untracked cap 92,666; fair share 14,243; queue cap 10,160; burst 5,558 | 510 | 185,821 s | 863,869 s | 1,503 | 24.7 | 39.4 s |
+| 24/h | 4,232 | 402 | 121,160 | fair share 90,454; burst 30,706 | 209 | 314 s | 97,796 s | 1,525 | 74.7 | 44.4 s |
 
-Earlier runs at 12/h and 60/h admitted 2,524 and 10,279 events respectively
-with peak backlogs 510 and 204. The hot publisher cannot monopolize the queue
+Re-measured 18 December after deferred reconsideration, active-work
+coalescing, repair and curated-slot modeling; wall time increased because
+deferred events are reconsidered during the week. Earlier runs at 12/h and
+60/h admitted 2,524 and 10,279 events respectively with peak backlogs 510 and
+204 under the older model. The hot publisher cannot monopolize the queue
 (25% of arrivals are capped by `publisher_burst_cap`), while watched
 regressions use reserved capacity. At 750 arrivals/hour and 6–60 jobs/hour
 capacity, no catch-up projection exists because spare throughput is negative.
@@ -130,5 +148,5 @@ nothing is enqueued. Faraday must not be exposed to receive webhooks.
 
 Turn off `admission_enabled`, `scan_enabled` or `publish_enabled` in the mode
 file independently; leave discovery read-only. Never reset a discovery cursor
-to hide backlog. Schema v3 is additive; restore the pre-migration backup to
+to hide backlog. Schema v4 is additive; restore the pre-migration backup to
 roll back.

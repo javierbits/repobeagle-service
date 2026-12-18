@@ -45,14 +45,18 @@ Hub event stream.
 
 | Capacity | Admitted | Curated admitted | Deferred | Peak backlog | p50 wait | p95 wait | Starved >1h | Download GB | Wall |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 6/h | 1,517 | 149 | 124,483 | 510 | 185,707 s | 863,869 s | 1,503 | 25.2 | 6.2 s |
-| 24/h | 4,232 | 412 | 121,768 | 209 | 313 s | 96,376 s | 1,518 | 73.5 | 6.5 s |
+| 6/h | 1,517 | 154 | 123,862 | 510 | 185,821 s | 863,869 s | 1,503 | 24.7 | 39.4 s |
+| 24/h | 4,232 | 402 | 121,160 | 209 | 314 s | 97,796 s | 1,525 | 74.7 | 44.4 s |
 
-Deferred reasons at 6/h: queue job cap 101,813; provider fair share 15,383;
-publisher burst cap 6,045; hard queue cap 1,242. At 24/h: provider fair share
-91,393; publisher burst cap 30,375. No catch-up projection is possible at this
-arrival rate and capacity. Hot publisher is capped; watched regressions use
-reserved capacity.
+Re-measured 18 December after deferred reconsideration, active-work
+coalescing, repair and curated-slot modeling. Deferred reasons at 6/h:
+untracked backfill cap 92,666; provider fair share 14,243; queue job cap
+10,160; publisher burst cap 5,558; hard queue cap 1,235. At 24/h: provider
+fair share 90,454; publisher burst cap 30,706. No catch-up projection is
+possible at this arrival rate and capacity. Hot publisher is capped; watched
+regressions use reserved capacity. The wall time rose because deferred events
+are reconsidered during the week; provider request budgets/cooldowns are
+approximated by event fields, not full provider API simulation.
 
 ## Render benchmark (PR G)
 
@@ -61,16 +65,24 @@ reserved capacity.
 
 | Size | Full render | Files (full) | No-op return | No-op time / writes / SQL | Single change | Single-change writes / raw reads / SQL | Peak RSS |
 | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: |
-| 1,000 | 6.79 s | 5,300 (11.5 MB) | 0 | 0.0001 s / 0 / 2 | 0.029 s | 11 files (81 KB) / 1 / 43 | 479 MB |
-| 10,000 | 91.52 s | 50,324 (107.4 MB) | 0 | 0.405 s / 0 / 2 | 0.122 s | 11 files (109 KB) / 1 / 72 | 478 MB |
+| 1,000 | 7.63 s | 5,301 (11.6 MB) | 0 | 0.0002 s / 0 / 2 | 0.039 s | 11 files (82 KB) / 1 / 32 / 9 rows | 793 MB |
+| 10,000 | 145.51 s | 50,324 (108.5 MB) | 0 | 0.0005 s / 0 / 2 | 0.098 s | 11 files (110 KB) / 1 / 90 | 784 MB |
 
-100k was not executed (projected ~15 min and ~1.1 GB generated output); the
-fixture script supports it. Single-change and no-op costs stay bounded with
-catalog size.
+Both rows were re-measured 18 December after incremental search counts and
+the public-report projection (the 10k run predates only the rows-examined
+counter). Full render 1k examined 3,000 rows; single change examined 9 rows
+(dirty row + affected legacy bucket + affected prefix old/new). 100k was not
+executed (projected linear full-render cost and ~1.1 GB generated output); the
+fixture script supports it. A no-op pass writes zero files. A single change
+writes 11 files and reads only 1 raw report, but it still examines every row in
+the affected legacy bucket and search prefix: worst-case prefix/bucket
+distributions are not bounded independent of catalog size, so no O(1) claim is
+made.
 
 ## Test suite
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
-- Current after PRs A–G: 135 tests passing on Python 3.11 and 3.12
-  (`python3.11 -m unittest discover -s tests`, `python3.12 -m unittest discover -s tests`).
-- CI: see PR checks for each stacked PR.
+- Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
+  3.12 locally (`python3.11 -m unittest discover -s tests`,
+  `python3.12 -m unittest discover -s tests`).
+- Use `gh pr checks NUMBER` for current results on each stacked PR.

@@ -88,7 +88,10 @@ class RoleTests(unittest.TestCase):
 
     def test_admission_role_defaults_to_dry_run_then_applies_when_enabled(self):
         self.seed_candidate()
-        dry = roles.role_admission(self.state, now=NOW)
+        resolver = lambda repo: {"sha": A, "visibility": "public"}
+        dry = roles.role_admission(
+            self.state, action="load", resolver=resolver, now=NOW
+        )
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["processed"], 1)
         self.assertEqual(dry["enqueued"], 0)
@@ -99,7 +102,9 @@ class RoleTests(unittest.TestCase):
         enabled = modes.effective_modes(
             {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
         )
-        applied = roles.role_admission(self.state, modes=enabled, now=NOW)
+        applied = roles.role_admission(
+            self.state, action="load", resolver=resolver, modes=enabled, now=NOW
+        )
         self.assertFalse(applied["dry_run"])
         self.assertEqual(applied["enqueued"], 1)
         self.assertEqual(self.state.queue_size(), 1)
@@ -168,7 +173,8 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(self.state.queue_size(), 0)
         health = roles.role_health(self.state, spec="legacy", max_age=1500, now=utc_iso(NOW))
         self.assertIn("ok", health)
-        self.assertIn("discovery_stale", health["reasons"])
+        self.assertNotIn("discovery_stale", health["reasons"])
+        self.assertEqual(health["components"]["discovery"]["age_seconds"], 0)
 
 
 class WebhookAndManualTests(unittest.TestCase):
@@ -253,13 +259,15 @@ class WebhookAndManualTests(unittest.TestCase):
             complete=True,
             tools_ok=True,
             report_path="results/a.json",
+            action="download",
+            outcome="REVIEW",
         )
         self.state.select_assessment(
             "owner/model",
             action="download",
             policy_family="builtin",
             attempt_id=attempt,
-            spec="old-spec",
+            spec=self.state.spec,
             head_generation=1,
         )
         request = manual.record_request(
@@ -283,7 +291,7 @@ class WebhookAndManualTests(unittest.TestCase):
             )
         result = manual.apply_policy_change(
             self.state,
-            old_spec="old-spec",
+            old_spec=self.state.spec,
             new_spec="new-spec",
             reason="ruleset update",
             action="download",

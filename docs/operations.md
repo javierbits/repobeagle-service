@@ -13,12 +13,17 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job |
 | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled` |
-| Health | `repobeagle-health.service/.timer` | 2 min after completion | Read-only aggregated check |
+| Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
 Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
 a per-role `flock`, minimal `env -i`, `UMask=0077`, `NoNewPrivileges`,
 `MemoryMax`, `CPUQuota`, `TasksMax` and `TimeoutStartSec`. No approval keys are
-passed to timers.
+passed to timers. The stock health unit clears inherited environment
+variables. It supplies none of `RB_REQUIRE_SIGNED=1`, `RB_RELEASE_PUBLIC_KEY`,
+`RB_RELEASE_AUTHORITY` or `RB_OBSERVER_DB`. Before relying on it for
+production readiness, explicitly wire the approved public verifier settings
+and observer path through the clean environment and test rejection of
+missing and wrong signatures. Never supply a signing key to health checks.
 
 Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
 **Every outward action defaults off** (`observe_only: true`,
@@ -30,11 +35,19 @@ explicitly after reviewing the mode file.
 
 ## Versioned upgrade and rollback
 
+Before upgrade, confirm the backup process has a separate, privately
+provisioned `RB_BACKUP_SIGNING_KEY` and rehearse restore with the matching
+key. The script can proceed with a checksum-only backup if the key is
+absent. The restore CLI rejects that inventory. Preserve a verified backup
+independently and record the current commit, installed units and mode file.
+The example units use the default data directory even if the script receives
+a custom path.
+
 ```bash
 # From a reviewed checkout, with a private existing backup destination:
 bash ops/upgrade.sh upgrade --backup-dir /private/backups
 # Roll back the active symlink to a verified previous release:
-bash ops/upgrade.sh rollback --release-id <id>
+bash ops/upgrade.sh rollback --release-id "$PREVIOUS_RELEASE_ID"
 ```
 
 `ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
@@ -47,6 +60,12 @@ safe timers. The prior release directory and pre-migration SQLite backup stay
 for rollback. A failed stage leaves `current` unchanged. Do not copy modules
 in place over a running service.
 
+Rollback switches code and attempts to restart timers. It does not revert
+SQLite migrations, installed unit files or modes. Check backward
+compatibility before invoking it. If incompatible, keep writers stopped
+and rehearse recovery of matching data and configuration privately first.
+Verify timer status explicitly because the script tolerates enable failures.
+
 ## Health, readiness and alerts
 
 - `/healthz` (pilot loopback handler): existing heartbeat check (25 min
@@ -55,11 +74,15 @@ in place over a running service.
 - `/readyz`: aggregated readiness from `rb_service.health.components`:
   database access; discovery age and per-provider progress; oldest
   ready/delayed job; failed jobs and expired leases; latest observations;
-  signed generation/freshness (expiry/unsigned when required); disk reserve;
-  worker image availability; alert delivery state; separate observer status.
-  Observer transitions to `completed` at its planned end instead of staying
-  red. Empty queue reports `no_work: true` separately from `stalled`.
-  Partial evidence count is reported as a separate quality indicator.
+  discovery checkpoints and curated reconciliation; signed generation/freshness
+  (verified manifest/bundle signature, authority, expiry; unverified signatures
+  never report valid); disk reserve; worker image availability; alert delivery
+  state; separate observer status. Observer transitions to `completed` only
+  when successful coverage reaches the planned end, not merely because time
+  elapsed. Empty queue reports `no_work: true` separately from `stalled`.
+  Partial evidence count is reported as a separate quality indicator. The
+  scheduled health role writes `heartbeat.json`, records a health pass metric,
+  evaluates alerts and updates alert state; it does not merely print status.
 - Host header restriction remains on all pilot endpoints. Do not bind to all
   interfaces, expose the Docker socket or publish control paths.
 
@@ -105,6 +128,26 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 
 ## Backup, restore rehearsal and GC
 
+- Role units and `run_role` hold a shared `writer.lock` around the role lock;
+  backup and upgrade take the same file exclusively. Upgrade passes
+  `--lock-held` to `ops.backup` while it owns the exclusive lock, avoiding
+  self-deadlock; direct backup still acquires the lock itself. Upgrade also
+  exports `PYTHONDONTWRITEBYTECODE=1` so migration cannot add `__pycache__`
+  files to an immutable release directory. Staging sync projects repository
+  visibility: private repositories become withdrawn in the catalog and cannot
+  be approved; first-seen private repositories are omitted from public
+  catalogs entirely and existing public rows are withdrawn without SHA/reason
+  leakage. Returning to public clears only visibility withdrawals (tracked by
+  a dedicated catalog flag), preserving manual withdrawals. Renames retire old
+  catalog entries; visibility changes bump head generation so selection
+  invalidation survives between syncs; alias/provider-id rows resolve to the
+  canonical repository (private aliases never enter public catalogs). Expired
+  evidence (including numeric 0/malformed or as evaluation time advances) is
+  stale in both read-model paths and triggers a one-time dirty render; approval
+  rejects an expiry that is not in the future. Upgrades stage only from a
+  verified git commit with a clean working tree for release files, validate
+  release IDs, stop and wait for active service units, hold the exclusive
+  writer lock, and migrate under a state-database writer fence.
 - `python3 -m ops.backup --data-dir $DATA --dest $PRIVATE_BACKUP_DIR
   --observer-dir $OBSERVER --commit <sha>` takes the writer lock, refuses if
   less than data size + 32 GiB free, snapshots SQLite databases with the
@@ -112,7 +155,11 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   vault objects/imports/spec/snapshot/import/modes (excluding SQLite files and
   WAL), seals an inventory with per-file SHA-256 and DB integrity/table counts.
   With `RB_BACKUP_SIGNING_KEY` set, the inventory gets an HMAC-SHA256 signature;
-  otherwise only a SHA-256 checksum is written. Keep credentials/keys in a
+  otherwise only a SHA-256 checksum is written. Restore requires a signed
+  inventory by default and rejects missing signatures, empty inventories and
+  missing required databases (state, publisher when present, observer when
+  included); an explicit `require_signature=False` opt-out exists only for
+  local fixture rehearsals. Keep credentials/keys in a
   separate credential system. A same-disk copy is rehearsal only; encrypt and
   transfer off-host only after RPO/RTO/retention approval.
 - `python3 -m ops.restore --backup DIR --dest NEW_EMPTY_DIR` verifies the

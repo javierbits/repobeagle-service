@@ -39,6 +39,7 @@ class AdmissionConfig:
     reserve_bytes: int = 5 * 1024**3
     max_per_publisher: int = 3
     max_provider_share: float = 0.4
+    curated_reserve_slots: int = 10
     defer_seconds: int = 600
     max_repair_attempts: int = 2
     repair_priority: int = 70
@@ -194,30 +195,33 @@ def decide(
             else None,
         }
 
+    if event.get("lookup_failed"):
+        return result("hold", "authoritative_lookup_failed")
+    if event.get("resolution_conflict"):
+        return result("hold", "authoritative_resolution_conflict")
     if event.get("deleted") or event.get("visibility", "public") != "public":
         return result("hold", "unavailable_or_private")
     if not sha or not spec or not action:
         return result("hold", "missing_spec_or_revision")
+    if event.get("authoritative") is False:
+        return result("hold", "authoritative_head_required")
     if eligible_at is not None and eligible_at > now:
         return result("defer", "not_yet_eligible", eligible_at)
     if key in view.valid_evidence:
         return result("reuse", "valid_current_evidence")
     if key in view.active_work:
         return result("merge", "same_work_active")
+    repair_mode = False
     partial = int(view.partial_attempts.get(key, 0))
     if partial:
         if partial >= config.max_repair_attempts:
             return result("defer", "partial_repair_exhausted", now + config.defer_seconds)
         if event.get("repairable", True):
+            repair_mode = True
             priority = max(priority, config.repair_priority)
-            return {
-                **base,
-                "priority": priority,
-                "decision": "repair",
-                "reason": "bounded_partial_repair",
-                "earliest_eligible": _iso(earliest),
-            }
-        return result("defer", "partial_repair_not_eligible", now + config.defer_seconds)
+        else:
+            return result("defer", "partial_repair_not_eligible", now + config.defer_seconds)
+    # Physical and circuit limits apply to repairs as well as new work.
     if view.storage_hold:
         return result("defer", "storage_hold", now + config.defer_seconds)
     cooldown = view.provider_cooldown.get(provider)
@@ -228,6 +232,16 @@ def decide(
         return result("defer", "provider_budget_exhausted", now + config.defer_seconds)
     reserve = priority >= config.reserve_priority
     if not reserve:
+        curated_reserved = min(
+            max(0, config.curated_reserve_slots), max(0, config.max_queue_jobs // 4)
+        )
+        if (
+            curated_reserved > 0
+            and priority < config.priority_curated
+            and view.pending_jobs
+            >= max(0, config.max_queue_jobs - curated_reserved)
+        ):
+            return result("defer", "untracked_backfill_cap", now + config.defer_seconds)
         if view.pending_jobs >= config.max_queue_jobs:
             return result("defer", "queue_job_cap", now + config.defer_seconds)
         if view.pending_bytes + cost > config.max_queue_bytes:
@@ -244,6 +258,14 @@ def decide(
             return result("defer", "hard_queue_job_cap", now + config.defer_seconds)
         if view.pending_bytes + cost > config.max_queue_bytes + config.reserve_bytes:
             return result("defer", "hard_queue_byte_cap", now + config.defer_seconds)
+    if repair_mode:
+        return {
+            **base,
+            "priority": priority,
+            "decision": "repair",
+            "reason": "bounded_partial_repair",
+            "earliest_eligible": _iso(earliest),
+        }
     return result("enqueue", "admitted", earliest)
 
 
@@ -306,37 +328,52 @@ def admit(
     """Decide, persist the decision and enqueue uniquely in one transaction."""
     config = config or AdmissionConfig()
     now = now if now is not None else datetime.now(UTC).timestamp()
-    view = build_view(state, now)
-    decision = decide(event, view, config, now=now)
     repo = str(event.get("repo") or "")
     sha = str(event.get("sha") or "")
-    spec = decision["spec"]
-    if dry_run:
-        decision["persisted"] = False
-        decision["enqueued"] = False
+
+    def run(apply: bool) -> dict[str, Any]:
+        view = build_view(state, now)
+        decision = decide(event, view, config, now=now)
+        spec = decision["spec"]
+        if dry_run or not apply or decision["reason"] == "invalid_repo":
+            decision["persisted"] = False
+            decision["enqueued"] = False
+            return decision
+        event_key = event.get("event_key") or hashlib.sha256(
+            f"{repo}|{sha}|{spec}|{decision['action']}|{event.get('observed_at')}|{decision['decision']}".encode()
+        ).hexdigest()
+        result = state.apply_admission(
+            repo=repo,
+            sha=sha,
+            spec=spec,
+            action=decision["action"],
+            decision=decision["decision"],
+            reason=decision["reason"],
+            priority=int(decision["priority"]),
+            earliest_eligible=decision["earliest_eligible"],
+            estimated_cost=decision["estimated_cost"],
+            provider=decision["provider"],
+            observed_at=event.get("observed_at"),
+            event_key=event_key,
+            now=_iso(now),
+            _in_transaction=True,
+        )
+        decision["persisted"] = True
+        decision["enqueued"] = result["enqueued"]
+        decision["decision_id"] = result["decision_id"]
         return decision
-    event_key = event.get("event_key") or hashlib.sha256(
-        f"{repo}|{sha}|{spec}|{decision['action']}|{event.get('observed_at')}|{decision['decision']}".encode()
-    ).hexdigest()
-    result = state.apply_admission(
-        repo=repo,
-        sha=sha,
-        spec=spec,
-        action=decision["action"],
-        decision=decision["decision"],
-        reason=decision["reason"],
-        priority=int(decision["priority"]),
-        earliest_eligible=decision["earliest_eligible"],
-        estimated_cost=decision["estimated_cost"],
-        provider=decision["provider"],
-        observed_at=event.get("observed_at"),
-        event_key=event_key,
-        now=_iso(now),
-    )
-    decision["persisted"] = True
-    decision["enqueued"] = result["enqueued"]
-    decision["decision_id"] = result["decision_id"]
-    return decision
+
+    if dry_run:
+        return run(False)
+    with state._lock:
+        state.conn.execute("BEGIN IMMEDIATE")
+        try:
+            decision = run(True)
+            state.conn.commit()
+            return decision
+        except Exception:
+            state.conn.rollback()
+            raise
 
 
 def _nearest_rank(values: list[float], percentile: float) -> float | None:
@@ -358,6 +395,7 @@ def simulate(
     initial_backlog_bytes: float = 0.0,
     starvation_seconds: float = 3600.0,
     cost_per_gb: float = 0.0,
+    max_reconsiderations: int = 5,
 ) -> dict[str, Any]:
     """Replay an event stream against a bounded single-writer schedule."""
     config = config or AdmissionConfig()
@@ -379,6 +417,8 @@ def simulate(
 
     # Waiting heap: (-priority, arrival, seq, event)
     heap: list[tuple[int, float, int, dict[str, Any]]] = []
+    # Deferred reconsideration heap: (due, seq, event, reconsiderations)
+    deferred_heap: list[tuple[float, int, dict[str, Any], int]] = []
     seq = 0
     waiting_jobs = 0
     waiting_bytes = 0.0
@@ -396,6 +436,8 @@ def simulate(
     deferred: Counter[str] = Counter()
     decisions: Counter[str] = Counter()
     unique_jobs: set[tuple[str, str, str]] = set()
+    pending_work: set[tuple[str, str, str]] = set()
+    valid_evidence: set[tuple[str, str, str]] = set()
     admitted_curated = 0
     admitted_watched = 0
     changed_weights = 0
@@ -403,10 +445,19 @@ def simulate(
     storage_growth = 0.0
     provider_stats: dict[str, Counter[str]] = {}
 
+    def job_key(event: dict[str, Any], decision: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(event["repo"]),
+            str(event.get("sha") or ""),
+            str(event.get("spec") or decision.get("spec") or ""),
+        )
+
     def finish_active(until: float) -> None:
         nonlocal active, active_count, active_bytes, server_free
         if active is not None and active["finish"] <= until:
             completed.append(active)
+            pending_work.discard(active["key"])
+            valid_evidence.add(active["key"])
             active_count -= 1
             active_bytes -= active["bytes"]
             active_provider[active["provider"]] -= 1
@@ -428,13 +479,19 @@ def simulate(
                 break
             heapq.heappop(heap)
             waiting_jobs -= 1
-            waiting_bytes -= float(event.get("estimated_cost") or event.get("estimated_bytes") or 0)
+            cost = float(event.get("estimated_cost") or event.get("estimated_bytes") or 0)
+            waiting_bytes -= cost
             provider, publisher = _provider_publisher(event["repo"], event)
             waiting_provider[provider] -= 1
             waiting_publisher[publisher] -= 1
-            cost = float(event.get("estimated_cost") or event.get("estimated_bytes") or 0)
+            key = (
+                str(event["repo"]),
+                str(event.get("sha") or ""),
+                str(event.get("spec") or ""),
+            )
             active = {
                 "event": event,
+                "key": key,
                 "start": start_at,
                 "finish": start_at + service_interval,
                 "wait": max(0.0, start_at - arrival),
@@ -449,9 +506,8 @@ def simulate(
             server_free = active["finish"]
             finish_active(until)
 
-    for ts, _, event in prepared:
-        drain(ts)
-        view = AdmissionView(
+    def view_at() -> AdmissionView:
+        return AdmissionView(
             pending_jobs=waiting_jobs + active_count,
             pending_bytes=waiting_bytes + active_bytes,
             by_provider=dict(
@@ -463,26 +519,41 @@ def simulate(
                 for k in set(waiting_publisher) | set(active_publisher)
             ),
             active_jobs=active_count,
+            active_work=set(pending_work),
+            valid_evidence=set(valid_evidence),
         )
+
+    def handle(
+        event: dict[str, Any], ts: float, *, reconsiderations: int = 0
+    ) -> None:
+        nonlocal seq, waiting_jobs, waiting_bytes, peak_backlog
+        nonlocal admitted_curated, admitted_watched, changed_weights
+        nonlocal download_bytes, storage_growth
+        view = view_at()
+        partial = event.get("partial_attempts")
+        if partial:
+            try:
+                ref = RepoRef.from_key(str(event.get("repo") or ""))
+                key = (ref.key, str(event.get("sha") or ""), str(event.get("spec") or ""))
+                view.partial_attempts[key] = int(partial)
+            except ValueError:
+                pass
         decision = decide(event, view, config, now=ts)
         decisions[decision["decision"]] += 1
-        provider, _ = _provider_publisher(event["repo"], event)
+        provider, publisher = _provider_publisher(event["repo"], event)
         stats = provider_stats.setdefault(provider, Counter())
         if decision["decision"] in ("enqueue", "repair"):
             seq += 1
-            heapq.heappush(
-                heap,
-                (-int(decision["priority"]), ts, seq, event),
-            )
+            key = job_key(event, decision)
+            pending_work.add(key)
+            heapq.heappush(heap, (-int(decision["priority"]), ts, seq, event))
             waiting_jobs += 1
             cost = float(event.get("estimated_cost") or event.get("estimated_bytes") or 0)
             waiting_bytes += cost
             waiting_provider[provider] += 1
-            waiting_publisher[_provider_publisher(event["repo"], event)[1]] += 1
+            waiting_publisher[publisher] += 1
             admitted.append({"event": event, "decision": decision, "arrival": ts})
-            unique_jobs.add(
-                (event["repo"], event["sha"], event.get("spec") or decision["spec"])
-            )
+            unique_jobs.add(key)
             if event.get("curated"):
                 admitted_curated += 1
             if event.get("watched") or event.get("incident") or event.get("high_impact"):
@@ -493,14 +564,35 @@ def simulate(
             storage_growth += cost
             stats["admitted"] += 1
         elif decision["decision"] == "defer":
-            deferred[decision["reason"]] += 1
-            stats["deferred"] += 1
+            if reconsiderations < max_reconsiderations:
+                due = _epoch(decision.get("earliest_eligible"))
+                if due is None or due <= ts:
+                    due = ts + max(1, config.defer_seconds)
+                seq += 1
+                heapq.heappush(deferred_heap, (due, seq, event, reconsiderations + 1))
+            else:
+                deferred[decision["reason"]] += 1
+                stats["deferred"] += 1
         else:
             stats[decision["decision"]] += 1
         peak_backlog = max(peak_backlog, waiting_jobs + active_count)
 
+    def process_deferred(until: float) -> None:
+        while deferred_heap and deferred_heap[0][0] <= until:
+            due, _, event, count = heapq.heappop(deferred_heap)
+            drain(due)
+            handle(event, due, reconsiderations=count)
+
+    for ts, _, event in prepared:
+        process_deferred(ts)
+        drain(ts)
+        handle(event, ts)
+
+    process_deferred(end)
+    drain(end)
     backlog_at_end = waiting_jobs + active_count
-    # Drain remaining work to measure waits.
+    completed_in_window = len(completed)
+    # Drain remaining work after the window to measure waits separately.
     guard = 0
     while heap or active is not None:
         guard += 1
@@ -514,6 +606,7 @@ def simulate(
         else:
             break
     waits = [job["wait"] for job in completed]
+    in_window_waits = [job["wait"] for job in completed[:completed_in_window]]
     arrivals = len(prepared)
     arrival_rate = arrivals / duration_hours
     spare = capacity_per_hour - arrival_rate
@@ -527,6 +620,9 @@ def simulate(
         "arrivals": arrivals,
         "admitted": len(admitted),
         "completed": len(completed),
+        "completed_in_window": completed_in_window,
+        "completed_post_window": len(completed) - completed_in_window,
+        "drained_after_window": backlog_at_end,
         "unique_jobs": len(unique_jobs),
         "admitted_curated": admitted_curated,
         "admitted_watched": admitted_watched,
@@ -545,6 +641,15 @@ def simulate(
             "p95": _nearest_rank(waits, 95),
             "max": max(waits) if waits else None,
             "mean": round(sum(waits) / len(waits), 3) if waits else None,
+        },
+        "in_window_wait_seconds": {
+            "count": len(in_window_waits),
+            "median": _nearest_rank(in_window_waits, 50),
+            "p95": _nearest_rank(in_window_waits, 95),
+            "max": max(in_window_waits) if in_window_waits else None,
+            "mean": round(sum(in_window_waits) / len(in_window_waits), 3)
+            if in_window_waits
+            else None,
         },
         "starvation_seconds": starvation_seconds,
         "starved": sum(1 for wait in waits if wait > starvation_seconds),

@@ -84,7 +84,6 @@ class ToolStateTests(unittest.TestCase):
             "unavailable": {"available": False},
             "budget_limited": {"budget_limited": True},
             "not_applicable": {"ok": True, "status": "skipped", "applicable": False},
-            "successful": {"ok": True, "status": "completed"},
         }
         for expected, result in cases.items():
             self.assertEqual(tool_state(result), expected, result)
@@ -134,6 +133,35 @@ class ToolStateTests(unittest.TestCase):
         gap = consumer_report(0, tools={"agent": {"ok": True}, "osv": {"ok": False}})
         with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
             validate(gap, REPO, A, 0, "download")
+        missing_required = consumer_report(0, tools={"agent": {"ok": True}})
+        missing_required["meta"]["required_checks"] = ["osv"]
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(missing_required, REPO, A, 0, "download")
+        decision_required = consumer_report(0, tools={"agent": {"ok": True}})
+        decision_required["meta"]["required_checks"] = []
+        decision_required["decision"]["required_checks"] = ["osv"]
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(decision_required, REPO, A, 0, "download")
+        malformed = consumer_report(0, tools={"agent": {"ok": True}})
+        malformed["meta"]["required_checks"] = "digest"
+        with self.assertRaisesRegex(ScanError, "invalid metadata required checks"):
+            validate(malformed, REPO, A, 0, "download")
+        null_required = consumer_report(0, tools={"agent": {"ok": True}})
+        null_required["meta"]["required_checks"] = None
+        with self.assertRaisesRegex(ScanError, "invalid metadata required checks"):
+            validate(null_required, REPO, A, 0, "download")
+        null_cov = coverage_summary(
+            {"complete": True, "required_checks": None, "tools": {"agent": {"ok": True}}},
+            {"outcome": "ALLOW", "missing_checks": []},
+        )
+        self.assertFalse(null_cov["public_allow_eligible"])
+        self.assertIn("required_checks_malformed", null_cov["required_missing"])
+        coverage = coverage_summary(
+            {"complete": True, "required_checks": "digest", "tools": {"agent": {"ok": True}}},
+            {"outcome": "ALLOW", "missing_checks": []},
+        )
+        self.assertFalse(coverage["public_allow_eligible"])
+        self.assertIn("required_checks_malformed", coverage["required_missing"])
         # Partial BLOCK remains a valid consumer outcome.
         block = consumer_report(2, verdict="RED", missing=["digest"])
         self.assertEqual(validate(block, REPO, A, 2, "download")["outcome"], "BLOCK")

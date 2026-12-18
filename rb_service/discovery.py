@@ -138,8 +138,13 @@ def run_sweep(
         else None
     )
     pages = rows_seen = candidates = duplicates = skipped = future = 0
-    last_modified: float | None = None
+    last_modified: float | None = (
+        _epoch(checkpoint.get("last_modified")) if resumed and checkpoint else None
+    )
     stopped_reason: str | None = None
+
+    def boundary() -> str | None:
+        return _iso(last_modified) if last_modified is not None else None
 
     while pages < max_pages:
         try:
@@ -161,6 +166,7 @@ def run_sweep(
                     expected_sweep_id=sweep_id,
                     check_expected=True,
                     now=now_iso,
+                    last_modified=boundary(),
                 )
                 return {
                     "provider": provider,
@@ -200,6 +206,7 @@ def run_sweep(
                     expected_sweep_id=sweep_id,
                     check_expected=True,
                     now=now_iso,
+                    last_modified=None,
                 )
                 return {
                     "provider": provider,
@@ -230,6 +237,7 @@ def run_sweep(
                 expected_sweep_id=sweep_id,
                 check_expected=True,
                 now=now_iso,
+                last_modified=boundary(),
             )
             return {
                 "provider": provider,
@@ -299,6 +307,7 @@ def run_sweep(
                     "row_identity": row_identity,
                     "event_key": event_key,
                     "state": "future_diagnostic" if is_future else "candidate",
+                    "source": "recent",
                 }
             )
         if aborted:
@@ -315,6 +324,7 @@ def run_sweep(
                 expected_sweep_id=sweep_id,
                 check_expected=True,
                 now=now_iso,
+                last_modified=None,
             )
             return {
                 "provider": provider,
@@ -350,6 +360,7 @@ def run_sweep(
                 expected_sweep_id=sweep_id,
                 check_expected=True,
                 now=now_iso,
+                last_modified=None,
             )
             if not saved["saved"]:
                 return {
@@ -400,6 +411,7 @@ def run_sweep(
             expected_sweep_id=sweep_id,
             check_expected=True,
             now=now_iso,
+            last_modified=boundary(),
         )
         if not saved["saved"]:
             return {
@@ -441,11 +453,19 @@ def run_sweep(
 
 
 def candidates_to_events(
-    state: State, *, limit: int = 100, spec: str = "legacy", action: str = "download"
+    state: State,
+    *,
+    limit: int = 100,
+    spec: str,
+    action: str,
+    now: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Read candidate rows without enqueuing anything."""
+    """Read due candidate rows without enqueuing anything."""
     out = []
-    for row in state.list_discovery_candidates(state="candidate", limit=limit):
+    for row in state.list_admission_candidates(now=now, limit=limit):
+        source = row.get("source") or (
+            "curated" if str(row.get("sweep_id") or "").startswith("curated:") else "recent"
+        )
         out.append(
             {
                 "repo": row["repo"],
@@ -455,7 +475,8 @@ def candidates_to_events(
                 "observed_at": row["first_observed"],
                 "spec": spec,
                 "action": action,
-                "curated": False,
+                "curated": source == "curated",
+                "source": source,
                 "event_key": row["event_key"],
                 "candidate_id": row["id"],
             }

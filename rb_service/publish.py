@@ -20,7 +20,7 @@ from .archive import digest, inspect, store
 from .db import parse_ts
 from .providers import RepoRef
 from .sources import identity, legacy, revision
-from .worker import OUTCOMES, tool_gaps, validate
+from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
 RENDERER_VERSION = 2
 SHARD_LIMIT = 500
@@ -61,6 +61,27 @@ def slug(repo):
 
 def repo_prefix(repo: str) -> str:
     return repo.casefold()[:2]
+
+
+def _expiry_epoch(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return parse_ts(text).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _expiry_expired(value: Any, as_of_epoch: float) -> bool:
+    if value is None:
+        return False
+    epoch = _expiry_epoch(value)
+    return epoch is None or epoch <= as_of_epoch
 
 
 def _iso_now(now: float | None = None) -> str:
@@ -115,12 +136,22 @@ class Publisher:
             ("withdrawn_reason", "TEXT"),
             ("provider", "TEXT"),
             ("host", "TEXT"),
+            ("visibility_withdrawn", "INTEGER DEFAULT 0"),
+            ("expiry_marked", "INTEGER DEFAULT 0"),
+            ("state_generation", "INTEGER"),
+            ("state_visibility", "TEXT"),
+            ("renamed_withdrawn", "INTEGER DEFAULT 0"),
         ):
             if name not in catalog_cols:
                 self.db.execute(f"ALTER TABLE catalog ADD COLUMN {name} {ddl}")
         evidence_cols = columns("evidence")
-        if "expiry" not in evidence_cols:
-            self.db.execute("ALTER TABLE evidence ADD COLUMN expiry TEXT")
+        for name, ddl in (
+            ("expiry", "TEXT"),
+            ("public_digest", "TEXT"),
+            ("attempt_id", "INTEGER"),
+        ):
+            if name not in evidence_cols:
+                self.db.execute(f"ALTER TABLE evidence ADD COLUMN {name} {ddl}")
         chunk_cols = columns("chunks")
         if "count" not in chunk_cols:
             self.db.execute("ALTER TABLE chunks ADD COLUMN count INTEGER")
@@ -229,17 +260,31 @@ class Publisher:
         )
         self._write(f"v1/assessments/{report_digest}.json", encode(doc))
 
-    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None):
+    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None, attempt_id=None):
         revision(sha)
         identity(repo)
         doc = json.loads(raw)
         meta = doc["meta"]
         decision = doc.get("decision") or {}
-        gaps = tool_gaps(meta)
-        missing = list(decision.get("missing_checks") or [])
+        coverage = coverage_summary(meta, decision)
+        gaps = coverage["missing_tools"]
+        missing = sorted(
+            set(coverage["missing_checks"]) | set(coverage["required_missing"])
+        )
         missing.extend("tool: " + name for name in gaps)
-        rh, bh = digest(raw), digest(sig)
-        store(self.out / path, raw)
+        complete = (
+            meta.get("complete") is True
+            and not gaps
+            and not coverage["required_missing"]
+        )
+        stored = raw
+        if path.startswith("evidence/"):
+            check = disclosure.disclosure_check(raw)
+            if check["issues"] or check["public_issues"]:
+                raise ValueError("sensitive fields require a public disclosure derivative")
+            stored = check["public_bytes"]
+        rh, bh, ph = digest(raw), digest(sig), digest(stored)
+        store(self.out / path, stored)
         store(self.out / (path[:-5] + ".sigstore.json"), sig)
         self.db.execute(
             "INSERT INTO catalog(repo,bucket,alias) VALUES(?,?,?) ON CONFLICT(repo) DO NOTHING",
@@ -247,8 +292,18 @@ class Publisher:
         )
         self._prefix_locked(repo)
         cur = self.db.execute(
-            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
+            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry,public_digest,attempt_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(report) DO UPDATE SET
+           path=excluded.path, bundle=excluded.bundle, expiry=excluded.expiry,
+           public_digest=excluded.public_digest,
+           attempt_id=COALESCE(excluded.attempt_id, attempt_id)
+         WHERE evidence.path IS NOT excluded.path
+            OR evidence.bundle IS NOT excluded.bundle
+            OR evidence.expiry IS NOT excluded.expiry
+            OR evidence.public_digest IS NOT excluded.public_digest
+            OR (excluded.attempt_id IS NOT NULL
+                AND evidence.attempt_id IS NOT excluded.attempt_id)""",
             (
                 repo,
                 sha,
@@ -259,9 +314,11 @@ class Publisher:
                 doc["verdict"],
                 decision.get("action"),
                 decision.get("outcome"),
-                int(meta.get("complete") is True and not gaps),
+                int(complete),
                 json.dumps(missing),
                 expiry,
+                ph,
+                attempt_id,
             ),
         )
         if cur.rowcount:
@@ -276,7 +333,7 @@ class Publisher:
                 risk=doc["verdict"],
                 action=decision.get("action"),
                 outcome=decision.get("outcome"),
-                complete=meta.get("complete") is True and not gaps,
+                complete=complete,
                 missing=missing,
                 expiry=expiry,
             )
@@ -338,6 +395,7 @@ class Publisher:
                 VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(repo) DO UPDATE SET head=excluded.head,unavailable=excluded.unavailable,
                 observed_at=excluded.observed_at,dirty=1,generation=generation+1,
+                expiry_marked=CASE WHEN head IS excluded.head THEN expiry_marked ELSE 0 END,
                 chosen=CASE WHEN head IS excluded.head THEN chosen END
                 WHERE head IS NOT excluded.head OR unavailable!=excluded.unavailable""",
                 (repo, digest(repo.encode())[:2], head, int(unavailable), now, ref.provider, ref.host),
@@ -348,10 +406,38 @@ class Publisher:
         identity(repo)
         with self.db:
             self.db.execute(
-                """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
-                generation=generation+1 WHERE repo=?""",
+                """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,visibility_withdrawn=0,
+                renamed_withdrawn=0,chosen=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
                 (reason, repo),
             )
+
+    def set_visibility(self, repo: str, visibility: str) -> None:
+        """Project visibility without exposing private membership or erasing manual withdrawals."""
+        identity(repo)
+        with self.db:
+            if visibility != "public":
+                existing = self.db.execute(
+                    "SELECT withdrawn,visibility_withdrawn FROM catalog WHERE repo=?",
+                    (repo,),
+                ).fetchone()
+                if existing is None:
+                    return
+                if existing["withdrawn"] and not existing["visibility_withdrawn"]:
+                    return
+                self.db.execute(
+                    """UPDATE catalog SET withdrawn=1,withdrawn_reason='withdrawn',
+                    visibility_withdrawn=1,renamed_withdrawn=0,chosen=NULL,head=NULL,
+                    observed_at=NULL,dirty=1,generation=generation+1 WHERE repo=?""",
+                    (repo,),
+                )
+            else:
+                self.db.execute(
+                    """UPDATE catalog SET withdrawn=0,withdrawn_reason=NULL,
+                    visibility_withdrawn=0,renamed_withdrawn=0,dirty=1,generation=generation+1
+                    WHERE repo=? AND withdrawn=1
+                    AND (visibility_withdrawn=1 OR renamed_withdrawn=1)""",
+                    (repo,),
+                )
 
     def sync(self, state):
         """Show pending when either the scan spec or the latest attempt changes."""
@@ -381,44 +467,136 @@ class Publisher:
             or upper < offset
         )
         if not reset and upper == offset:
-            return 0
+            with self.db:
+                cur = self.db.execute(
+                    """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
+                    WHERE chosen IS NOT NULL AND
+                    (state_generation IS NULL OR state_visibility IS NULL)"""
+                )
+            return int(cur.rowcount)
         if reset:
-            sources = "repos r"
+            sources = (
+                "repos r LEFT JOIN repository_aliases ra ON ra.alias_key=r.repo "
+                "LEFT JOIN repositories rep ON rep.id=ra.repo_id OR rep.canonical_key=r.repo"
+            )
             args = ()
         else:
-            sources = "(SELECT repo FROM changes WHERE id>? AND id<=?) delta JOIN repos r ON r.repo=delta.repo"
+            sources = (
+                "(SELECT repo FROM changes WHERE id>? AND id<=?) delta "
+                "JOIN repos r ON r.repo=delta.repo "
+                "LEFT JOIN repository_aliases ra ON ra.alias_key=r.repo "
+                "LEFT JOIN repositories rep ON rep.id=ra.repo_id OR rep.canonical_key=r.repo"
+            )
             args = (offset, upper)
         total = 0
         for row in state.conn.execute(
-            f"""SELECT r.repo,r.last_seen_sha,
-            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=?
-             AND COALESCE(s.status,'completed') NOT IN ('lease_lost','rejected')
+            f"""SELECT COALESCE(rep.canonical_key,r.repo) AS repo,r.last_seen_sha,
+            COALESCE(rep.visibility,'public') AS visibility,
+            COALESCE(rep.head_generation,0) AS head_generation,
+            (SELECT s.report_digest FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest,
+            (SELECT s.spec FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
+             ORDER BY s.id DESC LIMIT 1) AS latest_spec,
+            (SELECT s.id FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
+             AND COALESCE(s.status,'completed')='completed'
+             ORDER BY s.id DESC LIMIT 1) AS latest_id,
             m.value AS unavailable FROM {sources}
             LEFT JOIN meta m ON m.key='unavailable:'||r.repo""",
-            (state.spec, *args),
+            args,
         ):
             total += 1
+            # A renamed repository retires its old catalog entry without
+            # erasing an operator/publisher withdrawal.
+            aliases = [
+                r[0]
+                for r in state.conn.execute(
+                    "SELECT a.alias_key FROM repository_aliases a "
+                    "JOIN repositories r ON r.id=a.repo_id "
+                    "WHERE r.canonical_key=? AND a.alias_key!=?",
+                    (row["repo"], row["repo"]),
+                )
+            ]
+            for alias in aliases:
+                with self.db:
+                    self.db.execute(
+                        """UPDATE catalog SET withdrawn=1,withdrawn_reason='renamed',
+                        visibility_withdrawn=0,renamed_withdrawn=1,chosen=NULL,head=NULL,
+                        observed_at=NULL,dirty=1,generation=generation+1
+                        WHERE repo=? AND withdrawn=0""",
+                        (alias,),
+                    )
+            visibility = row["visibility"] or "public"
+            generation = int(row["head_generation"] or 0)
+            catalog_state = self.db.execute(
+                "SELECT chosen,state_generation,state_visibility FROM catalog WHERE repo=?",
+                (row["repo"],),
+            ).fetchone()
+            stale = bool(
+                catalog_state is not None
+                and (
+                    (
+                        catalog_state["chosen"] is not None
+                        and (
+                            catalog_state["state_generation"] is None
+                            or catalog_state["state_visibility"] is None
+                        )
+                    )
+                    or (
+                        catalog_state["state_generation"] is not None
+                        and int(catalog_state["state_generation"]) != generation
+                    )
+                    or (
+                        catalog_state["state_visibility"] is not None
+                        and catalog_state["state_visibility"] != visibility
+                    )
+                )
+            )
+            if visibility != "public":
+                # Private repositories must not appear in public views; an
+                # existing public row is withdrawn with no SHA or reason leak.
+                self.set_visibility(row["repo"], visibility)
+                with self.db:
+                    self.db.execute(
+                        "UPDATE catalog SET state_generation=?,state_visibility=? WHERE repo=?",
+                        (generation, visibility, row["repo"]),
+                    )
+                continue
             self.observe(
                 row["repo"],
                 row["last_seen_sha"],
                 bool(row["unavailable"]),
             )
+            self.set_visibility(row["repo"], "public")
+            latest = row["latest"] if row["latest_spec"] == state.spec else None
+            latest_id = row["latest_id"] if latest is not None else None
             with self.db:
                 self.db.execute(
                     """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
-                    WHERE repo=? AND chosen IS NOT NULL AND chosen NOT IN
-                    (SELECT id FROM evidence WHERE report=?)""",
-                    (row["repo"], row["latest"]),
+                    WHERE repo=? AND chosen IS NOT NULL AND (
+                    ? OR chosen NOT IN (SELECT id FROM evidence WHERE report=?)
+                    OR chosen NOT IN (SELECT id FROM evidence WHERE attempt_id=?))""",
+                    (row["repo"], int(stale), latest, latest_id),
+                )
+                self.db.execute(
+                    "UPDATE catalog SET state_generation=?,state_visibility=? WHERE repo=?",
+                    (generation, visibility, row["repo"]),
                 )
 
         # Commit only after every affected catalog row is durable. A crash
         # before this point safely replays an idempotent partial update.
         with self.db:
+            cleared = self.db.execute(
+                """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
+                WHERE chosen IS NOT NULL AND
+                (state_generation IS NULL OR state_visibility IS NULL)"""
+            ).rowcount
             self.db.execute(
                 "INSERT OR REPLACE INTO settings VALUES('checkpoint',?)",
                 (json.dumps({"id": catalog_id, "spec": state.spec, "offset": upper}),),
             )
+        total += int(cleared)
         return total
 
     def approve(self, state, attempt, expected, raw_dir, key, pub, *, expiry=None):
@@ -432,16 +610,31 @@ class Publisher:
         current = self.db.execute(
             "SELECT * FROM catalog WHERE repo=?", (repo,)
         ).fetchone()
-        if not current or current["unavailable"] or current["head"] != sha:
+        state_repo = state.repository(repo)
+        if (
+            not current
+            or current["unavailable"]
+            or current["withdrawn"]
+            or current["head"] != sha
+            or state_repo is None
+            or state_repo["visibility"] != "public"
+            or state_repo["latest_observed_sha"] != sha
+        ):
             raise ValueError("outdated or unavailable revision")
+        expected_generation = int(state_repo["head_generation"] or 0)
+        if expiry is not None:
+            expiry_epoch = _expiry_epoch(expiry)
+            if expiry_epoch is None or expiry_epoch <= time.time():
+                raise ValueError("expiry must be in the future")
         if self.db.execute(
             "SELECT 1 FROM releases WHERE repo=? AND attempt=?", (repo, attempt)
         ).fetchone():
             raise ValueError("attempt already published")
         if (
             state.conn.execute(
-                "SELECT MAX(id) FROM scans WHERE repo=? AND sha=? AND spec=?",
-                (repo, sha, state.spec),
+                "SELECT MAX(id) FROM scans WHERE repo=? AND sha=? AND action=? "
+                "AND status='completed'",
+                (repo, sha, row["action"]),
             ).fetchone()[0]
             != attempt
         ):
@@ -458,14 +651,22 @@ class Publisher:
         decision = validate(
             doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"]
         )
+        coverage = coverage_summary(doc["meta"], doc.get("decision") or {})
         if decision["outcome"] == "ALLOW" and (
-            doc["meta"].get("complete") is not True or tool_gaps(doc["meta"])
+            doc["meta"].get("complete") is not True
+            or coverage["missing_tools"]
+            or coverage["missing_checks"]
+            or coverage["required_missing"]
         ):
             raise ValueError("incomplete evidence cannot be promoted as ALLOW")
+        check = disclosure.disclosure_check(raw)
+        if check["issues"] or check["public_issues"]:
+            raise ValueError("sensitive fields require a public disclosure derivative")
+        public_bytes = check["public_bytes"]
         with tempfile.TemporaryDirectory() as td:
             report = Path(td) / "report.json"
             bundle = Path(td) / "bundle.json"
-            report.write_bytes(raw)
+            report.write_bytes(public_bytes)
             subprocess.run(
                 [
                     "cosign",
@@ -500,19 +701,33 @@ class Publisher:
         with state.conn, self.db:
             state.conn.execute("BEGIN IMMEDIATE")
             latest = state.conn.execute(
-                """SELECT MAX(id) FROM scans JOIN repos USING(repo)
-              WHERE repo=? AND sha=? AND last_seen_sha=sha AND spec=?""",
-                (repo, sha, state.spec),
+                """SELECT MAX(s.id) FROM scans s JOIN repositories r
+                ON r.canonical_key=s.repo
+                WHERE s.repo=? AND s.sha=? AND s.action=? AND s.status='completed'
+                AND r.latest_observed_sha=s.sha AND r.visibility='public'""",
+                (repo, sha, row["action"]),
             ).fetchone()[0]
-            if latest != attempt or state.get_meta("unavailable:" + repo):
-                raise ValueError("superseded attempt")
+            state_repo = state.repository(repo)
+            if (
+                latest != attempt
+                or state.get_meta("unavailable:" + repo)
+                or state_repo is None
+                or state_repo["visibility"] != "public"
+                or state_repo["latest_observed_sha"] != sha
+                or int(state_repo["head_generation"] or 0) != expected_generation
+            ):
+                raise ValueError("superseded attempt or head changed during signing")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
-            self._add(repo, sha, raw, sig, rel, expiry=expiry)
+            self._add(
+                repo, sha, raw, sig, rel, expiry=expiry, attempt_id=attempt
+            )
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
-                dirty=1,generation=generation+1 WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
-                (expected, repo, sha, current["generation"]),
+                expiry_marked=0,state_generation=?,state_visibility='public',
+                dirty=1,generation=generation+1
+                WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
+                (expected, expected_generation, repo, sha, current["generation"]),
             ).rowcount:
                 raise ValueError("head changed during signing")
 
@@ -537,7 +752,7 @@ class Publisher:
         ref = RepoRef.from_key(repo)
         selected = self._evidence_row(row["chosen"])
         as_of = self._as_of(now)
-        as_of_epoch = parse_ts(as_of).timestamp() if as_of else (now or time.time())
+        as_of_epoch = float(now) if now is not None else time.time()
         withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
         withdrawn_reason = (
             row["withdrawn_reason"] if "withdrawn_reason" in row.keys() else None
@@ -546,12 +761,7 @@ class Publisher:
         head = row["head"]
         observed_at = row["observed_at"] if "observed_at" in row.keys() else None
         expiry = selected.get("expiry") if selected else None
-        expired = False
-        if expiry:
-            try:
-                expired = parse_ts(expiry).timestamp() <= as_of_epoch
-            except ValueError:
-                expired = False
+        expired = _expiry_expired(expiry, as_of_epoch) if selected else False
         if withdrawn:
             status, freshness, reason = "withdrawn", "withdrawn", withdrawn_reason
         elif unavailable:
@@ -653,36 +863,55 @@ class Publisher:
         }
         return view
 
-    def summary(self, row):
+    def summary(self, row, *, now: float | None = None):
         selected = self._evidence_row(row["chosen"])
-        status = (
-            "unavailable"
-            if row["unavailable"]
-            else ("historical" if not row["head"] else "pending")
-        )
+        as_of_epoch = float(now) if now is not None else time.time()
+        withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
+        unavailable = bool(row["unavailable"])
+        head = row["head"]
+        expiry = selected.get("expiry") if selected else None
+        expired = _expiry_expired(expiry, as_of_epoch) if selected else False
+        if withdrawn:
+            status, freshness = "withdrawn", "withdrawn"
+        elif unavailable:
+            status, freshness = "unavailable", "unavailable"
+        elif not head:
+            status, freshness = "never_resolved", "never_resolved"
+        elif selected is None or selected["sha"] != head:
+            status, freshness = "pending", "pending"
+        elif expired:
+            status, freshness = "stale", "stale"
+        else:
+            status, freshness = "verified_current", "current"
         result = {
             "repo": row["repo"],
             "page": "repo/" + slug(row["repo"]) + ".html",
-            "head": row["head"],
+            "head": head,
             "status": status,
+            "freshness": freshness,
+            "availability": (
+                "withdrawn"
+                if withdrawn
+                else "unavailable"
+                if unavailable
+                else "available"
+            ),
+            "observed_at": row["observed_at"] if "observed_at" in row.keys() else None,
         }
-        if selected and selected["sha"] == row["head"] and not row["unavailable"]:
-            result.update(status="assessed", assessment=dict(selected))
+        if selected and selected["sha"] == head and not unavailable and not withdrawn:
+            result.update(
+                status=status,
+                assessment=dict(selected),
+                risk=selected["risk"],
+                outcome=selected["outcome"],
+                action=selected["action"],
+                complete=bool(selected["complete"]),
+            )
         try:
             ref = RepoRef.from_key(row["repo"])
-            result.update(
-                provider=ref.provider,
-                host=ref.host,
-                freshness=result["status"],
-                availability="unavailable" if row["unavailable"] else "available",
-                observed_at=row["observed_at"] if "observed_at" in row.keys() else None,
-                risk=selected["risk"] if selected else None,
-                outcome=selected["outcome"] if selected else None,
-                action=selected["action"] if selected else None,
-                complete=bool(selected["complete"]) if selected else None,
-            )
+            result.update(provider=ref.provider, host=ref.host)
         except ValueError:
-            pass
+            result.update(provider="unknown", host="unknown")
         return result
 
     def _public_report(self, evidence_row):
@@ -700,8 +929,12 @@ class Publisher:
             self.last_stats["bytes_read"] = (
                 self.last_stats.get("bytes_read", 0) + len(raw)
             )
+            doc = json.loads(raw)
+            if doc.get("schema") == disclosure.PUBLIC_SCHEMA:
+                weight = doc.get("weight") if isinstance(doc.get("weight"), dict) else {}
+                return doc, weight
             public = disclosure.project_report(raw)
-            weight = weight_summary(json.loads(raw))
+            weight = weight_summary(doc)
             return public, weight
         except (OSError, ValueError):
             return None, None
@@ -744,6 +977,47 @@ class Publisher:
             )
         return chunks
 
+    @staticmethod
+    def _empty_counts() -> dict[str, Any]:
+        return {
+            "repos": 0,
+            "verified_current": 0,
+            "pending": 0,
+            "never_resolved": 0,
+            "unavailable": 0,
+            "withdrawn": 0,
+            "partial": 0,
+            "providers": {},
+            "risks": {},
+            "outcomes": {},
+        }
+
+    @staticmethod
+    def _adjust_counts(counts: dict[str, Any], entries: list[dict[str, Any]], sign: int) -> None:
+        counts["repos"] = int(counts.get("repos", 0)) + sign * len(entries)
+        for entry in entries:
+            status = entry.get("status")
+            if status == "verified_current":
+                counts["verified_current"] = int(counts.get("verified_current", 0)) + sign
+                if entry.get("complete") is False:
+                    counts["partial"] = int(counts.get("partial", 0)) + sign
+                risk = entry.get("risk") or "unknown"
+                outcomes = entry.get("outcome") or "advisory"
+                risks = counts.setdefault("risks", {})
+                risks[risk] = int(risks.get(risk, 0)) + sign
+                out = counts.setdefault("outcomes", {})
+                out[outcomes] = int(out.get(outcomes, 0)) + sign
+            elif status in ("pending", "stale"):
+                counts["pending"] = int(counts.get("pending", 0)) + sign
+            elif status in ("never_resolved", "unavailable", "withdrawn"):
+                counts[status] = int(counts.get(status, 0)) + sign
+            provider = entry.get("provider") or "unknown"
+            providers = counts.setdefault("providers", {})
+            providers[provider] = int(providers.get(provider, 0)) + sign
+        for mapping in ("providers", "risks", "outcomes"):
+            table = counts.get(mapping) or {}
+            counts[mapping] = {k: v for k, v in sorted(table.items()) if v}
+
     def _rebuild_search_v1(self, prefixes: set[str], now: float | None = None) -> dict[str, Any]:
         index_path = self.out / "v1/search/index.json"
         if index_path.exists():
@@ -755,16 +1029,40 @@ class Publisher:
             index = {"prefix_map": {}, "shards": {}}
         prefix_map = dict(index.get("prefix_map") or {})
         shards = dict(index.get("shards") or {})
+        incremental = isinstance(index.get("counts"), dict)
+        counts = (
+            json.loads(json.dumps(index["counts"]))
+            if incremental
+            else self._empty_counts()
+        )
         for prefix in sorted(prefixes):
+            old_paths = list(prefix_map.get(prefix) or [])
+            old_entries: list[dict[str, Any]] = []
+            if incremental:
+                for old in old_paths:
+                    try:
+                        old_doc = json.loads((self.out / old).read_bytes())
+                        if not isinstance(old_doc, list):
+                            incremental = False
+                            break
+                        old_entries.extend(old_doc)
+                    except (OSError, ValueError):
+                        incremental = False
+                        break
+                if not incremental:
+                    break
+                self._adjust_counts(counts, old_entries, -1)
+            for old in old_paths:
+                shards.pop(old, None)
             rows = self.db.execute(
                 "SELECT c.* FROM prefixes p JOIN catalog c ON c.repo=p.repo "
                 "WHERE p.prefix=? ORDER BY c.repo",
                 (prefix,),
             ).fetchall()
-            old_paths = prefix_map.get(prefix) or []
-            for old in old_paths:
-                shards.pop(old, None)
-            entries = [self.summary(r) for r in rows]
+            self.last_stats["rows_examined"] = (
+                self.last_stats.get("rows_examined", 0) + len(old_entries) + len(rows)
+            )
+            entries = [self.summary(r, now=now) for r in rows]
             entries.sort(key=lambda e: e["repo"])
             new_paths = []
             for start in range(0, len(entries), SHARD_LIMIT):
@@ -778,7 +1076,10 @@ class Publisher:
                 prefix_map[prefix] = new_paths
             else:
                 prefix_map.pop(prefix, None)
-        counts = self._search_counts(now=now)
+            if incremental:
+                self._adjust_counts(counts, entries, 1)
+        if not incremental:
+            counts = self._search_counts(now=now)
         doc = {
             "schema": "search-index",
             "schema_version": 1,
@@ -850,17 +1151,18 @@ class Publisher:
             "outcomes": dict(sorted(outcomes.items())),
         }
 
-    def _rebuild_legacy_search(self, buckets: set[str], refs: dict[str, str], full: bool):
+    def _rebuild_legacy_search(
+        self, buckets: set[str], refs: dict[str, str], full: bool, now: float | None = None
+    ):
         for bucket in sorted(buckets):
-            data = encode(
-                [
-                    self.summary(r)
-                    for r in self.db.execute(
-                        "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
-                        (bucket,),
-                    )
-                ]
+            rows = self.db.execute(
+                "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
+                (bucket,),
+            ).fetchall()
+            self.last_stats["rows_examined"] = (
+                self.last_stats.get("rows_examined", 0) + len(rows)
             )
+            data = encode([self.summary(r, now=now) for r in rows])
             name = "search/" + digest(data) + ".json"
             self._store(name, data)
             refs[bucket] = name
@@ -875,6 +1177,7 @@ class Publisher:
             "files_read": 0,
             "raw_reports_read": 0,
             "repos_rendered": 0,
+            "rows_examined": 0,
         }
         renderer_row = self.db.execute(
             "SELECT value FROM settings WHERE key='renderer_version'"
@@ -891,10 +1194,28 @@ class Publisher:
         v1_pointer = self.out / "v1/manifest.json"
         if full or not pointer.exists():
             with self.db:
-                self.db.execute("UPDATE catalog SET dirty=1")
+                self.db.execute("UPDATE catalog SET dirty=1,expiry_marked=0")
                 self.db.execute("DELETE FROM chunks")
+        eval_epoch = float(now) if now is not None else time.time()
         with self.db:
+            for expiry_row in self.db.execute(
+                "SELECT c.repo,c.expiry_marked,e.expiry FROM catalog c "
+                "JOIN evidence e ON e.id=c.chosen WHERE e.expiry IS NOT NULL"
+            ):
+                expired = _expiry_expired(expiry_row["expiry"], eval_epoch)
+                if expired and not expiry_row["expiry_marked"]:
+                    self.db.execute(
+                        "UPDATE catalog SET dirty=1,expiry_marked=1,"
+                        "generation=generation+1 WHERE repo=? AND dirty=0",
+                        (expiry_row["repo"],),
+                    )
+                elif not expired and expiry_row["expiry_marked"]:
+                    self.db.execute(
+                        "UPDATE catalog SET expiry_marked=0 WHERE repo=?",
+                        (expiry_row["repo"],),
+                    )
             dirty = self.db.execute("SELECT * FROM catalog WHERE dirty=1").fetchall()
+        self.last_stats["rows_examined"] = len(dirty)
         if not dirty and pointer.exists() and v1_pointer.exists() and not renderer_changed:
             return 0
         if full or not pointer.exists():
@@ -983,8 +1304,8 @@ class Publisher:
             affected_prefixes.add(repo_prefix(repo))
             processed.append((repo, int(row["generation"] or 0)))
         if processed or full or not pointer.exists():
-            self._rebuild_legacy_search(affected_buckets, refs, full)
-            self._rebuild_search_v1(affected_prefixes, now=now)
+            self._rebuild_legacy_search(affected_buckets, refs, full, now=now)
+            search_doc = self._rebuild_search_v1(affected_prefixes, now=now)
             self._write("index.html", INDEX.encode())
             self._write(
                 "llms.txt",
@@ -993,7 +1314,7 @@ class Publisher:
             legacy_manifest = encode({"schema": 1, "shards": refs})
             self._store("manifests/" + digest(legacy_manifest) + ".json", legacy_manifest)
             self._write("manifest.json", legacy_manifest, fsync=True)
-            counts = self._search_counts(now=now)
+            counts = search_doc["counts"]
             v1_manifest = {
                 "schema": "catalog-manifest",
                 "schema_version": 1,
@@ -1023,32 +1344,7 @@ class Publisher:
 
 
 def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
-    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
-    weight = meta.get("weight") if isinstance(meta.get("weight"), dict) else {}
-
-    def pick(*keys):
-        for source in (weight, meta):
-            for key in keys:
-                if key in source:
-                    value = source[key]
-                    if isinstance(value, (dict, list)):
-                        text = disclosure.sanitize_text(json.dumps(value, sort_keys=True))
-                    else:
-                        text = disclosure.sanitize_text(value)
-                    if text is not None:
-                        return text
-        return None
-
-    return {
-        "format": pick("format", "model_format", "file_format"),
-        "size": pick("size", "total_size"),
-        "bytes_inspected": pick("bytes_inspected", "inspected_bytes"),
-        "parsed_metadata": pick("parsed_metadata", "metadata"),
-        "shard_completeness": pick("shard_completeness", "shards", "shard_complete"),
-        "loader_risk": pick("loader_risk", "loader"),
-        "template_risk": pick("template_risk", "template"),
-        "unsupported": pick("unsupported", "unsupported_portions"),
-    }
+    return disclosure.weight_summary(doc)
 
 
 def _next_step(view: dict[str, Any]) -> str:
@@ -1336,8 +1632,9 @@ async function loadShards(paths){for(const p of paths){if(loaded.has(p))continue
 async function loadQuery(q){
   if(!index)index=await read('v1/search/index.json');
   const prefix=(q||'').slice(0,2).toLowerCase();
-  if(prefix.length===2&&index.prefix_map[prefix])await loadShards(index.prefix_map[prefix]);
-  else await loadShards(Object.keys(index.shards));
+  if(prefix.length<2){msg.textContent='Enter at least 2 characters to search repositories.';return false}
+  if(index.prefix_map[prefix])await loadShards(index.prefix_map[prefix]);
+  return true;
 }
 function render(){
   const q=input.value.trim().toLowerCase();
@@ -1364,7 +1661,7 @@ function render(){
 }
 function syncUrl(){const p=new URLSearchParams();for(const [k,el] of [['q',input],['provider',provider],['risk',risk],['status',status],['coverage',coverage],['sort',sort]])if(el.value)p.set(k,el.value);history.replaceState(null,'',p.toString()?'?'+p:'./')}
 function fromUrl(){const p=new URLSearchParams(location.search);input.value=p.get('q')||'';provider.value=p.get('provider')||'';risk.value=p.get('risk')||'';status.value=p.get('status')||'';coverage.value=p.get('coverage')||'';sort.value=p.get('sort')||'repo'}
-async function refresh(){start=0;await loadQuery(input.value);render();syncUrl()}
+async function refresh(){start=0;const ok=await loadQuery(input.value);if(!ok){items=[];filtered=[];list.replaceChildren();byId('prev').disabled=true;byId('next').disabled=true;syncUrl();return}render();syncUrl()}
 input.oninput=()=>{refresh()};
 for(const el of [provider,risk,status,coverage,sort])el.onchange=()=>{start=0;render();syncUrl()};
 byId('reset').onclick=()=>{for(const el of [input,provider,risk,status,coverage])el.value='';sort.value='repo';refresh()};
@@ -1375,8 +1672,8 @@ window.addEventListener('popstate',async()=>{fromUrl();await refresh();render()}
   index=await read('v1/search/index.json');
   for(const p of Object.keys(index.counts.providers||{})){const o=document.createElement('option');o.value=p;o.textContent=p;provider.append(o)}
   fromUrl();
-  await loadQuery(input.value);
-  render();
+  const ok=await loadQuery(input.value);
+  if(ok)render();else{byId('prev').disabled=true;byId('next').disabled=true}
 })().catch(()=>msg.textContent='Catalog unavailable. Retry later or run the CLI locally.');
 </script></body></html>"""
 )
