@@ -442,6 +442,34 @@ def _approval_matches(
     return approval
 
 
+def _carried_object_valid(state: State, obj: dict[str, Any]) -> bool:
+    repo = obj.get("repo")
+    sha = obj.get("sha")
+    action = obj.get("action")
+    if not isinstance(repo, str) or not isinstance(sha, str):
+        return False
+    current = state.repository(repo)
+    if (
+        current is None
+        or current["visibility"] != "public"
+        or current["latest_observed_sha"] != sha
+    ):
+        return False
+    return (
+        state.valid_approval(
+            repo,
+            sha,
+            obj.get("report_digest") or "",
+            obj.get("disclosure_digest"),
+            action=action,
+            spec_hash=obj.get("spec_hash"),
+            release_policy=obj.get("release_policy"),
+            head_generation=obj.get("head_generation"),
+        )
+        is not None
+    )
+
+
 def publish_release(
     state: State,
     origin: Any,
@@ -480,32 +508,11 @@ def publish_release(
     previous_withdrawals: list[dict[str, Any]] = []
     if previous_doc:
         for obj in previous_doc.get("objects", []):
-            if not isinstance(obj, dict):
+            if not isinstance(obj, dict) or not _carried_object_valid(state, obj):
                 continue
             repo = obj.get("repo")
             sha = obj.get("sha")
             action = obj.get("action")
-            if not isinstance(repo, str) or not isinstance(sha, str):
-                continue
-            current = state.repository(repo)
-            if (
-                current is None
-                or current["visibility"] != "public"
-                or current["latest_observed_sha"] != sha
-            ):
-                continue
-            approval = state.valid_approval(
-                repo,
-                sha,
-                obj.get("report_digest") or "",
-                obj.get("disclosure_digest"),
-                action=action,
-                spec_hash=obj.get("spec_hash"),
-                release_policy=obj.get("release_policy"),
-                head_generation=obj.get("head_generation"),
-            )
-            if approval is None:
-                continue
             objects[(repo, sha, action or "")] = dict(obj)
         previous_withdrawals = [
             dict(item)
@@ -532,17 +539,55 @@ def publish_release(
         if entry.get("disclosure_digest") and entry["disclosure_digest"] != public_digest:
             raise ReleaseError("disclosure_digest_mismatch")
         approval = _approval_matches(state, entry, raw_digest, public_digest)
-        bundle = signer.sign(public_bytes)
-        if not signer.verify(public_bytes, bundle):
-            raise ReleaseError("signer_verification_failed")
+        try:
+            public_doc = json.loads(public_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ReleaseError("disclosure_projection_mismatch") from exc
+        if not isinstance(public_doc, dict):
+            raise ReleaseError("disclosure_projection_mismatch")
+        if (
+            public_doc.get("repository") != repo
+            or (public_doc.get("observed") or {}).get("sha") != sha
+        ):
+            raise ReleaseError("report_identity_mismatch")
+        if action is not None and public_doc.get("action") != action:
+            raise ReleaseError("report_action_mismatch")
+        coverage = (
+            public_doc.get("coverage")
+            if isinstance(public_doc.get("coverage"), dict)
+            else {}
+        )
+        if public_doc.get("outcome") == "ALLOW" and not coverage.get(
+            "public_allow_eligible"
+        ):
+            raise ReleaseError("incomplete_favorable_authorization")
         path = _object_path(repo, sha, public_digest)
         bundle_path = _bundle_path(path)
-        origin.put(path, public_bytes)
-        origin.put(bundle_path, bundle)
-        if origin.get(path) != public_bytes:
-            raise ReleaseError("destination_object_mismatch")
-        if not verifier.verify(origin.get(path), origin.get(bundle_path)):
-            raise ReleaseError("destination_signature_invalid")
+        if origin.exists(path):
+            existing_public = origin.get(path)
+            if existing_public != public_bytes:
+                raise ReleaseError("destination_object_mismatch")
+            if origin.exists(bundle_path):
+                bundle = origin.get(bundle_path)
+                if not verifier.verify(existing_public, bundle):
+                    raise ReleaseError("destination_signature_invalid")
+            else:
+                bundle = signer.sign(public_bytes)
+                if not signer.verify(public_bytes, bundle):
+                    raise ReleaseError("signer_verification_failed")
+                origin.put(bundle_path, bundle)
+                if not verifier.verify(origin.get(path), origin.get(bundle_path)):
+                    raise ReleaseError("destination_signature_invalid")
+        else:
+            bundle = signer.sign(public_bytes)
+            if not signer.verify(public_bytes, bundle):
+                raise ReleaseError("signer_verification_failed")
+            origin.put(path, public_bytes)
+            origin.put(bundle_path, bundle)
+            if origin.get(path) != public_bytes:
+                raise ReleaseError("destination_object_mismatch")
+            if not verifier.verify(origin.get(path), origin.get(bundle_path)):
+                raise ReleaseError("destination_signature_invalid")
         record = {
             "repo": repo,
             "sha": sha,
@@ -610,6 +655,40 @@ def publish_release(
         ):
             raise ReleaseError("head_changed_before_pointer")
         _approval_matches(state, entry, record["report_digest"], record["disclosure_digest"])
+    final_objects = [obj for obj in object_list if _carried_object_valid(state, obj)]
+    if len(final_objects) != len(object_list):
+        object_list = final_objects
+        manifest_bytes = build_manifest(
+            generation=generation,
+            parent_digest=parent_digest,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            freshness_policy=freshness_policy,
+            snapshot_id=snapshot_id,
+            ui_version=ui_version,
+            authority=authority,
+            writer_fencing_token=fencing_token,
+            objects=object_list,
+            shards=shards or [],
+            withdrawals=previous_withdrawals,
+            recovery=recovery,
+        )
+        manifest_bundle = signer.sign(manifest_bytes)
+        manifest_digest = sha256_hex(manifest_bytes)
+        manifest_path, manifest_bundle_path = _manifest_paths(manifest_digest)
+        origin.put(manifest_path, manifest_bytes)
+        origin.put(manifest_bundle_path, manifest_bundle)
+        verify_manifest(
+            origin.get(manifest_path),
+            origin.get(manifest_bundle_path),
+            verifier,
+            expected_authority=authority,
+            expected_fencing_token=fencing_token,
+            previous_manifest=previous_bytes,
+            previous_digest=parent_digest,
+            now=now,
+            recovery=recovery,
+        )
     pointer_raw = _pointer_bytes(
         generation=generation,
         manifest_digest=manifest_digest,
@@ -688,7 +767,9 @@ def publish_withdrawal(
     objects = [
         obj
         for obj in previous_doc.get("objects", [])
-        if not (obj.get("repo") == repo and obj.get("sha") == sha)
+        if isinstance(obj, dict)
+        and not (obj.get("repo") == repo and obj.get("sha") == sha)
+        and _carried_object_valid(state, obj)
     ]
     withdrawals = list(previous_doc.get("withdrawals", []))
     withdrawal = {

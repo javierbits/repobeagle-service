@@ -151,10 +151,19 @@ branches before this handback:
   required_checks are malformed; Windows and `file=/...` weight paths are
   rejected; carried release objects are revalidated against current public
   head/generation and approvals so revoked repositories are dropped.
+- **Ninth Codex review findings:** multi-step renames resolve the durable
+  canonical key, alias all old keys, move the legacy row, and touch every
+  changed key; legacy nullable `state_generation` rows with selected evidence
+  are cleared on first sync; quoted/one-segment/Windows/`file=` weight paths are
+  rejected; release publication validates report identity/action and refuses
+  incomplete ALLOW, reuses a verified immutable bundle for identical bytes,
+  revalidates all objects after `before_pointer` (rebuilding the manifest if
+  carried objects were revoked), and withdrawals filter revoked carried
+  objects.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **202 tests passed on Python 3.11 and
+- Local full suite after final edits: **205 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

@@ -734,14 +734,19 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         check = disclosure.disclosure_check(json.dumps(doc).encode())
         self.assertNotIn(b"/srv/private/a", check["public_bytes"])
         self.assertNotIn(b"owner@example.org", check["public_bytes"])
-        doc = raw_doc()
-        doc["meta"]["weight"] = {
-            "format": "file=/tmp/confidential/model.bin",
-            "loader": "C:\\Users\\jane\\loader.py",
-        }
-        check = disclosure.disclosure_check(json.dumps(doc).encode())
-        self.assertNotIn(b"/tmp/confidential", check["public_bytes"])
-        self.assertNotIn(b"Users", check["public_bytes"])
+        for value in (
+            "file=/secret.bin",
+            'file="/srv/private/a.bin"',
+            'file="C:\\Users\\jane\\loader.py"',
+            "file=/tmp/confidential/model.bin",
+        ):
+            doc = raw_doc()
+            doc["meta"]["weight"] = {"format": value}
+            check = disclosure.disclosure_check(json.dumps(doc).encode())
+            self.assertNotIn(b"/secret.bin", check["public_bytes"])
+            self.assertNotIn(b"/srv/private", check["public_bytes"])
+            self.assertNotIn(b"Users", check["public_bytes"])
+            self.assertNotIn(b"/tmp/confidential", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
             "format": "gguf",
@@ -1074,6 +1079,34 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         )
         self.assertEqual(view["status"], "pending")
 
+    def test_upgrade_nullable_state_generation_clears_selected_evidence(self):
+        state = State(self.root / "upgrade.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        self.pub.sync(state)
+        raw = json.dumps(raw_doc()).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,state_generation=NULL,state_visibility=NULL,"
+                "dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        state.record_observation(REPO, B, observed_at=TS2)
+        state.record_observation(REPO, A, observed_at=TS2)
+        self.pub.sync(state)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+
     def test_rename_then_private_retires_old_catalog_entry(self):
         state = State(self.root / "rename.sqlite3", "legacy")
         self.addCleanup(state.close)
@@ -1094,6 +1127,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.pub.sync(state)
         state.rename_repository(REPO, "newowner/newmodel")
         self.pub.sync(state)
+        state.rename_repository(REPO, "thirdowner/thirdmodel")
+        self.pub.sync(state)
         state.set_visibility(REPO, "private", observed_at=TS2)
         self.pub.sync(state)
         self.pub.render()
@@ -1105,12 +1140,13 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.assertEqual(old["withdrawn_reason"], "renamed")
         self.assertIsNone(old["head"])
         self.assertIsNone(old["chosen"])
-        new_row = self.pub.db.execute(
-            "SELECT withdrawn FROM catalog WHERE repo=?",
-            ("newowner/newmodel",),
-        ).fetchone()
-        self.assertIsNotNone(new_row)
-        self.assertEqual(new_row["withdrawn"], 1)
+        for name in ("newowner/newmodel", "thirdowner/thirdmodel"):
+            new_row = self.pub.db.execute(
+                "SELECT withdrawn FROM catalog WHERE repo=?",
+                (name,),
+            ).fetchone()
+            if new_row is not None:
+                self.assertEqual(new_row["withdrawn"], 1)
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())

@@ -78,8 +78,11 @@
 - `publish_release` requires valid, current approval bindings, signs public
   bytes, verifies from the destination, builds/signs/verifies the manifest,
   rechecks approvals and heads immediately before selection, revalidates
-  carried previous objects (dropping revoked/private/head-changed entries),
-  then performs a compare-and-swap pointer update. Any failure before the pointer leaves the
+  carried previous objects (dropping revoked/private/head-changed entries and
+  rebuilding the manifest if a revocation occurs during signing), verifies
+  public report identity/action and ALLOW coverage, reuses verified immutable
+  bundles for identical bytes, then performs a compare-and-swap pointer
+  update. Any failure before the pointer leaves the
   previous generation serving. Retries are idempotent because immutable object
   writes verify existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the
