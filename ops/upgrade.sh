@@ -47,9 +47,10 @@ rollback_dir=""
 modes_before=0
 timer_state_file=""
 units_backup_file=""
-staging=""
+staging_name=""
 release_root=""
 data_real_root=""
+data_fd=""
 release_fd=""
 
 has_systemctl() {
@@ -144,27 +145,82 @@ resolve_release_root() {
   return 0
 }
 
-verify_release_root_fd() {
-  python3 - "$release_root" "$release_fd" <<'PY'
+verify_dir_fd() {
+  python3 - "$1" "$2" "$3" <<'PY'
 import os
 import sys
 
-root, fd = sys.argv[1], int(sys.argv[2])
+root, fd, message = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 try:
     path_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 except OSError:
-    raise SystemExit("releases root changed during validation")
+    raise SystemExit(message)
 try:
     if not os.path.samestat(os.fstat(fd), os.fstat(path_fd)):
-        raise SystemExit("releases root changed during validation")
+        raise SystemExit(message)
 finally:
     os.close(path_fd)
 PY
 }
 
+verify_release_root_fd() {
+  verify_dir_fd "$release_root" "$release_fd" "releases root changed during validation"
+}
+
+verify_data_root_fd() {
+  verify_dir_fd "$data_real_root" "$data_fd" "data directory changed during validation"
+}
+
 open_release_root_fd() {
   exec {release_fd}<"$release_root" || return 1
   verify_release_root_fd
+}
+
+open_data_root_fd() {
+  exec {data_fd}<"$data_real_root" || return 1
+  verify_data_root_fd
+}
+
+create_staging_fd() {
+  python3 - "$data_fd" "$release_id" <<'PY'
+import os
+import secrets
+import sys
+
+fd, rid = int(sys.argv[1]), sys.argv[2]
+for _ in range(64):
+    name = f".release-stage-{rid}-{secrets.token_hex(6)}"
+    try:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    except FileExistsError:
+        continue
+    print(name)
+    break
+else:
+    raise SystemExit("could not allocate staging directory")
+PY
+}
+
+remove_staging_fd() {
+  if [[ -z "$staging_name" || -z "$data_fd" ]]; then
+    return 0
+  fi
+  python3 - "$data_fd" "$staging_name" <<'PY'
+import os
+import shutil
+import stat
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+if stat.S_ISDIR(info.st_mode):
+    shutil.rmtree(name, dir_fd=fd)
+else:
+    os.unlink(name, dir_fd=fd)
+PY
 }
 
 check_release_slot() {
@@ -197,18 +253,23 @@ PY
 }
 
 move_release_fd() {
-  python3 - "$release_fd" "$1" "$2" <<'PY'
+  python3 - "$data_fd" "$1" "$release_fd" "$2" <<'PY'
 import os
 import sys
 
-fd, source, destination = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+src_fd, source, dst_fd, destination = (
+    int(sys.argv[1]),
+    sys.argv[2],
+    int(sys.argv[3]),
+    sys.argv[4],
+)
 try:
-    os.stat(destination, dir_fd=fd, follow_symlinks=False)
+    os.stat(destination, dir_fd=dst_fd, follow_symlinks=False)
 except FileNotFoundError:
     pass
 else:
     raise SystemExit("release already exists: " + destination)
-os.rename(source, destination, dst_dir_fd=fd)
+os.rename(source, destination, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
 PY
 }
 
@@ -303,8 +364,10 @@ restore_runtime_from_backup() {
 cleanup() {
   rc=$?
   trap - EXIT
-  if [[ -n "$staging" && -n "$data_real_root" && "$staging" == "$data_real_root"/.release-stage-* ]]; then
-    rm -rf -- "$staging"
+  if [[ -n "$staging_name" && -n "$data_fd" ]]; then
+    if ! remove_staging_fd; then
+      echo "failed to clean staging directory" >&2
+    fi
   fi
   if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
     if [[ $switched -eq 1 ]]; then
@@ -408,14 +471,16 @@ case "$cmd" in
     release_id=${release_id:-$(date -u +%Y%m%dT%H%M%SZ)}
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     resolve_release_root create || exit 1
+    open_data_root_fd || exit 1
     open_release_root_fd || exit 1
     check_release_slot "$release_id" || exit 1
-    staging=$(mktemp -d "$data_real_root/.release-stage-${release_id}-XXXXXX") || exit 1
-    python3 -m rb_service.deploy stage "$repo_root" "$staging" --commit "$commit"
+    staging_name=$(create_staging_fd) || exit 1
+    python3 -m rb_service.deploy stage "$repo_root" "/proc/self/fd/$data_fd/$staging_name" --commit "$commit"
+    verify_data_root_fd || exit 1
     verify_release_root_fd || exit 1
     check_release_slot "$release_id" || exit 1
-    move_release_fd "$staging" "$release_id"
-    staging=""
+    move_release_fd "$staging_name" "$release_id"
+    staging_name=""
     release="/proc/self/fd/$release_fd/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"

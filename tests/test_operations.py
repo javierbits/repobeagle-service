@@ -1109,6 +1109,8 @@ class DeployTests(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(result.returncode, 0)
+            if not failing:
+                self.assertIn("releases root changed during validation", result.stderr)
             self.assertEqual(sentinel.read_text(), "keep")
             self.assertFalse((external / "r1").exists())
             self.assertFalse((external / ".r1.tmp").exists())
