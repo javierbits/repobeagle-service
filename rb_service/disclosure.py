@@ -201,7 +201,7 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
             or "\\" in text
             or "~" in text
             or ("/" in text and not re.fullmatch(r"\d+/\d+", text))
-            or re.search(r"(?:^|[\s=(\"'`])(?:file|path|https?|ftp):", text, re.I)
+            or re.search(r"(?<![A-Za-z0-9_])(?:file|path|https?|ftp):", text, re.I)
             or re.match(r"^[A-Za-z]:", text)
         ):
             return None
@@ -336,6 +336,7 @@ def project_report(
     )
     expected_subject = "git-sha1:" + commit
     outer_missing = decision.get("missing_checks")
+    merged_missing = list(outer_missing) if isinstance(outer_missing, list) else []
     for decision_action, safety_decision in safety_decisions.items():
         if not isinstance(safety_decision, dict):
             continue
@@ -358,12 +359,16 @@ def project_report(
                 raise ValueError("conflicting safety decision")
             if outcomes and next(iter(outcomes)) == "ALLOW" and safety_missing:
                 raise ValueError("conflicting safety decision")
+            merged_missing.extend(safety_missing)
         risk_value = safety_decision.get("risk")
         if risk_value is not None and risk_value != (
             doc.get("risk") or doc.get("verdict")
         ):
             raise ValueError("conflicting safety decision")
-    coverage = coverage_summary(meta, decision)
+    effective_decision = dict(decision)
+    if merged_missing:
+        effective_decision["missing_checks"] = sorted(set(merged_missing))
+    coverage = coverage_summary(meta, effective_decision)
     findings = doc.get("findings")
     public_findings = []
     if isinstance(findings, list):

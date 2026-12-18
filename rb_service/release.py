@@ -481,19 +481,41 @@ def _carried_object_valid(state: State, obj: dict[str, Any]) -> bool:
         or current["latest_observed_sha"] != sha
     ):
         return False
-    return (
-        state.valid_approval(
-            repo,
-            sha,
-            obj.get("report_digest") or "",
-            obj.get("disclosure_digest"),
-            action=action,
-            spec_hash=obj.get("spec_hash"),
-            release_policy=obj.get("release_policy"),
-            head_generation=obj.get("head_generation"),
-        )
-        is not None
+    approval = state.valid_approval(
+        repo,
+        sha,
+        obj.get("report_digest") or "",
+        obj.get("disclosure_digest"),
+        action=action,
+        spec_hash=obj.get("spec_hash"),
+        release_policy=obj.get("release_policy"),
+        head_generation=obj.get("head_generation"),
     )
+    if approval is None:
+        return False
+    marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
+    if marker_raw:
+        try:
+            marker = json.loads(marker_raw)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(marker, dict) or not isinstance(
+            marker.get("prepared_at"), str
+        ):
+            return False
+        reviewed_at = approval.get("reviewed_at")
+        try:
+            if not reviewed_at or parse_ts(reviewed_at) <= parse_ts(
+                marker["prepared_at"]
+            ):
+                return False
+            if isinstance(marker.get("settled_at"), str) and parse_ts(
+                reviewed_at
+            ) <= parse_ts(marker["settled_at"]):
+                return False
+        except (ValueError, TypeError):
+            return False
+    return True
 
 
 def _object_origin_valid(origin: Any, verifier: Any, obj: dict[str, Any]) -> bool:
@@ -739,6 +761,8 @@ def publish_release(
                                     (o.get("repo"), o.get("sha"), o.get("action"))
                                     for o in previous_manifest.get("objects", [])
                                     if isinstance(o, dict)
+                                    and _carried_object_valid(state, o)
+                                    and _object_origin_valid(origin, verifier, o)
                                 }
                                 expected_keys |= {
                                     (e["repo"], e["sha"], e.get("action"))
@@ -1013,7 +1037,7 @@ def publish_release(
             if _carried_object_valid(state, obj)
             and _object_origin_valid(origin, verifier, obj)
         ]
-        new_removed = set(removed_repos)
+        new_removed = set(removed_repos) | _private_repo_keys(state)
         new_refs = set(removed_refs)
         for obj in object_list:
             if obj not in final_objects and isinstance(obj.get("repo"), str):
@@ -1146,19 +1170,20 @@ def publish_withdrawal(
                 previous_pointer_digest, known = None, False
             if known and previous_pointer_digest == expected_previous_digest:
                 withdrawals_list = current_manifest.get("withdrawals", [])
-                last_withdrawal = (
-                    withdrawals_list[-1]
-                    if isinstance(withdrawals_list, list) and withdrawals_list
-                    else None
-                )
-                if (
-                    isinstance(last_withdrawal, dict)
-                    and last_withdrawal.get("repo") == repo
-                    and last_withdrawal.get("sha") == sha
-                    and last_withdrawal.get("reason") == reason
-                ):
-                    state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
-                    state.invalidate_assessments(repo, f"withdrawn:{reason}")
+                candidate_withdrawal = None
+                if isinstance(withdrawals_list, list):
+                    for item in withdrawals_list:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("repo") == repo
+                            and item.get("sha") == sha
+                            and item.get("reason") == reason
+                            and item.get("reference_digest")
+                            == current_manifest.get("parent_digest")
+                        ):
+                            candidate_withdrawal = item
+                            break
+                if isinstance(candidate_withdrawal, dict):
                     marker_raw = state.get_meta(f"withdrawal:{repo}:{sha}")
                     try:
                         existing_marker = (
@@ -1166,22 +1191,33 @@ def publish_withdrawal(
                         )
                     except (TypeError, ValueError):
                         existing_marker = None
-                    if not isinstance(existing_marker, dict):
-                        existing_marker = {}
-                    existing_marker.update(
-                        {
-                            "prepared_at": existing_marker.get("prepared_at")
-                            or last_withdrawal.get("withdrawn_at")
-                            or utcnow(),
-                            "settled_at": utcnow(),
-                            "reason": reason,
-                            "manifest_digest": pointer["manifest_digest"],
-                        }
+                    already_settled = (
+                        isinstance(existing_marker, dict)
+                        and isinstance(existing_marker.get("settled_at"), str)
+                        and existing_marker.get("manifest_digest")
+                        == pointer["manifest_digest"]
                     )
-                    state.set_meta(
-                        f"withdrawal:{repo}:{sha}",
-                        json.dumps(existing_marker, sort_keys=True),
-                    )
+                    if not already_settled:
+                        state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
+                        state.invalidate_assessments(
+                            repo, f"withdrawn:{reason}", sha=sha
+                        )
+                        if not isinstance(existing_marker, dict):
+                            existing_marker = {}
+                        existing_marker.update(
+                            {
+                                "prepared_at": existing_marker.get("prepared_at")
+                                or candidate_withdrawal.get("withdrawn_at")
+                                or utcnow(),
+                                "settled_at": utcnow(),
+                                "reason": reason,
+                                "manifest_digest": pointer["manifest_digest"],
+                            }
+                        )
+                        state.set_meta(
+                            f"withdrawal:{repo}:{sha}",
+                            json.dumps(existing_marker, sort_keys=True),
+                        )
                     manifest_digest = pointer["manifest_digest"]
                     receipt = ReleaseReceipt(
                         release_id=manifest_digest,
@@ -1194,7 +1230,7 @@ def publish_withdrawal(
                         expires_at=current_manifest["expires_at"],
                         authority=current_manifest["authority"],
                     ).to_dict()
-                    receipt["withdrawal"] = dict(last_withdrawal)
+                    receipt["withdrawal"] = dict(candidate_withdrawal)
                     receipt_path = (
                         f"releases/{int(current_manifest['generation'])}/"
                         f"{manifest_digest}.json"
@@ -1287,7 +1323,7 @@ def publish_withdrawal(
             if _carried_object_valid(state, obj)
             and _object_origin_valid(origin, verifier, obj)
         ]
-        new_removed = set(removed_repos)
+        new_removed = set(removed_repos) | _private_repo_keys(state)
         new_refs = set(removed_refs)
         for obj in objects:
             if obj not in final_objects and isinstance(obj.get("repo"), str):
@@ -1355,12 +1391,11 @@ def publish_withdrawal(
             sort_keys=True,
         ),
     )
-    state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
-    state.invalidate_assessments(repo, f"withdrawn:{reason}")
     if not origin.atomic_pointer(pointer_raw, expected_previous_digest):
+        state.delete_meta(f"withdrawal:{repo}:{sha}")
         raise ReleaseError("pointer_cas_failed")
     state.revoke_approvals(repo, sha, f"withdrawn:{reason}")
-    state.invalidate_assessments(repo, f"withdrawn:{reason}")
+    state.invalidate_assessments(repo, f"withdrawn:{reason}", sha=sha)
     state.set_meta(
         f"withdrawal:{repo}:{sha}",
         json.dumps(
