@@ -230,6 +230,13 @@ class RoleTests(unittest.TestCase):
                 modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
                 out_dir=self.root / "raw",
             )
+        with self.assertRaisesRegex(ValueError, "worker specification missing image"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                spec={},
+            )
 
     def test_discovery_role_emits_candidates_and_health_reads(self):
         class Adapter:

@@ -19,6 +19,20 @@ from .sources import identity, revision, source
 GROUPS = ("repos", "huggingface", "modelscope")
 
 
+class ProviderUnavailable(Exception):
+    def __init__(self, visibility: str = "unavailable"):
+        super().__init__(visibility)
+        self.visibility = visibility
+
+
+class TransientProviderError(Exception):
+    pass
+
+
+class MalformedProviderResponse(Exception):
+    pass
+
+
 def parse_lists(folder: str | Path) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Parse the three versioned lists and return provenance plus members."""
     folder = Path(folder)
@@ -117,13 +131,38 @@ def import_if_changed(
 def _resolve(repo: str) -> str:
     host, _, _ = identity(repo)
     if host == "huggingface.co":
-        info = hub.get_model(repo)
-        if info.get("gated") or info.get("private") or info.get("disabled"):
-            raise ValueError("unavailable")
-        return revision(info["sha"])
+        try:
+            info = hub.get_model(repo)
+        except hub.HubError as exc:
+            if str(exc).startswith("404 for "):
+                raise ProviderUnavailable("unavailable") from exc
+            raise TransientProviderError(str(exc)) from exc
+        except ValueError as exc:
+            raise MalformedProviderResponse("invalid Hub response") from exc
+        if info.get("gated"):
+            raise ProviderUnavailable("gated")
+        if info.get("private"):
+            raise ProviderUnavailable("private")
+        if info.get("disabled"):
+            raise ProviderUnavailable("disabled")
+        try:
+            return revision(info["sha"])
+        except (KeyError, ValueError) as exc:
+            raise MalformedProviderResponse("invalid Hub revision") from exc
     from .scheduler import resolve as scheduler_resolve
 
-    return scheduler_resolve(repo)
+    try:
+        return scheduler_resolve(repo)
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 2:
+            raise ProviderUnavailable("unavailable") from exc
+        raise TransientProviderError("git lookup failed") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TransientProviderError("git lookup timed out") from exc
+    except OSError as exc:
+        raise TransientProviderError("git lookup failed") from exc
+    except ValueError as exc:
+        raise MalformedProviderResponse("invalid git response") from exc
 
 
 def reconcile_curated(
@@ -147,6 +186,7 @@ def reconcile_curated(
         "transitioned": 0,
         "unavailable": 0,
         "transient": 0,
+        "malformed": 0,
     }
     for row in due:
         repo = row["repo"]
@@ -156,17 +196,33 @@ def reconcile_curated(
         transient = False
         try:
             sha = revision(lookup(repo))
-        except (
-            hub.HubError,
-            subprocess.SubprocessError,
-            TimeoutError,
-            OSError,
-        ):
+        except ProviderUnavailable as exc:
+            counts["unavailable"] += 1
+            state.set_visibility(repo, exc.visibility, source="curated", observed_at=now)
+        except MalformedProviderResponse:
+            counts["malformed"] += 1
+            transient = True
+        except (TransientProviderError, subprocess.SubprocessError, TimeoutError, OSError):
             counts["transient"] += 1
             transient = True
-        except (ValueError, KeyError, IndexError):
-            counts["unavailable"] += 1
-            state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
+        except hub.HubError as exc:
+            if str(exc).startswith("404 for "):
+                counts["unavailable"] += 1
+                state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
+            else:
+                counts["transient"] += 1
+                transient = True
+        except ValueError as exc:
+            message = str(exc)
+            if message in ("unavailable", "private", "gated", "disabled"):
+                counts["unavailable"] += 1
+                state.set_visibility(repo, message, source="curated", observed_at=now)
+            else:
+                counts["malformed"] += 1
+                transient = True
+        except (KeyError, IndexError):
+            counts["malformed"] += 1
+            transient = True
         else:
             result = state.record_observation(
                 repo,

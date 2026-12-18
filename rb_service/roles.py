@@ -222,7 +222,11 @@ def role_worker(
 ) -> dict[str, Any]:
     if not mode_flags.role_enabled("worker", modes):
         return {"skipped": "scan_disabled"}
-    if process_fn is None and spec is None:
+    if spec is not None:
+        from .isolation import validate_spec
+
+        validate_spec(spec)
+    elif process_fn is None:
         raise ValueError("worker requires an isolated scan specification")
     if process_fn is None:
         from .poller import process_queue as process_fn

@@ -1,9 +1,11 @@
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from rb_service import curated
+from rb_service import curated, hub
 from rb_service.db import State
 
 A = "a" * 40
@@ -183,6 +185,41 @@ class CuratedTests(unittest.TestCase):
         self.assertEqual(self.state.repository("owner@github.com/b")["visibility"], "public")
         due = self.state.due_curated_members("2026-12-17T10:05:01Z")
         self.assertIn("owner@github.com/b", {row["repo"] for row in due})
+        self.state.mark_curated_checked("owner@github.com/b", NOW, now=NOW)
+        malformed = curated.reconcile_curated(
+            self.state,
+            lookup=lambda repo: (_ for _ in ()).throw(json.JSONDecodeError("bad", "", 0)),
+            limit=1,
+            now=NOW,
+            interval_seconds=3600,
+        )
+        self.assertEqual(malformed["malformed"], 1)
+        self.assertEqual(self.state.repository("owner@github.com/b")["visibility"], "public")
+
+    def test_provider_lookup_classification(self):
+        with mock.patch(
+            "rb_service.curated.hub.get_model",
+            side_effect=hub.HubError("404 for https://huggingface.co/api/models/a/b"),
+        ):
+            with self.assertRaises(curated.ProviderUnavailable) as missing:
+                curated._resolve("a/b")
+            self.assertEqual(missing.exception.visibility, "unavailable")
+        with mock.patch(
+            "rb_service.curated.hub.get_model",
+            side_effect=json.JSONDecodeError("bad", "", 0),
+        ):
+            with self.assertRaises(curated.MalformedProviderResponse):
+                curated._resolve("a/b")
+        with mock.patch("rb_service.curated.hub.get_model", return_value={"gated": True}):
+            with self.assertRaises(curated.ProviderUnavailable) as gated:
+                curated._resolve("a/b")
+            self.assertEqual(gated.exception.visibility, "gated")
+        with mock.patch(
+            "rb_service.curated.hub.get_model",
+            side_effect=hub.HubError("HTTP 503 for https://huggingface.co"),
+        ):
+            with self.assertRaises(curated.TransientProviderError):
+                curated._resolve("a/b")
 
     def test_real_cli_tools_lists_parse(self):
         tools = Path(__file__).resolve().parent.parent / "ops" / "tools"

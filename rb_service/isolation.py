@@ -131,6 +131,31 @@ def _validate_spec(spec: dict) -> tuple[str, str, str, str, int]:
     return image, network, str(spec["profile"]), match.group(1), int(match.group(2))
 
 
+def validate_spec(spec: dict) -> dict:
+    """Validate a complete isolated worker specification before claiming work."""
+    if not isinstance(spec, dict):
+        raise ValueError("worker specification must be an object")
+    for field in ("image", "network", "profile", "proxy"):
+        if not isinstance(spec.get(field), str) or not spec[field].strip():
+            raise ValueError(f"worker specification missing {field}")
+    _image, _network, _profile, _host, _port = _validate_spec(spec)
+    platform = spec.get("platform")
+    if not isinstance(platform, str) or not platform.strip():
+        raise ValueError("worker specification requires platform")
+    ruleset = spec.get("ruleset")
+    if not isinstance(ruleset, str) or not ruleset.strip():
+        raise ValueError("worker specification requires ruleset")
+    args = spec.get("args")
+    if (
+        not isinstance(args, list)
+        or len(args) != 3
+        or args[:2] != ["--consumer", "--action"]
+        or args[2] not in ("load", "open", "execute", "download", "install", "extract")
+    ):
+        raise ValueError("expected an explicit consumer action")
+    return spec
+
+
 def _inspect_environment(image: str, network: str, spec: dict) -> None:
     image_info = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image],
@@ -274,35 +299,56 @@ def start_relay(spec: dict) -> dict:
             raise ValueError("relay did not become ready")
         return {"name": name, "id": container_id, "bind": bind, "host": host}
     except Exception:
-        if container_id:
-            stop_relay({"name": name, "id": container_id})
-        else:
-            subprocess.run(
-                ["docker", "rm", "-f", name],
-                check=False,
-                capture_output=True,
-                timeout=10,
-            )
+        try:
+            if container_id:
+                stop_relay({"name": name, "id": container_id})
+            else:
+                subprocess.run(
+                    ["docker", "rm", "-f", name],
+                    check=False,
+                    capture_output=True,
+                    timeout=10,
+                )
+        except Exception:
+            pass
         raise
 
 
 def stop_relay(relay: dict) -> None:
     container_id = relay.get("id")
     name = relay.get("name")
+    stop_error = None
     if container_id:
-        subprocess.run(
-            ["docker", "stop", "--time", "2", container_id],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
+        try:
+            subprocess.run(
+                ["docker", "stop", "--time", "2", container_id],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        except Exception as exc:
+            stop_error = exc
+    remove_error = None
     if name:
-        subprocess.run(
-            ["docker", "rm", "-f", name],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
+        try:
+            removed = subprocess.run(
+                ["docker", "rm", "-f", name],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            if removed.returncode != 0:
+                remove_error = RuntimeError(
+                    f"docker rm failed for relay {name} (exit {removed.returncode})"
+                )
+        except Exception as exc:
+            remove_error = exc
+    if remove_error is not None:
+        if stop_error is not None:
+            raise RuntimeError(
+                f"relay cleanup failed: stop={stop_error}; remove={remove_error}"
+            ) from remove_error
+        raise RuntimeError(f"relay cleanup failed: {remove_error}") from remove_error
 
 
 @contextmanager

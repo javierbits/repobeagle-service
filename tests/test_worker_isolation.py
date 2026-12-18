@@ -572,6 +572,31 @@ class IsolationTests(unittest.TestCase):
         self.assertTrue(any(cmd[:2] == ["docker", "stop"] for cmd in calls))
         self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
 
+    def test_relay_cleanup_forces_removal_and_surfaces_failures(self):
+        calls = []
+
+        def timeout_stop(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "stop"]:
+                raise subprocess.TimeoutExpired(cmd, 10)
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("subprocess.run", side_effect=timeout_stop):
+            isolation.stop_relay({"name": "relay-name", "id": "container-id"})
+        self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+        calls.clear()
+
+        def failed_remove(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "stop"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+
+        with mock.patch("subprocess.run", side_effect=failed_remove):
+            with self.assertRaisesRegex(RuntimeError, "relay cleanup failed"):
+                isolation.stop_relay({"name": "relay-name", "id": "container-id"})
+        self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+
     def test_scan_cleanup_runs_when_scanner_raises(self):
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
