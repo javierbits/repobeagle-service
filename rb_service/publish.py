@@ -1,4 +1,6 @@
-"""Private staging publisher. No deployment, network credentials or DNS access."""
+"""Private staging publisher with incremental v1 read API and report pages."""
+
+from __future__ import annotations
 
 import argparse
 import html
@@ -8,26 +10,41 @@ import re
 import sqlite3
 import subprocess
 import tempfile
+import time
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from . import disclosure
 from .archive import digest, inspect, store
+from .db import parse_ts
+from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, tool_gaps, validate
+
+RENDERER_VERSION = 2
+SHARD_LIMIT = 500
+HISTORY_PAGE_SIZE = 50
+UI_VERSION = "2"
+
+
+def utcnow() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
-def atomic(path, data):
+def atomic(path, data, *, fsync=True):
     if path.exists() and path.read_bytes() == data:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as t:
         t.write(data)
         t.flush()
-        os.fsync(t.fileno())
+        if fsync:
+            os.fsync(t.fileno())
     os.replace(t.name, path)
 
 
@@ -40,6 +57,16 @@ def checked(path, sha):
 
 def slug(repo):
     return "/".join(identity(repo))
+
+
+def repo_prefix(repo: str) -> str:
+    return repo.casefold()[:2]
+
+
+def _iso_now(now: float | None = None) -> str:
+    return datetime.fromtimestamp(
+        now if now is not None else time.time(), UTC
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 SCHEMA = """
@@ -55,6 +82,9 @@ CREATE TABLE IF NOT EXISTS chunks(repo TEXT, first_id INTEGER, last_id INTEGER, 
  PRIMARY KEY(repo,first_id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS releases(repo TEXT,attempt INTEGER,PRIMARY KEY(repo,attempt));
+CREATE TABLE IF NOT EXISTS prefixes(prefix TEXT NOT NULL, repo TEXT NOT NULL,
+ PRIMARY KEY(prefix, repo));
+CREATE INDEX IF NOT EXISTS by_prefix ON prefixes(prefix, repo);
 """
 
 
@@ -65,10 +95,139 @@ class Publisher:
         self.db = sqlite3.connect(db)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        self._ensure_columns()
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
+        self.last_stats: dict[str, int] = {}
+        self._ensure_prefixes()
 
-    def _add(self, repo, sha, raw, sig, path, alias=None):
+    # -- schema helpers ---------------------------------------------------
+    def _ensure_columns(self):
+        def columns(table):
+            return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+
+        catalog_cols = columns("catalog")
+        for name, ddl in (
+            ("observed_at", "TEXT"),
+            ("withdrawn", "INTEGER DEFAULT 0"),
+            ("withdrawn_reason", "TEXT"),
+            ("provider", "TEXT"),
+            ("host", "TEXT"),
+        ):
+            if name not in catalog_cols:
+                self.db.execute(f"ALTER TABLE catalog ADD COLUMN {name} {ddl}")
+        evidence_cols = columns("evidence")
+        if "expiry" not in evidence_cols:
+            self.db.execute("ALTER TABLE evidence ADD COLUMN expiry TEXT")
+        chunk_cols = columns("chunks")
+        if "count" not in chunk_cols:
+            self.db.execute("ALTER TABLE chunks ADD COLUMN count INTEGER")
+        self.db.commit()
+
+    def _ensure_prefixes(self):
+        rows = self.db.execute("SELECT repo FROM catalog").fetchall()
+        with self.db:
+            for row in rows:
+                self._prefix_locked(row["repo"])
+
+    def _prefix_locked(self, repo: str):
+        ref = RepoRef.from_key(repo)
+        self.db.execute(
+            "INSERT OR IGNORE INTO prefixes(prefix,repo) VALUES(?,?)",
+            (repo_prefix(repo), repo),
+        )
+        self.db.execute(
+            "UPDATE catalog SET provider=?,host=? WHERE repo=? AND "
+            "(provider IS NULL OR host IS NULL OR provider!=? OR host!=?)",
+            (ref.provider, ref.host, repo, ref.provider, ref.host),
+        )
+
+    def _write(self, rel: str, data: bytes, *, fsync: bool = False) -> bool:
+        path = self.out / rel
+        if path.exists():
+            existing = path.read_bytes()
+            self.last_stats["files_read"] = self.last_stats.get("files_read", 0) + 1
+            self.last_stats["bytes_read"] = (
+                self.last_stats.get("bytes_read", 0) + len(existing)
+            )
+            if existing == data:
+                self.last_stats["files_unchanged"] = (
+                    self.last_stats.get("files_unchanged", 0) + 1
+                )
+                return False
+        atomic(path, data, fsync=fsync)
+        self.last_stats["files_written"] = self.last_stats.get("files_written", 0) + 1
+        self.last_stats["bytes_written"] = (
+            self.last_stats.get("bytes_written", 0) + len(data)
+        )
+        return True
+
+    def _store(self, rel: str, data: bytes):
+        path = self.out / rel
+        existed = path.exists()
+        store(path, data)
+        if not existed:
+            self.last_stats["files_written"] = (
+                self.last_stats.get("files_written", 0) + 1
+            )
+            self.last_stats["bytes_written"] = (
+                self.last_stats.get("bytes_written", 0) + len(data)
+            )
+
+    # -- evidence ---------------------------------------------------------
+    def _assessment_document(self, *, repo, sha, report_digest, bundle_digest, path, scanned, risk, action, outcome, complete, missing, expiry=None):
+        ref = RepoRef.from_key(repo)
+        missing_list = missing if isinstance(missing, list) else json.loads(missing or "[]")
+        tools = [m.removeprefix("tool: ") for m in missing_list if m.startswith("tool: ")]
+        checks = [m for m in missing_list if not m.startswith("tool: ")]
+        doc = {
+            "schema": "assessment",
+            "schema_version": 1,
+            "provider": ref.provider,
+            "host": ref.host,
+            "repository": repo,
+            "sha": sha,
+            "scanned_at": scanned,
+            "risk": risk,
+            "action": action,
+            "outcome": outcome,
+            "coverage": {
+                "report_complete": bool(complete),
+                "missing_tools": tools,
+                "missing_checks": checks,
+                "public_allow_eligible": bool(complete) and not missing_list,
+            },
+            "expiry": expiry,
+            "evidence": {
+                "report_digest": report_digest,
+                "bundle_digest": bundle_digest,
+                "path": path,
+                "bundle_path": path[:-5] + ".sigstore.json" if path.endswith(".json") else None,
+            },
+            "limitations": disclosure.LIMITATIONS,
+        }
+        return doc
+
+    def _write_assessment(self, *, repo, sha, report_digest, bundle_digest, path, scanned, risk, action, outcome, complete, missing, expiry=None):
+        if not report_digest:
+            return
+        doc = self._assessment_document(
+            repo=repo,
+            sha=sha,
+            report_digest=report_digest,
+            bundle_digest=bundle_digest,
+            path=path,
+            scanned=scanned,
+            risk=risk,
+            action=action,
+            outcome=outcome,
+            complete=complete,
+            missing=missing,
+            expiry=expiry,
+        )
+        self._write(f"v1/assessments/{report_digest}.json", encode(doc))
+
+    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None):
         revision(sha)
         identity(repo)
         doc = json.loads(raw)
@@ -84,9 +243,10 @@ class Publisher:
             "INSERT INTO catalog(repo,bucket,alias) VALUES(?,?,?) ON CONFLICT(repo) DO NOTHING",
             (repo, digest(repo.encode())[:2], alias),
         )
+        self._prefix_locked(repo)
         cur = self.db.execute(
-            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
+            """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
             (
                 repo,
                 sha,
@@ -99,10 +259,25 @@ class Publisher:
                 decision.get("outcome"),
                 int(meta.get("complete") is True and not gaps),
                 json.dumps(missing),
+                expiry,
             ),
         )
         if cur.rowcount:
             self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
+            self._write_assessment(
+                repo=repo,
+                sha=sha,
+                report_digest=rh,
+                bundle_digest=bh,
+                path=path,
+                scanned=meta["scanned_at"],
+                risk=doc["verdict"],
+                action=decision.get("action"),
+                outcome=decision.get("outcome"),
+                complete=meta.get("complete") is True and not gaps,
+                missing=missing,
+                expiry=expiry,
+            )
         return rh
 
     def restore(self, vault, manifest):
@@ -112,7 +287,11 @@ class Publisher:
         doc = json.loads(
             checked(Path(vault) / "imports" / (manifest + ".json"), manifest)
         )
-        if doc["orphans"] or any("error" in e for e in doc["reports"].values()):
+        if (
+            doc.get("quarantine")
+            or doc["orphans"]
+            or any("error" in e for e in doc["reports"].values())
+        ):
             raise ValueError("resolve quarantine before staging")
         for name in ("og.png", "CNAME"):
             h = doc["excluded_assets"].get(name)
@@ -135,12 +314,12 @@ class Publisher:
             entries.append((json.loads(raw)["meta"]["scanned_at"], repo, sha, rel, e))
         with self.db:
             for _, repo, sha, rel, e in sorted(entries):
-                raw = checked(objects / e["report"], e["report"])
+                raw = checked(Path(vault) / "objects" / e["report"], e["report"])
                 self._add(
                     repo,
                     sha,
                     raw,
-                    checked(objects / e["bundle"], e["bundle"]),
+                    checked(Path(vault) / "objects" / e["bundle"], e["bundle"]),
                     rel,
                     legacy(repo),
                 )
@@ -149,13 +328,27 @@ class Publisher:
     def observe(self, repo, head, unavailable=False):
         identity(repo)
         revision(head)
+        ref = RepoRef.from_key(repo)
+        now = utcnow()
         with self.db:
             self.db.execute(
-                """INSERT INTO catalog(repo,bucket,head,unavailable) VALUES(?,?,?,?)
+                """INSERT INTO catalog(repo,bucket,head,unavailable,observed_at,provider,host)
+                VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(repo) DO UPDATE SET head=excluded.head,unavailable=excluded.unavailable,
-                dirty=1,generation=generation+1,chosen=CASE WHEN head=excluded.head THEN chosen END
+                observed_at=excluded.observed_at,dirty=1,generation=generation+1,
+                chosen=CASE WHEN head IS excluded.head THEN chosen END
                 WHERE head IS NOT excluded.head OR unavailable!=excluded.unavailable""",
-                (repo, digest(repo.encode())[:2], head, int(unavailable)),
+                (repo, digest(repo.encode())[:2], head, int(unavailable), now, ref.provider, ref.host),
+            )
+            self._prefix_locked(repo)
+
+    def withdraw(self, repo, reason: str):
+        identity(repo)
+        with self.db:
+            self.db.execute(
+                """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
+                generation=generation+1 WHERE repo=?""",
+                (reason, repo),
             )
 
     def sync(self, state):
@@ -226,7 +419,7 @@ class Publisher:
             )
         return total
 
-    def approve(self, state, attempt, expected, raw_dir, key, pub):
+    def approve(self, state, attempt, expected, raw_dir, key, pub, *, expiry=None):
         """Stage a reviewed, current, public consumer scan using a separate local test signer."""
         row = state.conn.execute(
             "SELECT * FROM scans WHERE id=? AND spec=?", (attempt, state.spec)
@@ -313,7 +506,7 @@ class Publisher:
                 raise ValueError("superseded attempt")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
-            self._add(repo, sha, raw, sig, rel)
+            self._add(repo, sha, raw, sig, rel, expiry=expiry)
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
                 dirty=1,generation=generation+1 WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
@@ -321,88 +514,145 @@ class Publisher:
             ).rowcount:
                 raise ValueError("head changed during signing")
 
-    def render(self, full=False):
-        """Render only dirty repositories and corresponding search shards."""
-        if full or not (self.out / "manifest.json").exists():
-            with self.db:
-                self.db.execute("UPDATE catalog SET dirty=1")
-                self.db.execute("DELETE FROM chunks")
-        with self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            dirty = self.db.execute("SELECT * FROM catalog WHERE dirty=1").fetchall()
-            pointer = self.out / "manifest.json"
-            if not dirty and pointer.exists():
-                return 0
-            refs = (
-                {}
-                if full or not pointer.exists()
-                else json.loads(pointer.read_bytes())["shards"]
+    # -- read model -------------------------------------------------------
+    def _as_of(self, now: float | None = None) -> str:
+        row = self.db.execute(
+            "SELECT max(value) FROM ("
+            "SELECT max(observed_at) AS value FROM catalog "
+            "UNION ALL SELECT max(scanned) FROM evidence)"
+        ).fetchone()
+        value = row[0] if row and row[0] else None
+        return value or _iso_now(now)
+
+    def _evidence_row(self, evidence_id):
+        if evidence_id is None:
+            return None
+        row = self.db.execute("SELECT * FROM evidence WHERE id=?", (evidence_id,)).fetchone()
+        return dict(row) if row else None
+
+    def repo_view(self, row, *, now: float | None = None) -> dict[str, Any]:
+        repo = row["repo"]
+        ref = RepoRef.from_key(repo)
+        selected = self._evidence_row(row["chosen"])
+        as_of = self._as_of(now)
+        as_of_epoch = parse_ts(as_of).timestamp() if as_of else (now or time.time())
+        withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
+        withdrawn_reason = (
+            row["withdrawn_reason"] if "withdrawn_reason" in row.keys() else None
+        )
+        unavailable = bool(row["unavailable"])
+        head = row["head"]
+        observed_at = row["observed_at"] if "observed_at" in row.keys() else None
+        expiry = selected.get("expiry") if selected else None
+        expired = False
+        if expiry:
+            try:
+                expired = parse_ts(expiry).timestamp() <= as_of_epoch
+            except ValueError:
+                expired = False
+        if withdrawn:
+            status, freshness, reason = "withdrawn", "withdrawn", withdrawn_reason
+        elif unavailable:
+            status, freshness, reason = "unavailable", "unavailable", "source_unavailable"
+        elif not head:
+            status, freshness, reason = "never_resolved", "never_resolved", "no_observed_head"
+        elif selected is None or selected["sha"] != head:
+            status, freshness = "pending", "pending"
+            latest_any = self.db.execute(
+                "SELECT sha FROM evidence WHERE repo=? ORDER BY id DESC LIMIT 1",
+                (repo,),
+            ).fetchone()
+            has_other_revision = bool(
+                (selected and selected["sha"] != head)
+                or (latest_any and latest_any["sha"] != head)
             )
-            for row in dirty:
-                repo = row["repo"]
-                # Completed pages are immutable. Re-read only the tail of a long history.
-                sealed = self.db.execute(
-                    "SELECT last_id,path FROM chunks WHERE repo=? ORDER BY first_id",
-                    (repo,),
-                ).fetchall()
-                chunks = [e["path"] for e in sealed]
-                after = sealed[-1]["last_id"] if sealed else 0
-                while True:
-                    block = self.db.execute(
-                        "SELECT * FROM evidence WHERE repo=? AND id>? ORDER BY id LIMIT 50",
-                        (repo, after),
-                    ).fetchall()
-                    if not block:
-                        break
-                    data = encode([dict(e) for e in block])
-                    name = f"history/{slug(repo)}/{digest(data)}.json"
-                    store(self.out / name, data)
-                    chunks.append(name)
-                    if len(block) < 50:
-                        break
-                    after = block[-1]["id"]
-                    self.db.execute(
-                        "INSERT INTO chunks VALUES(?,?,?,?)",
-                        (repo, block[0]["id"], after, name),
-                    )
-                records = self.db.execute(
-                    "SELECT * FROM evidence WHERE repo=? ORDER BY id DESC LIMIT 50",
-                    (repo,),
-                ).fetchall()[::-1]
-                status = self.summary(row)
-                content = page(status, records[-50:], chunks)
-                canonical = f"repo/{slug(repo)}.html"
-                atomic(self.out / canonical, content)
-                if row["alias"]:
-                    atomic(self.out / ("repo/" + row["alias"] + ".html"), content)
-            for bucket in sorted({r["bucket"] for r in dirty}):
-                data = encode(
-                    [
-                        self.summary(r)
-                        for r in self.db.execute(
-                            "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
-                            (bucket,),
-                        )
-                    ]
-                )
-                name = "search/" + digest(data) + ".json"
-                store(self.out / name, data)
-                refs[bucket] = name
-            atomic(self.out / "index.html", INDEX.encode())
-            atomic(
-                self.out / "llms.txt",
-                b"RepoBeagle index. Read /manifest.json for search shards and repository pages.\n",
+            reason = (
+                "new_head_unassessed"
+                if has_other_revision
+                else "assessment_not_selected"
             )
-            manifest = encode({"schema": 1, "shards": refs})
-            store(self.out / "manifests" / (digest(manifest) + ".json"), manifest)
-            atomic(pointer, manifest)
-            self.db.execute("UPDATE catalog SET dirty=0")
-            return len(dirty)
+        elif expired:
+            status, freshness, reason = "stale", "stale", "assessment_expired"
+        else:
+            status, freshness, reason = "verified_current", "current", None
+        assessments = []
+        coverage = None
+        if selected and selected["sha"] == head and status == "verified_current":
+            missing = json.loads(selected["missing"] or "[]")
+            missing_tools = [m.removeprefix("tool: ") for m in missing if m.startswith("tool: ")]
+            missing_checks = [m for m in missing if not m.startswith("tool: ")]
+            coverage = {
+                "report_complete": bool(selected["complete"]),
+                "missing_tools": missing_tools,
+                "missing_checks": missing_checks,
+                "public_allow_eligible": bool(selected["complete"]) and not missing,
+            }
+            assessments.append(
+                {
+                    "action": selected["action"],
+                    "outcome": selected["outcome"],
+                    "risk": selected["risk"],
+                    "status": status,
+                    "scanned_at": selected["scanned"],
+                    "expiry": expiry,
+                    "coverage": coverage,
+                    "evidence": {
+                        "report_digest": selected["report"],
+                        "bundle_digest": selected["bundle"],
+                        "path": selected["path"],
+                        "bundle_path": selected["path"][:-5] + ".sigstore.json",
+                        "api": f"v1/assessments/{selected['report']}.json",
+                    },
+                }
+            )
+        history_count = int(
+            self.db.execute(
+                "SELECT count(*) FROM evidence WHERE repo=?", (repo,)
+            ).fetchone()[0]
+        )
+        slug_repo = slug(repo)
+        view = {
+            "schema": "repo-view",
+            "schema_version": 1,
+            "provider": ref.provider,
+            "host": ref.host,
+            "repository": repo,
+            "visibility": "public",
+            "availability": (
+                "withdrawn"
+                if withdrawn
+                else "unavailable"
+                if unavailable
+                else "available"
+            ),
+            "observed": {"sha": head, "at": observed_at},
+            "freshness": freshness,
+            "status": status,
+            "status_reason": reason,
+            "assessments": assessments,
+            "coverage": coverage,
+            "execution": {
+                "status": "completed" if selected else "none",
+                "scanner_version": None,
+                "ruleset": None,
+                "profile": None,
+            },
+            "history": {
+                "latest_sha": head,
+                "page": f"v1/repos/{slug_repo}/history/index.json",
+                "total": history_count,
+                "page_size": HISTORY_PAGE_SIZE,
+            },
+            "links": {
+                "page": f"repo/{slug_repo}.html",
+                "latest": f"v1/repos/{slug_repo}/latest.json",
+                "history": f"v1/repos/{slug_repo}/history/index.json",
+            },
+        }
+        return view
 
     def summary(self, row):
-        selected = self.db.execute(
-            "SELECT * FROM evidence WHERE id=?", (row["chosen"],)
-        ).fetchone()
+        selected = self._evidence_row(row["chosen"])
         status = (
             "unavailable"
             if row["unavailable"]
@@ -416,27 +666,600 @@ class Publisher:
         }
         if selected and selected["sha"] == row["head"] and not row["unavailable"]:
             result.update(status="assessed", assessment=dict(selected))
+        try:
+            ref = RepoRef.from_key(row["repo"])
+            result.update(
+                provider=ref.provider,
+                host=ref.host,
+                freshness=result["status"],
+                availability="unavailable" if row["unavailable"] else "available",
+                observed_at=row["observed_at"] if "observed_at" in row.keys() else None,
+                risk=selected["risk"] if selected else None,
+                outcome=selected["outcome"] if selected else None,
+                action=selected["action"] if selected else None,
+                complete=bool(selected["complete"]) if selected else None,
+            )
+        except ValueError:
+            pass
         return result
 
+    def _public_report(self, evidence_row):
+        if not evidence_row:
+            return None, None
+        try:
+            path = (self.out / evidence_row["path"]).resolve()
+            if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                return None, None
+            raw = path.read_bytes()
+            self.last_stats["raw_reports_read"] = (
+                self.last_stats.get("raw_reports_read", 0) + 1
+            )
+            self.last_stats["files_read"] = self.last_stats.get("files_read", 0) + 1
+            self.last_stats["bytes_read"] = (
+                self.last_stats.get("bytes_read", 0) + len(raw)
+            )
+            public = disclosure.project_report(raw)
+            weight = weight_summary(json.loads(raw))
+            return public, weight
+        except (OSError, ValueError):
+            return None, None
 
-def page(status, rows, chunks):
+    # -- rendering --------------------------------------------------------
+    def _history_chunks(self, repo):
+        sealed = self.db.execute(
+            "SELECT last_id,path,count FROM chunks WHERE repo=? ORDER BY first_id",
+            (repo,),
+        ).fetchall()
+        chunks = []
+        for entry in sealed:
+            count = entry["count"]
+            if count is None:
+                count = int(
+                    self.db.execute(
+                        "SELECT count(*) FROM evidence WHERE repo=? AND id<=?",
+                        (repo, entry["last_id"]),
+                    ).fetchone()[0]
+                )
+            chunks.append({"path": entry["path"], "count": count})
+        after = sealed[-1]["last_id"] if sealed else 0
+        while True:
+            block = self.db.execute(
+                "SELECT * FROM evidence WHERE repo=? AND id>? ORDER BY id LIMIT ?",
+                (repo, after, HISTORY_PAGE_SIZE),
+            ).fetchall()
+            if not block:
+                break
+            data = encode([dict(e) for e in block])
+            name = f"history/{slug(repo)}/{digest(data)}.json"
+            self._store(name, data)
+            chunks.append({"path": name, "count": len(block)})
+            if len(block) < HISTORY_PAGE_SIZE:
+                break
+            after = block[-1]["id"]
+            self.db.execute(
+                "INSERT INTO chunks(repo,first_id,last_id,path,count) VALUES(?,?,?,?,?)",
+                (repo, block[0]["id"], after, name, len(block)),
+            )
+        return chunks
+
+    def _rebuild_search_v1(self, prefixes: set[str], now: float | None = None) -> dict[str, Any]:
+        index_path = self.out / "v1/search/index.json"
+        if index_path.exists():
+            try:
+                index = json.loads(index_path.read_bytes())
+            except ValueError:
+                index = {"prefix_map": {}, "shards": {}}
+        else:
+            index = {"prefix_map": {}, "shards": {}}
+        prefix_map = dict(index.get("prefix_map") or {})
+        shards = dict(index.get("shards") or {})
+        for prefix in sorted(prefixes):
+            rows = self.db.execute(
+                "SELECT c.* FROM prefixes p JOIN catalog c ON c.repo=p.repo "
+                "WHERE p.prefix=? ORDER BY c.repo",
+                (prefix,),
+            ).fetchall()
+            old_paths = prefix_map.get(prefix) or []
+            for old in old_paths:
+                shards.pop(old, None)
+            entries = [self.summary(r) for r in rows]
+            entries.sort(key=lambda e: e["repo"])
+            new_paths = []
+            for start in range(0, len(entries), SHARD_LIMIT):
+                chunk = entries[start : start + SHARD_LIMIT]
+                data = encode(chunk)
+                name = f"v1/search/{digest(data)}.json"
+                self._store(name, data)
+                new_paths.append(name)
+                shards[name] = len(chunk)
+            if new_paths:
+                prefix_map[prefix] = new_paths
+            else:
+                prefix_map.pop(prefix, None)
+        counts = self._search_counts(now=now)
+        doc = {
+            "schema": "search-index",
+            "schema_version": 1,
+            "ui_version": UI_VERSION,
+            "as_of": self._as_of(now),
+            "shard_limit": SHARD_LIMIT,
+            "prefix_map": dict(sorted(prefix_map.items())),
+            "shards": dict(sorted(shards.items())),
+            "counts": counts,
+        }
+        self._write("v1/search/index.json", encode(doc))
+        return doc
+
+    def _search_counts(self, now: float | None = None) -> dict[str, Any]:
+        total = int(self.db.execute("SELECT count(*) FROM catalog").fetchone()[0])
+        unavailable = int(
+            self.db.execute("SELECT count(*) FROM catalog WHERE unavailable=1").fetchone()[0]
+        )
+        withdrawn = int(
+            self.db.execute("SELECT count(*) FROM catalog WHERE withdrawn=1").fetchone()[0]
+        )
+        never = int(
+            self.db.execute(
+                "SELECT count(*) FROM catalog WHERE head IS NULL AND unavailable=0 AND withdrawn=0"
+            ).fetchone()[0]
+        )
+        chosen = int(
+            self.db.execute(
+                "SELECT count(*) FROM catalog c JOIN evidence e ON e.id=c.chosen "
+                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0"
+            ).fetchone()[0]
+        )
+        providers = {
+            r["provider"] or "unknown": int(r["n"])
+            for r in self.db.execute(
+                "SELECT provider,count(*) AS n FROM catalog GROUP BY provider"
+            )
+        }
+        risks = {
+            r["risk"] or "unknown": int(r["n"])
+            for r in self.db.execute(
+                "SELECT e.risk,count(*) AS n FROM catalog c JOIN evidence e ON e.id=c.chosen "
+                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 GROUP BY e.risk"
+            )
+        }
+        outcomes = {
+            r["outcome"] or "advisory": int(r["n"])
+            for r in self.db.execute(
+                "SELECT e.outcome,count(*) AS n FROM catalog c JOIN evidence e ON e.id=c.chosen "
+                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 GROUP BY e.outcome"
+            )
+        }
+        partial = int(
+            self.db.execute(
+                "SELECT count(*) FROM catalog c JOIN evidence e ON e.id=c.chosen "
+                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 AND e.complete=0"
+            ).fetchone()[0]
+        )
+        return {
+            "repos": total,
+            "verified_current": chosen,
+            "pending": max(0, total - unavailable - withdrawn - never - chosen),
+            "never_resolved": never,
+            "unavailable": unavailable,
+            "withdrawn": withdrawn,
+            "partial": partial,
+            "providers": dict(sorted(providers.items())),
+            "risks": dict(sorted(risks.items())),
+            "outcomes": dict(sorted(outcomes.items())),
+        }
+
+    def _rebuild_legacy_search(self, buckets: set[str], refs: dict[str, str], full: bool):
+        for bucket in sorted(buckets):
+            data = encode(
+                [
+                    self.summary(r)
+                    for r in self.db.execute(
+                        "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
+                        (bucket,),
+                    )
+                ]
+            )
+            name = "search/" + digest(data) + ".json"
+            self._store(name, data)
+            refs[bucket] = name
+
+    def render(self, full=False, now: float | None = None, freshness: dict[str, Any] | None = None):
+        """Render only dirty repositories and corresponding search shards."""
+        self.last_stats = {
+            "files_written": 0,
+            "files_unchanged": 0,
+            "bytes_written": 0,
+            "bytes_read": 0,
+            "files_read": 0,
+            "raw_reports_read": 0,
+            "repos_rendered": 0,
+        }
+        renderer_row = self.db.execute(
+            "SELECT value FROM settings WHERE key='renderer_version'"
+        ).fetchone()
+        renderer_changed = not renderer_row or renderer_row[0] != str(RENDERER_VERSION)
+        if renderer_changed:
+            with self.db:
+                self.db.execute("UPDATE catalog SET dirty=1")
+                self.db.execute(
+                    "INSERT OR REPLACE INTO settings VALUES('renderer_version',?)",
+                    (str(RENDERER_VERSION),),
+                )
+        pointer = self.out / "manifest.json"
+        v1_pointer = self.out / "v1/manifest.json"
+        if full or not pointer.exists():
+            with self.db:
+                self.db.execute("UPDATE catalog SET dirty=1")
+                self.db.execute("DELETE FROM chunks")
+        with self.db:
+            dirty = self.db.execute("SELECT * FROM catalog WHERE dirty=1").fetchall()
+        if not dirty and pointer.exists() and v1_pointer.exists() and not renderer_changed:
+            return 0
+        if full or not pointer.exists():
+            refs: dict[str, str] = {}
+        else:
+            try:
+                refs = json.loads(pointer.read_bytes()).get("shards", {})
+            except ValueError:
+                refs = {}
+        affected_buckets: set[str] = set()
+        affected_prefixes: set[str] = set()
+        processed: list[tuple[str, int]] = []
+        for row in dirty:
+            repo = row["repo"]
+            slug_repo = slug(repo)
+            view = self.repo_view(row, now=now)
+            selected = self._evidence_row(row["chosen"])
+            public_report, weight = self._public_report(
+                selected if selected and selected["sha"] == row["head"] else None
+            )
+            previous = None
+            if selected:
+                prev_row = self.db.execute(
+                    "SELECT * FROM evidence WHERE repo=? AND id<? ORDER BY id DESC LIMIT 1",
+                    (repo, selected["id"]),
+                ).fetchone()
+                previous = dict(prev_row) if prev_row else None
+            chunks = self._history_chunks(repo)
+            # Bounded v1 history index points to immutable chunk objects.
+            history_pages = []
+            for number, chunk in enumerate(reversed(chunks), start=1):
+                history_pages.append(
+                    {
+                        "page": number,
+                        "path": chunk["path"],
+                        "count": chunk["count"],
+                    }
+                )
+            history_index = {
+                "schema": "repo-history",
+                "schema_version": 1,
+                "provider": view["provider"],
+                "host": view["host"],
+                "repository": repo,
+                "latest_sha": row["head"],
+                "page_size": HISTORY_PAGE_SIZE,
+                "total": sum(c["count"] for c in chunks),
+                "pages": history_pages,
+            }
+            self._write(f"v1/repos/{slug_repo}/latest.json", encode(view))
+            self._write(
+                f"v1/repos/{slug_repo}/history/index.json", encode(history_index)
+            )
+            if selected and selected["report"]:
+                self._write_assessment(
+                    repo=repo,
+                    sha=selected["sha"],
+                    report_digest=selected["report"],
+                    bundle_digest=selected["bundle"],
+                    path=selected["path"],
+                    scanned=selected["scanned"],
+                    risk=selected["risk"],
+                    action=selected["action"],
+                    outcome=selected["outcome"],
+                    complete=bool(selected["complete"]),
+                    missing=json.loads(selected["missing"] or "[]"),
+                    expiry=selected["expiry"] if "expiry" in selected else None,
+                )
+            records = self.db.execute(
+                "SELECT * FROM evidence WHERE repo=? ORDER BY id DESC LIMIT 50",
+                (repo,),
+            ).fetchall()[::-1]
+            content = page(
+                view,
+                [dict(r) for r in records],
+                [c["path"] for c in chunks],
+                public_report=public_report,
+                previous=previous,
+                weight=weight,
+            )
+            canonical = f"repo/{slug_repo}.html"
+            self._write(canonical, content)
+            if row["alias"]:
+                self._write("repo/" + row["alias"] + ".html", content)
+            affected_buckets.add(row["bucket"])
+            affected_prefixes.add(repo_prefix(repo))
+            processed.append((repo, int(row["generation"] or 0)))
+        if processed or full or not pointer.exists():
+            self._rebuild_legacy_search(affected_buckets, refs, full)
+            self._rebuild_search_v1(affected_prefixes, now=now)
+            self._write("index.html", INDEX.encode())
+            self._write(
+                "llms.txt",
+                b"RepoBeagle index. Read /v1/manifest.json for the read model, /v1/search/index.json for prefix shards and /manifest.json for legacy search shards.\n",
+            )
+            legacy_manifest = encode({"schema": 1, "shards": refs})
+            self._store("manifests/" + digest(legacy_manifest) + ".json", legacy_manifest)
+            self._write("manifest.json", legacy_manifest, fsync=True)
+            counts = self._search_counts(now=now)
+            v1_manifest = {
+                "schema": "catalog-manifest",
+                "schema_version": 1,
+                "ui_version": UI_VERSION,
+                "as_of": self._as_of(now),
+                "routes": {
+                    "latest": "v1/repos/{host}/{owner}/{name}/latest.json",
+                    "history": "v1/repos/{host}/{owner}/{name}/history/index.json",
+                    "assessment": "v1/assessments/{digest}.json",
+                    "search": "v1/search/index.json",
+                },
+                "search": "v1/search/index.json",
+                "counts": counts,
+                "freshness": freshness
+                or {"as_of": self._as_of(now), "expires_at": None, "signed_manifest": None},
+                "legacy_manifest": "manifest.json",
+            }
+            self._write("v1/manifest.json", encode(v1_manifest), fsync=True)
+            with self.db:
+                for repo, generation in processed:
+                    self.db.execute(
+                        "UPDATE catalog SET dirty=0 WHERE repo=? AND generation=?",
+                        (repo, generation),
+                    )
+            self.last_stats["repos_rendered"] = len(processed)
+        return len(processed)
+
+
+def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
+    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+    weight = meta.get("weight") if isinstance(meta.get("weight"), dict) else {}
+
+    def pick(*keys):
+        for source in (weight, meta):
+            for key in keys:
+                if key in source:
+                    value = source[key]
+                    if isinstance(value, (dict, list)):
+                        text = disclosure.sanitize_text(json.dumps(value, sort_keys=True))
+                    else:
+                        text = disclosure.sanitize_text(value)
+                    if text is not None:
+                        return text
+        return None
+
+    return {
+        "format": pick("format", "model_format", "file_format"),
+        "size": pick("size", "total_size"),
+        "bytes_inspected": pick("bytes_inspected", "inspected_bytes"),
+        "parsed_metadata": pick("parsed_metadata", "metadata"),
+        "shard_completeness": pick("shard_completeness", "shards", "shard_complete"),
+        "loader_risk": pick("loader_risk", "loader"),
+        "template_risk": pick("template_risk", "template"),
+        "unsupported": pick("unsupported", "unsupported_portions"),
+    }
+
+
+def _next_step(view: dict[str, Any]) -> str:
+    status = view.get("status")
+    if status == "verified_current":
+        assessments = view.get("assessments") or []
+        outcome = assessments[0].get("outcome") if assessments else None
+        if outcome == "BLOCK":
+            return "Do not download or use this revision. Review the findings and remediation before proceeding."
+        if outcome == "REVIEW":
+            return "Review the findings and missing checks before deciding whether to download or use this revision."
+        if outcome == "INSUFFICIENT":
+            return "Evidence is incomplete. Run a local scan or gather the missing checks before relying on this revision."
+        return "Review the scope, coverage and limitations before download. A scan is evidence, not proof of safety."
+    if status == "pending":
+        return "Awaiting an assessment for this exact revision. Earlier results apply only to earlier revisions."
+    if status == "stale":
+        return "Current evidence has expired. Verify freshness or run a local scan before relying on this revision."
+    if status in ("unavailable", "withdrawn"):
+        return "The source is unavailable or the evidence was withdrawn. Do not rely on prior results; run a local scan if needed."
+    return "No verified assessment exists for this revision. Run a local scan or wait for one."
+
+
+def page(
+    status,
+    rows,
+    chunks,
+    *,
+    public_report=None,
+    previous=None,
+    weight=None,
+):
     esc = lambda text: html.escape(str(text))
+    view = status if isinstance(status, dict) and status.get("schema") == "repo-view" else None
+    if view is None:
+        view = {
+            "repository": status.get("repo"),
+            "provider": None,
+            "host": None,
+            "observed": {"sha": status.get("head"), "at": None},
+            "status": status.get("status"),
+            "freshness": status.get("status"),
+            "status_reason": None,
+            "assessments": [],
+            "coverage": None,
+            "links": {"page": status.get("page")},
+        }
+    current = None
+    assessments = view.get("assessments") or []
+    if assessments:
+        current = assessments[0]
+    repo = view.get("repository") or ""
+    sha = (view.get("observed") or {}).get("sha")
     parts = [
-        '<!doctype html><meta charset="utf-8"><title>RepoBeagle history</title><a href="/">All repositories</a>',
-        f"<h1>{esc(status['repo'])}</h1><p>Observed revision {esc(status['head'] or 'unknown')} · {esc(status['status'])}</p>",
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; img-src \'self\'; connect-src \'self\'; base-uri \'none\'; form-action \'none\'">',
+        f"<title>RepoBeagle · {esc(repo)}</title>{STYLE}</head><body>",
+        '<a class="skip" href="#main">Skip to content</a>',
+        '<header><a href="/">RepoBeagle</a> <span class="muted">continuous security evidence</span></header>',
+        '<main id="main">',
+        f"<h1>{esc(repo)}</h1>",
     ]
-    if status["status"] == "pending":
+    provider = view.get("provider")
+    host = view.get("host")
+    if provider or host:
+        parts.append(
+            f"<p class=\"identity\">Provider <strong>{esc(provider or 'unknown')}</strong> · host <code>{esc(host or 'unknown')}</code></p>"
+        )
+    if sha:
+        parts.append(
+            '<p class="revision"><label for="rev">Exact revision</label> '
+            f'<input id="rev" readonly value="{esc(sha)}" aria-label="Exact revision"> '
+            '<button type="button" id="copy">Copy revision</button></p>'
+        )
+    else:
+        parts.append('<p class="revision">Exact revision: not resolved</p>')
+    observed = view.get("observed") or {}
+    parts.append(
+        f"<p>Observed {esc(observed.get('at') or 'unknown')} · status "
+        f"<strong>{esc(view.get('status'))}</strong>"
+        + (f" ({esc(view.get('status_reason'))})" if view.get("status_reason") else "")
+        + "</p>"
+    )
+    parts.append(f"<p class=\"next\"><strong>Next step:</strong> {esc(_next_step(view))}</p>")
+    if view.get("status") == "pending":
         parts.append(
             "<p>Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>"
         )
-    if "assessment" in status:
-        a = status["assessment"]
+    if current:
+        coverage = current.get("coverage") or {}
         parts.append(
-            f"<p>Current assessment {esc(a['risk'])} · {esc(a['action'])} · {esc(a['outcome'])}</p>"
+            f"<section aria-labelledby=\"current\"><h2 id=\"current\">Current assessment</h2>"
+            f"<p>Current assessment {esc(current.get('risk'))} · {esc(current.get('action'))} · {esc(current.get('outcome'))}</p>"
+            f"<p>Scanned {esc(current.get('scanned_at'))} · "
+            f"{'complete' if coverage.get('report_complete') else 'partial'} coverage · "
+            f"missing checks {esc(', '.join(coverage.get('missing_checks') or []) or 'none')} · "
+            f"missing tools {esc(', '.join(coverage.get('missing_tools') or []) or 'none')}</p>"
         )
-    parts.append(
-        "<h2>Assessment history</h2><p>Results apply only to the listed revision and scan scope.</p>"
+        evidence = current.get("evidence") or {}
+        parts.append(
+            f"<p><a href=\"/{esc(evidence.get('path'))}\">Report JSON</a> · "
+            f"<a href=\"/{esc(evidence.get('bundle_path'))}\">Signature bundle</a> · "
+            f"<a href=\"/{esc(evidence.get('api'))}\">Read model JSON</a></p>"
+            "<p class=\"verify\"><strong>Verification:</strong> verify the bundle with the approved RepoBeagle "
+            "trust policy before relying on these bytes. A valid signature proves provenance and integrity "
+            "under that policy, not that the model is benign.</p></section>"
+        )
+    else:
+        parts.append(
+            "<section><h2>Assessment status</h2><p>No verified current assessment exists for this exact revision.</p></section>"
+        )
+    # Findings from the public allowlist projection.
+    findings = (public_report or {}).get("findings") or []
+    parts.append('<section aria-labelledby="findings"><h2 id="findings">Findings</h2>')
+    if findings:
+        parts.append("<p>Findings are untrusted scanner output rendered as inert text.</p>")
+        for item in findings[:50]:
+            location = str(item.get("file") or "")
+            if item.get("line"):
+                location += f":{item['line']}"
+            parts.append(
+                "<article class=\"finding\">"
+                f"<h3>{esc(item.get('severity') or 'unknown')} · {esc(item.get('title') or item.get('rule') or 'finding')}</h3>"
+                f"<p>Rule {esc(item.get('rule') or item.get('id') or 'unknown')}"
+                + (f" · location <code>{esc(location)}</code>" if location else "")
+                + "</p>"
+                + (
+                    f"<p><strong>Evidence:</strong> {esc(item.get('message'))}</p>"
+                    if item.get("message")
+                    else ""
+                )
+                + (
+                    f"<p><strong>Implications:</strong> {esc(item.get('implications'))}</p>"
+                    if item.get("implications")
+                    else ""
+                )
+                + (
+                    f"<p><strong>Confidence:</strong> {esc(item.get('confidence'))}</p>"
+                    if item.get("confidence")
+                    else ""
+                )
+                + (
+                    f"<p><strong>Remediation:</strong> {esc(item.get('remediation'))}</p>"
+                    if item.get("remediation")
+                    else ""
+                )
+                + "</article>"
+            )
+    else:
+        parts.append(
+            "<p>No findings were included in the allowlisted public projection. Absence of findings is not proof of safety.</p>"
+        )
+    parts.append("</section>")
+    # Scanner diagnostics separate from findings.
+    coverage = view.get("coverage") or (current.get("coverage") if current else None)
+    parts.append('<section aria-labelledby="diagnostics"><h2 id="diagnostics">Scanner diagnostics</h2>')
+    if coverage:
+        parts.append(
+            f"<p>Report completeness: {'complete' if coverage.get('report_complete') else 'partial'} · "
+            f"missing checks: {esc(', '.join(coverage.get('missing_checks') or []) or 'none')} · "
+            f"missing tools: {esc(', '.join(coverage.get('missing_tools') or []) or 'none')}</p>"
+        )
+    else:
+        parts.append("<p>No scanner diagnostics available for this revision.</p>")
+    parts.append("</section>")
+    # Changes since previous comparable scan.
+    parts.append('<section aria-labelledby="changes"><h2 id="changes">Changes since previous comparable scan</h2>')
+    if previous and current:
+        diffs = []
+        for key, label in (
+            ("risk", "risk"),
+            ("action", "action"),
+            ("outcome", "outcome"),
+            ("scanned", "scan time"),
+        ):
+            old = previous.get(key)
+            new = current.get(key) if key != "scanned" else current.get("scanned_at")
+            if old != new:
+                diffs.append(f"{label}: {esc(old or 'none')} → {esc(new or 'none')}")
+        parts.append(
+            "<p>Previous revision " + esc(previous.get("sha")) + " ("
+            + esc(previous.get("scanned")) + "). "
+            + ("; ".join(diffs) if diffs else "No change in risk, action or outcome.")
+            + "</p>"
+        )
+    else:
+        parts.append("<p>No previous comparable scan.</p>")
+    parts.append("</section>")
+    # Weight-specific scope.
+    weight = weight or {}
+    parts.append('<section aria-labelledby="weights"><h2 id="weights">Model weights and scope</h2>')
+    labels = (
+        ("format", "File format"),
+        ("size", "Size"),
+        ("bytes_inspected", "Bytes inspected"),
+        ("parsed_metadata", "Parsed metadata"),
+        ("shard_completeness", "Shard completeness"),
+        ("loader_risk", "Loader risk"),
+        ("template_risk", "Template risk"),
+        ("unsupported", "Unsupported portions"),
     )
+    parts.append("<dl>")
+    for key, label in labels:
+        parts.append(f"<dt>{esc(label)}</dt><dd>{esc(weight.get(key) or 'Not reported by scanner')}</dd>")
+    parts.append("</dl>")
+    parts.append(
+        "<p>Downloading a file, loading it into a framework and executing repository code are distinct risks. "
+        "Bounded metadata inspection cannot detect poisoned tensors in structurally valid weights.</p>"
+    )
+    parts.append("</section>")
+    parts.append('<section aria-labelledby="history"><h2 id="history">Assessment history</h2>')
+    parts.append("<p>Results apply only to the listed revision and scan scope.</p>")
     for r in reversed(rows):
         path = esc(r["path"])
         parts.append(
@@ -446,60 +1269,116 @@ def page(status, rows, chunks):
             f'<a href="/{path[:-5]}.sigstore.json">Signature</a></p>'
         )
     parts.extend(
-        f'<a href="/{name}">History {i + 1}</a> ' for i, name in enumerate(chunks)
+        f'<a href="/{esc(name)}">History {i + 1}</a> '
+        for i, name in enumerate(chunks)
     )
-    parts.insert(1, STYLE)
+    parts.append("</section>")
+    if public_report and public_report.get("limitations"):
+        parts.append('<section aria-labelledby="limits"><h2 id="limits">Limitations</h2><ul>')
+        parts.extend(f"<li>{esc(item)}</li>" for item in public_report["limitations"])
+        parts.append("</ul></section>")
+    parts.append('<p><a href="/">Back to all repositories</a></p></main>')
+    parts.append(
+        "<script>document.getElementById('copy')?.addEventListener('click',()=>{"
+        "const r=document.getElementById('rev');if(!r)return;r.select();"
+        "if(navigator.clipboard)navigator.clipboard.writeText(r.value).catch(()=>{});"
+        "});</script></body></html>"
+    )
     return "\n".join(parts).encode()
 
 
-STYLE = """<meta name="viewport" content="width=device-width,initial-scale=1"><style>
-body{max-width:70rem;margin:auto;padding:2rem 5%;font:16px/1.6 system-ui;color:#172c3c;background:#f7faf9;overflow-wrap:anywhere}
-a{color:#075e61}h1{font-size:clamp(1.45rem,4vw,2.1rem);letter-spacing:-.03em}
+STYLE = """<style>
+body{max-width:70rem;margin:auto;padding:1.5rem 5%;font:16px/1.6 system-ui;color:var(--fg,#172c3c);background:var(--surface,#f7faf9);overflow-wrap:anywhere}
+a{color:var(--accent,#075e61)}h1{font-size:clamp(1.45rem,4vw,2.1rem);letter-spacing:-.03em}
+header{display:flex;gap:.75rem;align-items:baseline;margin-bottom:1rem}header strong{white-space:nowrap}
+.skip{position:absolute;left:-999px}.skip:focus{left:1rem;top:1rem;background:#fff;padding:.5rem}
 input,select,button{padding:.6rem;font:inherit;border:1px solid #94abae;border-radius:.35rem;max-width:100%}
 button{color:#fff;background:#095653;cursor:pointer}button:disabled{background:#668184;cursor:default}
 ul{list-style:none;padding:0}li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.45rem;background:white;padding:.9em;border-bottom:1px solid #dfe9e7}
-li a{font-weight:600}small{display:block;color:#46605f}strong{color:#075e61}strong[data-decision="BLOCK"]{color:#9e2626}strong[data-decision="INSUFFICIENT"]{color:#8a4904}
+li a{font-weight:600}small,.muted{color:#46605f}strong{color:#075e61}
+code,input#rev{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+section{margin:1.5rem 0}.finding{border-left:4px solid #94abae;padding:.5rem 1rem;margin:.75rem 0;background:#fff}
+dl{display:grid;grid-template-columns:minmax(8rem,14rem) 1fr;gap:.25rem 1rem}dt{font-weight:600}dd{margin:0}
+.filters{display:flex;flex-wrap:wrap;gap:.5rem;margin:1rem 0}
+@media(max-width:520px){dl{grid-template-columns:1fr}}
 </style>"""
 
 INDEX = (
-    """<!doctype html><meta charset="utf-8"><title>RepoBeagle staging catalog</title>"""
+    """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RepoBeagle — Repository assessments</title>"""
     + STYLE
-    + """
-<small>REPOBEAGLE / PRIVATE STAGING</small><h1>Repository assessments</h1>
-<p>Check the revision and requested action before using a result. Historical reports have no verified current assessment.</p>
-<label>Repository <input type="search" id="query"></label>
-<label>Status <select id="filter"><option value="">All</option><option>assessed</option><option>pending</option><option>historical</option><option>unavailable</option></select></label>
-<p id="status" role="status">Loading catalog…</p><ul id="rows"></ul>
-<button id="prev" disabled>Previous</button> <button id="next" disabled>Next</button>
+    + """</head><body>
+<a class="skip" href="#rows">Skip to results</a>
+<header><strong>RepoBeagle</strong> <span class="muted">watch commits, verify scans</span></header>
+<h1>Repository assessments</h1>
+<p>Check the exact revision, requested action, coverage and freshness before using a result. A scan is evidence, not proof of safety.</p>
+<div class="filters">
+<label>Search <input type="search" id="query" placeholder="owner/name or host"></label>
+<label>Provider <select id="provider"><option value="">All</option></select></label>
+<label>Risk <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
+<label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option></select></label>
+<label>Coverage <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
+<label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
+<button type="button" id="reset">Reset</button>
+</div>
+<p id="summary" role="status">Loading catalog…</p>
+<ul id="rows" aria-live="polite"></ul>
+<nav aria-label="Pagination"><button type="button" id="prev" disabled>Previous</button> <button type="button" id="next" disabled>Next</button></nav>
 <script>
 const byId=id=>document.getElementById(id);
-const input=byId('query'), filter=byId('filter'), list=byId('rows'), msg=byId('status');
+const input=byId('query'),provider=byId('provider'),risk=byId('risk'),status=byId('status'),coverage=byId('coverage'),sort=byId('sort'),list=byId('rows'),msg=byId('summary');
 const read=async p=>{const r=await fetch(p);if(!r.ok)throw Error(p);return r.json()};
+let items=[],filtered=[],start=0,index=null,loaded=new Set();
+async function loadShards(paths){for(const p of paths){if(loaded.has(p))continue;loaded.add(p);const chunk=await read(p);for(const x of chunk)items.push(x)}}
+async function loadQuery(q){
+  if(!index)index=await read('v1/search/index.json');
+  const prefix=(q||'').slice(0,2).toLowerCase();
+  if(prefix.length===2&&index.prefix_map[prefix])await loadShards(index.prefix_map[prefix]);
+  else await loadShards(Object.keys(index.shards));
+}
+function render(){
+  const q=input.value.trim().toLowerCase();
+  filtered=items.filter(x=>(!q||x.repo.toLowerCase().includes(q))&&
+    (!provider.value||(x.provider||'')===provider.value)&&
+    (!risk.value||(x.assessment&&x.assessment.risk)===risk.value)&&
+    (!status.value||(x.status===status.value))&&
+    (!coverage.value||(coverage.value==='complete'?x.assessment&&x.assessment.complete:x.assessment&&!x.assessment.complete)));
+  if(sort.value==='age')filtered.sort((a,b)=>String(b.observed_at||'').localeCompare(String(a.observed_at||''))||a.repo.localeCompare(b.repo));
+  else filtered.sort((a,b)=>a.repo.localeCompare(b.repo));
+  list.replaceChildren();
+  for(const x of filtered.slice(start,start+40)){
+    const li=document.createElement('li'),a=document.createElement('a'),badge=document.createElement('strong');
+    a.href=x.page;a.textContent=x.repo;
+    const s=x.assessment;
+    badge.textContent=s?[s.action,s.outcome,s.risk+' risk',s.complete?'complete':'partial'].join(' · '):x.status;
+    badge.dataset.decision=s?.outcome||'';
+    const meta=document.createElement('small');
+    meta.textContent=[x.provider||'',x.head?x.head.slice(0,12):'unresolved',x.observed_at||''].filter(Boolean).join(' · ');
+    li.append(a,badge,meta);list.append(li);
+  }
+  msg.textContent=filtered.length?((start+1)+'–'+Math.min(start+40,filtered.length)+' of '+filtered.length+' repositories'):'No matching repositories. Adjust filters or reset.';
+  byId('prev').disabled=start===0;byId('next').disabled=start+40>=filtered.length;
+}
+function syncUrl(){const p=new URLSearchParams();for(const [k,el] of [['q',input],['provider',provider],['risk',risk],['status',status],['coverage',coverage],['sort',sort]])if(el.value)p.set(k,el.value);history.replaceState(null,'',p.toString()?'?'+p:'./')}
+function fromUrl(){const p=new URLSearchParams(location.search);input.value=p.get('q')||'';provider.value=p.get('provider')||'';risk.value=p.get('risk')||'';status.value=p.get('status')||'';coverage.value=p.get('coverage')||'';sort.value=p.get('sort')||'repo'}
+async function refresh(){start=0;await loadQuery(input.value);render();syncUrl()}
+input.oninput=()=>{refresh()};
+for(const el of [provider,risk,status,coverage,sort])el.onchange=()=>{start=0;render();syncUrl()};
+byId('reset').onclick=()=>{for(const el of [input,provider,risk,status,coverage])el.value='';sort.value='repo';refresh()};
+byId('prev').onclick=()=>{start-=40;render();syncUrl()};
+byId('next').onclick=()=>{start+=40;render();syncUrl()};
+window.addEventListener('popstate',async()=>{fromUrl();await refresh();render()});
 (async()=>{
- const items=[], shards=Object.values((await read('manifest.json')).shards);
- async function load(){while(shards.length)items.push(...await read(shards.pop()))}
- await Promise.all(Array.from({length:6},load));
- items.sort((a,b)=>a.repo.localeCompare(b.repo));
- let start=0;
- function render(){
-   const match=items.filter(x=>(!filter.value||x.status===filter.value)&&x.repo.toLowerCase().includes(input.value.toLowerCase()));
-   list.replaceChildren();
-   for(const x of match.slice(start,start+40)){
-     const li=document.createElement('li'), a=document.createElement('a'), badge=document.createElement('strong');
-     a.href=x.page;a.textContent=x.repo;
-     const s=x.assessment;
-     badge.textContent=s?[s.action,s.outcome,s.risk+' risk',s.complete?'complete':'partial'].join(' · '):x.status;
-     badge.dataset.decision=s?.outcome||'';
-     li.append(a,badge);list.append(li)
-   }
-   msg.textContent=match.length?((start+1)+'–'+Math.min(start+40,match.length)+' of '+match.length+' repositories'):'No matching repositories';
-   byId('prev').disabled=start===0;byId('next').disabled=start+40>=match.length
- }
- input.oninput=filter.onchange=()=>{start=0;render()};
- byId('prev').onclick=()=>{start-=40;render()};byId('next').onclick=()=>{start+=40;render()};render()
-})().catch(()=>msg.textContent='Catalog unavailable. Retry later.')
-</script>"""
+  index=await read('v1/search/index.json');
+  for(const p of Object.keys(index.counts.providers||{})){const o=document.createElement('option');o.value=p;o.textContent=p;provider.append(o)}
+  fromUrl();
+  await loadQuery(input.value);
+  render();
+})().catch(()=>msg.textContent='Catalog unavailable. Retry later or run the CLI locally.');
+</script></body></html>"""
 )
+
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)

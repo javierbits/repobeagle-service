@@ -20,7 +20,7 @@ from .scheduler import spec_id
 GIB = 1024**3
 AGE = 1500
 FILES = re.compile(
-    r"(index\.html|manifest\.json|og\.png|llms\.txt|repo/[-\w.@/]+\.html|(?:history|results|search|manifests|evidence)/[-\w.@/]+\.json)"
+    r"(index\.html|manifest\.json|og\.png|llms\.txt|repo/[-\w.@/]+\.html|(?:history|results|search|manifests|evidence)/[-\w.@/]+\.json|v1/[-\w.@/]+\.json)"
 )
 
 
