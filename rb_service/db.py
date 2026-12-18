@@ -660,9 +660,9 @@ class State:
                             or expected_visibility is not None
                         )
                     else:
-                        if int(existing["head_generation"] or 0) != int(
-                            expected_generation
-                        ):
+                        if expected_generation is not None and int(
+                            existing["head_generation"] or 0
+                        ) != int(expected_generation):
                             conflict = True
                         elif (
                             expected_visibility is not None
@@ -701,6 +701,7 @@ class State:
                     now=now,
                 )
                 rid = rep["id"]
+                canonical_repo = rep["canonical_key"]
                 current_generation = int(rep["head_generation"] or 0)
                 previous = rep["latest_observed_sha"]
                 transitioned = previous != sha
@@ -775,10 +776,12 @@ class State:
                             rid, "head_changed", now, sha=previous
                         )
                 else:
+                    if visibility != previous_visibility:
+                        generation = current_generation + 1
                     self.conn.execute(
-                        "UPDATE repositories SET visibility=?, updated_at=?, "
-                        "next_due=COALESCE(?, next_due) WHERE id=?",
-                        (visibility, now, next_due, rid),
+                        "UPDATE repositories SET visibility=?, head_generation=?, "
+                        "updated_at=?, next_due=COALESCE(?, next_due) WHERE id=?",
+                        (visibility, generation, now, next_due, rid),
                     )
                     if visibility != "public":
                         self.conn.execute(
@@ -790,14 +793,14 @@ class State:
                             rid, f"visibility:{visibility}", now
                         )
                     if visibility != previous_visibility:
-                        self._touch_change_locked(repo)
+                        self._touch_change_locked(canonical_repo)
                 # Legacy table kept in sync for existing publisher/poller paths.
                 self.conn.execute(
                     "INSERT INTO repos(repo, last_seen_sha, last_modified, first_seen, updated_at) "
                     "VALUES(?, ?, ?, ?, ?) "
                     "ON CONFLICT(repo) DO UPDATE SET last_seen_sha = excluded.last_seen_sha, "
                     "last_modified = excluded.last_modified, updated_at = excluded.updated_at",
-                    (repo, sha, last_modified, now, now),
+                    (canonical_repo, sha, last_modified, now, now),
                 )
                 self.conn.execute(
                     "INSERT INTO revisions(repo_id,sha,first_observed,last_observed,"
@@ -839,42 +842,44 @@ class State:
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
             try:
-                if (
-                    expected_generation is not None
-                    or expected_visibility is not None
-                    or expected_absent
-                ):
-                    existing = self.conn.execute(
-                        "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
-                        "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
-                        "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
-                        (repo, repo),
-                    ).fetchone()
-                    if expected_absent:
-                        if existing is not None:
-                            self.conn.rollback()
-                            return False
-                    elif existing is None:
-                        if expected_generation not in (None, 0):
-                            self.conn.rollback()
-                            return False
-                    else:
-                        if expected_generation is not None and int(
-                            existing["head_generation"] or 0
-                        ) != int(expected_generation):
-                            self.conn.rollback()
-                            return False
-                        if (
-                            expected_visibility is not None
-                            and existing["visibility"] != expected_visibility
-                        ):
-                            self.conn.rollback()
-                            return False
+                existing = self.conn.execute(
+                    "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
+                    "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
+                    "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+                    (repo, repo),
+                ).fetchone()
+                if expected_absent:
+                    if existing is not None:
+                        self.conn.rollback()
+                        return False
+                elif existing is None:
+                    if (
+                        expected_generation not in (None, 0)
+                        or expected_visibility is not None
+                    ):
+                        self.conn.rollback()
+                        return False
+                else:
+                    if expected_generation is not None and int(
+                        existing["head_generation"] or 0
+                    ) != int(expected_generation):
+                        self.conn.rollback()
+                        return False
+                    if (
+                        expected_visibility is not None
+                        and existing["visibility"] != expected_visibility
+                    ):
+                        self.conn.rollback()
+                        return False
                 rep = self._ensure_repository_locked(repo, visibility=visibility, now=now)
                 rid = rep["id"]
+                canonical_repo = rep["canonical_key"]
+                new_generation = int(existing["head_generation"] or 0) if existing else 0
+                if existing is not None and existing["visibility"] != visibility:
+                    new_generation += 1
                 self.conn.execute(
-                    "UPDATE repositories SET visibility=?, updated_at=? WHERE id=?",
-                    (visibility, now, rid),
+                    "UPDATE repositories SET visibility=?, head_generation=?, updated_at=? WHERE id=?",
+                    (visibility, new_generation, now, rid),
                 )
                 if visibility != "public":
                     changed = self.conn.execute(
@@ -898,7 +903,7 @@ class State:
                         },
                         now,
                     )
-                self._touch_change_locked(repo)
+                self._touch_change_locked(canonical_repo)
                 self.conn.commit()
                 return True
             except Exception:

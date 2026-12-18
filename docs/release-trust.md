@@ -77,8 +77,9 @@
   identity path; no wildcard owner or workflow trust is added here.
 - `publish_release` requires valid, current approval bindings, signs public
   bytes, verifies from the destination, builds/signs/verifies the manifest,
-  rechecks approvals and heads immediately before selection, then performs a
-  compare-and-swap pointer update. Any failure before the pointer leaves the
+  rechecks approvals and heads immediately before selection, revalidates
+  carried previous objects (dropping revoked/private/head-changed entries),
+  then performs a compare-and-swap pointer update. Any failure before the pointer leaves the
   previous generation serving. Retries are idempotent because immutable object
   writes verify existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the

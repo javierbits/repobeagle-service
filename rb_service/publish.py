@@ -138,6 +138,8 @@ class Publisher:
             ("host", "TEXT"),
             ("visibility_withdrawn", "INTEGER DEFAULT 0"),
             ("expiry_marked", "INTEGER DEFAULT 0"),
+            ("state_generation", "INTEGER"),
+            ("state_visibility", "TEXT"),
         ):
             if name not in catalog_cols:
                 self.db.execute(f"ALTER TABLE catalog ADD COLUMN {name} {ddl}")
@@ -290,7 +292,17 @@ class Publisher:
         self._prefix_locked(repo)
         cur = self.db.execute(
             """INSERT INTO evidence(repo,sha,report,bundle,path,scanned,risk,action,outcome,complete,missing,expiry,public_digest,attempt_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(report) DO NOTHING""",
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(report) DO UPDATE SET
+           path=excluded.path, bundle=excluded.bundle, expiry=excluded.expiry,
+           public_digest=excluded.public_digest,
+           attempt_id=COALESCE(excluded.attempt_id, attempt_id)
+         WHERE evidence.path IS NOT excluded.path
+            OR evidence.bundle IS NOT excluded.bundle
+            OR evidence.expiry IS NOT excluded.expiry
+            OR evidence.public_digest IS NOT excluded.public_digest
+            OR (excluded.attempt_id IS NOT NULL
+                AND evidence.attempt_id IS NOT excluded.attempt_id)""",
             (
                 repo,
                 sha,
@@ -308,16 +320,8 @@ class Publisher:
                 attempt_id,
             ),
         )
-        attempt_updated = 0
-        if attempt_id is not None:
-            attempt_updated = self.db.execute(
-                "UPDATE evidence SET attempt_id=? WHERE report=? "
-                "AND (attempt_id IS NULL OR attempt_id!=?)",
-                (int(attempt_id), rh, int(attempt_id)),
-            ).rowcount
-        if cur.rowcount or attempt_updated:
-            self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
         if cur.rowcount:
+            self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
             self._write_assessment(
                 repo=repo,
                 sha=sha,
@@ -464,27 +468,30 @@ class Publisher:
             return 0
         if reset:
             sources = (
-                "repos r LEFT JOIN repositories rep "
-                "ON rep.canonical_key=r.repo"
+                "repos r LEFT JOIN repository_aliases ra ON ra.alias_key=r.repo "
+                "LEFT JOIN repositories rep ON rep.id=ra.repo_id OR rep.canonical_key=r.repo"
             )
             args = ()
         else:
             sources = (
                 "(SELECT repo FROM changes WHERE id>? AND id<=?) delta "
-                "JOIN repos r ON r.repo=delta.repo LEFT JOIN repositories rep "
-                "ON rep.canonical_key=r.repo"
+                "JOIN repos r ON r.repo=delta.repo "
+                "LEFT JOIN repository_aliases ra ON ra.alias_key=r.repo "
+                "LEFT JOIN repositories rep ON rep.id=ra.repo_id OR rep.canonical_key=r.repo"
             )
             args = (offset, upper)
         total = 0
         for row in state.conn.execute(
-            f"""SELECT r.repo,r.last_seen_sha,COALESCE(rep.visibility,'public') AS visibility,
-            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+            f"""SELECT COALESCE(rep.canonical_key,r.repo) AS repo,r.last_seen_sha,
+            COALESCE(rep.visibility,'public') AS visibility,
+            COALESCE(rep.head_generation,0) AS head_generation,
+            (SELECT s.report_digest FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
              AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest,
-            (SELECT s.spec FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+            (SELECT s.spec FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
              AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest_spec,
-            (SELECT s.id FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha
+            (SELECT s.id FROM scans s WHERE s.repo=COALESCE(rep.canonical_key,r.repo) AND s.sha=r.last_seen_sha
              AND COALESCE(s.status,'completed')='completed'
              ORDER BY s.id DESC LIMIT 1) AS latest_id,
             m.value AS unavailable FROM {sources}
@@ -513,10 +520,33 @@ class Publisher:
                         (alias,),
                     )
             visibility = row["visibility"] or "public"
+            generation = int(row["head_generation"] or 0)
+            catalog_state = self.db.execute(
+                "SELECT state_generation,state_visibility FROM catalog WHERE repo=?",
+                (row["repo"],),
+            ).fetchone()
+            stale = bool(
+                catalog_state is not None
+                and (
+                    (
+                        catalog_state["state_generation"] is not None
+                        and int(catalog_state["state_generation"]) != generation
+                    )
+                    or (
+                        catalog_state["state_visibility"] is not None
+                        and catalog_state["state_visibility"] != visibility
+                    )
+                )
+            )
             if visibility != "public":
                 # Private repositories must not appear in public views; an
                 # existing public row is withdrawn with no SHA or reason leak.
                 self.set_visibility(row["repo"], visibility)
+                with self.db:
+                    self.db.execute(
+                        "UPDATE catalog SET state_generation=?,state_visibility=? WHERE repo=?",
+                        (generation, visibility, row["repo"]),
+                    )
                 continue
             self.observe(
                 row["repo"],
@@ -530,9 +560,13 @@ class Publisher:
                 self.db.execute(
                     """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
                     WHERE repo=? AND chosen IS NOT NULL AND (
-                    chosen NOT IN (SELECT id FROM evidence WHERE report=?)
+                    ? OR chosen NOT IN (SELECT id FROM evidence WHERE report=?)
                     OR chosen NOT IN (SELECT id FROM evidence WHERE attempt_id=?))""",
-                    (row["repo"], latest, latest_id),
+                    (row["repo"], int(stale), latest, latest_id),
+                )
+                self.db.execute(
+                    "UPDATE catalog SET state_generation=?,state_visibility=? WHERE repo=?",
+                    (generation, visibility, row["repo"]),
                 )
 
         # Commit only after every affected catalog row is durable. A crash
@@ -669,9 +703,10 @@ class Publisher:
             )
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
-                expiry_marked=0,dirty=1,generation=generation+1
+                expiry_marked=0,state_generation=?,state_visibility='public',
+                dirty=1,generation=generation+1
                 WHERE repo=? AND head=? AND generation=? AND unavailable=0""",
-                (expected, repo, sha, current["generation"]),
+                (expected, expected_generation, repo, sha, current["generation"]),
             ).rowcount:
                 raise ValueError("head changed during signing")
 

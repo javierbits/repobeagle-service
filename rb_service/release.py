@@ -480,7 +480,33 @@ def publish_release(
     previous_withdrawals: list[dict[str, Any]] = []
     if previous_doc:
         for obj in previous_doc.get("objects", []):
-            objects[(obj.get("repo", ""), obj.get("sha", ""), obj.get("action", ""))] = dict(obj)
+            if not isinstance(obj, dict):
+                continue
+            repo = obj.get("repo")
+            sha = obj.get("sha")
+            action = obj.get("action")
+            if not isinstance(repo, str) or not isinstance(sha, str):
+                continue
+            current = state.repository(repo)
+            if (
+                current is None
+                or current["visibility"] != "public"
+                or current["latest_observed_sha"] != sha
+            ):
+                continue
+            approval = state.valid_approval(
+                repo,
+                sha,
+                obj.get("report_digest") or "",
+                obj.get("disclosure_digest"),
+                action=action,
+                spec_hash=obj.get("spec_hash"),
+                release_policy=obj.get("release_policy"),
+                head_generation=obj.get("head_generation"),
+            )
+            if approval is None:
+                continue
+            objects[(repo, sha, action or "")] = dict(obj)
         previous_withdrawals = [
             dict(item)
             for item in previous_doc.get("withdrawals", [])

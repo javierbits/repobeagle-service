@@ -120,9 +120,12 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   catalogs entirely and existing public rows are withdrawn without SHA/reason
   leakage. Returning to public clears only visibility withdrawals (tracked by
   a dedicated catalog flag), preserving manual withdrawals. Renames retire old
-  catalog entries. Expired evidence (including numeric 0/malformed or as
-  evaluation time advances) is stale in both read-model paths and triggers a
-  one-time dirty render; approval rejects an expiry that is not in the future. Upgrades stage only from a
+  catalog entries; visibility changes bump head generation so selection
+  invalidation survives between syncs; alias/provider-id rows resolve to the
+  canonical repository (private aliases never enter public catalogs). Expired
+  evidence (including numeric 0/malformed or as evaluation time advances) is
+  stale in both read-model paths and triggers a one-time dirty render; approval
+  rejects an expiry that is not in the future. Upgrades stage only from a
   verified git commit with a clean working tree for release files, validate
   release IDs, stop and wait for active service units, hold the exclusive
   writer lock, and migrate under a state-database writer fence.
