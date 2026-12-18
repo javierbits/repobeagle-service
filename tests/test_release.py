@@ -2613,10 +2613,14 @@ class ReleaseTests(unittest.TestCase):
         failed = {"done": False}
 
         real_pointer = origin.pointer
+        pointer_failures = {"n": 0}
 
         def bad_pointer():
+            if pointer_failures["n"] < 3:
+                pointer_failures["n"] += 1
+                raise OSError("transient pointer read failure")
             origin.pointer = real_pointer
-            raise OSError("transient pointer read failure")
+            return real_pointer()
 
         def replace_then_raise(data, expected):
             result = real_atomic(data, expected)
@@ -2841,6 +2845,52 @@ class ReleaseTests(unittest.TestCase):
             return original_sanitize(*args)
 
         with mock.patch.object(release, "_sanitize_shards", hook):
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                    expected_previous_digest=pointer1, now=NOW,
+                )
+        self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
+        self.assertEqual(origin.pointer_digest(), pointer1)
+
+    def test_carried_object_requires_current_attempt_identity(self):
+        raw = json.dumps(raw_report()).encode()
+        entry1 = self.approve_entry(raw_bytes=raw)
+        origin = LocalOrigin(self.root / "origin-carried-attempt")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry1], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        self.approve_entry(raw_bytes=raw)
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        receipt = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual([o["repo"] for o in receipt["objects"]], [REPO2])
+
+    def test_superseding_approval_during_final_object_verification_rejects(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-supersede-verify")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        original_valid = release._object_origin_valid
+        calls = []
+
+        def hook(*args):
+            calls.append(1)
+            if len(calls) == 4:
+                self.approve_entry(repo=REPO2, sha=B)
+            return original_valid(*args)
+
+        with mock.patch.object(release, "_object_origin_valid", hook):
             with self.assertRaises(ReleaseError) as ctx:
                 publish_release(
                     self.state, origin, self.signer, self.verifier,
