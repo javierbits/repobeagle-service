@@ -1039,10 +1039,18 @@ def publish_release(
                             if entry.get("head_generation") is not None
                             else None
                         )
+                        entry_attempt = (
+                            int(entry["attempt_id"])
+                            if entry.get("attempt_id") is not None
+                            else None
+                        )
                     except (TypeError, ValueError):
                         matches = False
                         break
                     if obj.get("head_generation") != entry_generation:
+                        matches = False
+                        break
+                    if entry_attempt is not None and obj.get("attempt_id") != entry_attempt:
                         matches = False
                         break
                     try:
@@ -1109,6 +1117,7 @@ def publish_release(
                                         "bundle_path",
                                         "bundle_digest",
                                         "head_generation",
+                                        "attempt_id",
                                         "spec_hash",
                                         "release_policy",
                                     ):
@@ -1331,6 +1340,7 @@ def publish_release(
             "bundle_digest": sha256_hex(bundle),
             "derivative": public_digest != raw_digest,
             "head_generation": approval.get("head_generation"),
+            "attempt_id": approval.get("attempt_id"),
             "spec_hash": entry.get("spec_hash"),
             "release_policy": entry.get("release_policy"),
         }
@@ -1449,6 +1459,20 @@ def publish_release(
             removed_repos = post_removed
             removed_refs = post_refs
             continue
+        for entry, record in zip(entries, new_objects):
+            current = state.repository(entry["repo"])
+            if (
+                current is None
+                or current["canonical_key"] != entry["repo"]
+                or current["visibility"] != "public"
+                or current["latest_observed_sha"] != entry["sha"]
+            ):
+                raise ReleaseError("head_changed_before_pointer")
+            _approval_matches(
+                state, entry, record["report_digest"], record["disclosure_digest"]
+            )
+            if not _object_origin_valid(origin, verifier, record):
+                raise ReleaseError("destination_object_mismatch")
         if final_objects == manifest_objects and final_shards == manifest_shards:
             break
         object_list = final_objects
@@ -1833,15 +1857,18 @@ def publish_withdrawal(
     try:
         cas_ok = origin.atomic_pointer(pointer_raw, expected_previous_digest)
     except Exception:
-        try:
-            current_pointer_raw = origin.pointer()
-            current_pointer_digest = (
-                sha256_hex(current_pointer_raw)
-                if current_pointer_raw is not None
-                else None
-            )
-        except Exception:
-            current_pointer_digest = None
+        current_pointer_digest = None
+        for _read_attempt in range(3):
+            try:
+                current_pointer_raw = origin.pointer()
+                current_pointer_digest = (
+                    sha256_hex(current_pointer_raw)
+                    if current_pointer_raw is not None
+                    else None
+                )
+                break
+            except Exception:
+                current_pointer_digest = None
         if current_pointer_digest == our_pointer_digest:
             cas_ok = True
         else:

@@ -238,10 +238,16 @@ branches before this handback:
   cannot leave a stale private manifest selected; recovery validates submitted
   entries against approvals and normalizes `head_generation`; pre-CAS pointer
   errors restore the prepared marker even when a follow-up pointer read fails.
+- **Twenty-second Codex review findings:** signed objects record `attempt_id`
+  and recovery requires the exact attempt; post-CAS pointer read failures are
+  retried briefly before deciding marker restoration; submitted entries are
+  revalidated after late shard reads so superseding approvals reject
+  publication; release-trust documentation reflects exact attempt identity and
+  fail-closed recovery requirements.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **256 tests passed on Python 3.11 and
+- Local full suite after final edits: **258 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

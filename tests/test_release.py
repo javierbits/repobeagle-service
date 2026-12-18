@@ -2612,10 +2612,17 @@ class ReleaseTests(unittest.TestCase):
         real_atomic = origin.atomic_pointer
         failed = {"done": False}
 
+        real_pointer = origin.pointer
+
+        def bad_pointer():
+            origin.pointer = real_pointer
+            raise OSError("transient pointer read failure")
+
         def replace_then_raise(data, expected):
             result = real_atomic(data, expected)
             if result and not failed["done"]:
                 failed["done"] = True
+                origin.pointer = bad_pointer
                 raise OSError("unlock failed after replace")
             return result
 
@@ -2785,6 +2792,63 @@ class ReleaseTests(unittest.TestCase):
             fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
         )
         self.assertEqual(receipt["generation"], 2)
+
+    def test_recovery_rejects_newer_attempt_with_identical_bytes(self):
+        raw = json.dumps(raw_report()).encode()
+        entry1 = self.approve_entry(raw_bytes=raw)
+        origin = LocalOrigin(self.root / "origin-attempt-identity")
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/1/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry1], now=NOW,
+            )
+        origin.put = real_put
+        entry2 = self.approve_entry(raw_bytes=raw)
+        for entry in (entry1, entry2):
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+                )
+            self.assertEqual(ctx.exception.code, "stale_pointer")
+
+    def test_superseding_approval_during_second_sanitize_rejects_publication(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-supersede-sanitize")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        original_sanitize = release._sanitize_shards
+        calls = []
+
+        def hook(*args):
+            calls.append(1)
+            if len(calls) == 2:
+                self.approve_entry(repo=REPO2, sha=B)
+            return original_sanitize(*args)
+
+        with mock.patch.object(release, "_sanitize_shards", hook):
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                    expected_previous_digest=pointer1, now=NOW,
+                )
+        self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
+        self.assertEqual(origin.pointer_digest(), pointer1)
 
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
