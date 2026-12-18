@@ -48,9 +48,11 @@ Reports are most useful when they demonstrate a violation of a trust boundary:
   load model weights, follow untrusted URLs or deserialize unsafe formats.
 - Signed reports authenticate provenance and integrity under the selected
   trust policy; they do not prove absence of malicious behavior.
-- Public output must use the allowlisted disclosure projection. Raw reports
-  belong in private storage and may contain secrets, personal data or
-  sensitive snippets.
+- Public pages/read-model output must use the allowlisted disclosure projection,
+  and new `evidence/` objects store only the public derivative. Historical
+  signed `results/` bytes remain byte-for-byte preserved as required and may
+  contain raw/redacted report fields, secrets, personal data or sensitive
+  snippets; access to that storage must remain private and access-controlled.
 - Production signing identity, trust-root rotation, origin/CDN policy, backup
   destination/RPO/RTO and cutover approval are separate operator decisions
   tracked in `docs/release-gates.md`.

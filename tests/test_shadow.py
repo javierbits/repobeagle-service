@@ -64,7 +64,11 @@ def report(
         },
     }
     if enforced:
-        doc.update(action="download", decision=decision, meta={**doc["meta"], "action": "download", "outcome": outcome})
+        doc.update(
+            action="download",
+            decision=decision,
+            meta={**doc["meta"], "action": "download", "outcome": outcome},
+        )
     return doc
 
 
@@ -94,32 +98,84 @@ class ShadowTests(unittest.TestCase):
         write_report(self.baseline, f"results/owner/model@{A}.json", report(enforced=False))
         write_report(self.candidate, f"evidence/owner/model/{A}/base.json", report(enforced=True))
         # Outcome difference.
-        write_report(self.baseline, f"results/owner/out@{B}.json", report(repo="owner/out", sha=B, risk="GREEN", outcome=None, enforced=False))
-        write_report(self.candidate, f"evidence/owner/out/{B}/out.json", report(repo="owner/out", sha=B, risk="RED", outcome="BLOCK"))
+        write_report(
+            self.baseline,
+            f"results/owner/out@{B}.json",
+            report(repo="owner/out", sha=B, risk="GREEN", outcome=None, enforced=False),
+        )
+        write_report(
+            self.candidate,
+            f"evidence/owner/out/{B}/out.json",
+            report(repo="owner/out", sha=B, risk="RED", outcome="BLOCK"),
+        )
         # Coverage delta only.
-        write_report(self.baseline, f"results/owner/cov@{A}.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}}))
-        write_report(self.candidate, f"evidence/owner/cov/{A}/cov.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}, "osv": {"ok": False}}))
+        write_report(
+            self.baseline,
+            f"results/owner/cov@{A}.json",
+            report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}}),
+        )
+        write_report(
+            self.candidate,
+            f"evidence/owner/cov/{A}/cov.json",
+            report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}, "osv": {"ok": False}}),
+        )
         # Incomplete favorable authorization.
-        write_report(self.baseline, f"results/owner/allow@{A}.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW"))
-        write_report(self.candidate, f"evidence/owner/allow/{A}/allow.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW", complete=False))
+        write_report(
+            self.baseline,
+            f"results/owner/allow@{A}.json",
+            report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW"),
+        )
+        write_report(
+            self.candidate,
+            f"evidence/owner/allow/{A}/allow.json",
+            report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW", complete=False),
+        )
         # Unresolved disclosure (seeded secret).
         secret = "token ghp_" + "a" * 24
-        write_report(self.baseline, f"results/owner/secret@{A}.json", report(repo="owner/secret", sha=A))
+        write_report(
+            self.baseline, f"results/owner/secret@{A}.json", report(repo="owner/secret", sha=A)
+        )
         write_report(
             self.candidate,
             f"evidence/owner/secret/{A}/secret.json",
-            report(repo="owner/secret", sha=A, findings=[{"rule": "r", "severity": "high", "message": secret}]),
+            report(
+                repo="owner/secret",
+                sha=A,
+                findings=[{"rule": "r", "severity": "high", "message": secret}],
+            ),
         )
         # Missing signature.
-        write_report(self.baseline, f"results/owner/sig@{A}.json", report(repo="owner/sig", sha=A), bundle=True)
-        write_report(self.candidate, f"evidence/owner/sig/{A}/sig.json", report(repo="owner/sig", sha=A), bundle=False)
+        write_report(
+            self.baseline,
+            f"results/owner/sig@{A}.json",
+            report(repo="owner/sig", sha=A),
+            bundle=True,
+        )
+        write_report(
+            self.candidate,
+            f"evidence/owner/sig/{A}/sig.json",
+            report(repo="owner/sig", sha=A),
+            bundle=False,
+        )
         # Missing in candidate.
-        write_report(self.baseline, f"results/owner/missing@{A}.json", report(repo="owner/missing", sha=A))
+        write_report(
+            self.baseline, f"results/owner/missing@{A}.json", report(repo="owner/missing", sha=A)
+        )
         # Extra in candidate.
-        write_report(self.candidate, f"evidence/owner/extra/{A}/extra.json", report(repo="owner/extra", sha=A))
+        write_report(
+            self.candidate,
+            f"evidence/owner/extra/{A}/extra.json",
+            report(repo="owner/extra", sha=A),
+        )
         # Unmatched revisions for one repo.
-        write_report(self.baseline, f"results/owner/moved@{A}.json", report(repo="owner/moved", sha=A))
-        write_report(self.candidate, f"evidence/owner/moved/{B}/moved.json", report(repo="owner/moved", sha=B))
+        write_report(
+            self.baseline, f"results/owner/moved@{A}.json", report(repo="owner/moved", sha=A)
+        )
+        write_report(
+            self.candidate,
+            f"evidence/owner/moved/{B}/moved.json",
+            report(repo="owner/moved", sha=B),
+        )
         # Broken link in candidate page.
         broken = self.candidate / "repo" / "broken.html"
         broken.parent.mkdir(parents=True, exist_ok=True)
@@ -129,6 +185,10 @@ class ShadowTests(unittest.TestCase):
         result = shadow.compare_generations(self.baseline, self.candidate)
         self.assertEqual(result["schema"], "shadow-reconciliation")
         self.assertGreater(result["summary"]["matched"], 5)
+        self.assertEqual(
+            result["summary"]["matched_provider_counts"],
+            {"huggingface": result["summary"]["matched"]},
+        )
         self.assertGreater(result["summary"]["advisory_vs_enforced"], 0)
         self.assertGreater(result["summary"]["coverage_deltas"], 0)
         self.assertEqual(result["summary"]["incomplete_favorable"], 1)
@@ -150,7 +210,9 @@ class ShadowTests(unittest.TestCase):
             self.assertIn("owner", d)
             self.assertIn("resolution", d)
             self.assertEqual(d["status"], "open")
-        self.assertTrue(any(u["repository"] == "owner/moved" for u in result["unmatched_revisions"]))
+        self.assertTrue(
+            any(u["repository"] == "owner/moved" for u in result["unmatched_revisions"])
+        )
         # Resolve all discrepancies by id; open count drops to zero.
         resolutions = {
             d["id"]: {"owner": "operator", "resolution": "reviewed", "status": "resolved"}
@@ -177,7 +239,12 @@ class ShadowTests(unittest.TestCase):
             "summary": {
                 "baseline_reports": 1,
                 "candidate_reports": 1,
-                "matched": 1,
+                "matched": 3,
+                "matched_provider_counts": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -191,6 +258,28 @@ class ShadowTests(unittest.TestCase):
         ready = shadow.go_no_go(clean, evidence)
         self.assertTrue(ready["ready"], ready["blockers"])
         self.assertEqual(ready["blockers"], [])
+        partial_providers = {
+            **clean,
+            "summary": {
+                **clean["summary"],
+                "matched_provider_counts": {"github": 1, "huggingface": 1},
+            },
+        }
+        blocked_providers = shadow.go_no_go(partial_providers, evidence)
+        self.assertFalse(blocked_providers["ready"])
+        self.assertIn("three_source_coverage", blocked_providers["blockers"])
+        missing_counts = {
+            **clean,
+            "summary": {
+                key: value
+                for key, value in clean["summary"].items()
+                if key != "matched_provider_counts"
+            },
+        }
+        self.assertIn(
+            "three_source_coverage",
+            shadow.go_no_go(missing_counts, evidence)["blockers"],
+        )
         for key in evidence:
             with self.subTest(key=key):
                 missing = evidence.copy()
@@ -204,7 +293,13 @@ class ShadowTests(unittest.TestCase):
         # Unknown evidence is a blocker, not a pass.
         unknown = shadow.go_no_go(clean, {})
         self.assertFalse(unknown["ready"])
-        self.assertTrue(all(item["passed"] is None for item in unknown["checklist"] if item["id"] != "zero_unexplained_differences"))
+        self.assertTrue(
+            all(
+                item["passed"] is None
+                for item in unknown["checklist"]
+                if item["id"] not in ("zero_unexplained_differences", "three_source_coverage")
+            )
+        )
         self.assertTrue(all(entry[1].startswith("tests.") for entry in shadow.REHEARSAL_MATRIX))
         # Missing summary/inputs cannot satisfy gates.
         blocked_empty = shadow.go_no_go({}, evidence)
@@ -255,7 +350,9 @@ class ShadowTests(unittest.TestCase):
         )
         result = shadow.compare_generations(baseline, candidate)
         self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
-        self.assertIn("incomplete_favorable_authorization", {d["kind"] for d in result["discrepancies"]})
+        self.assertIn(
+            "incomplete_favorable_authorization", {d["kind"] for d in result["discrepancies"]}
+        )
 
     def test_zero_matched_and_status_only_resolution_cannot_pass(self):
         baseline = self.root / "zero-base"
@@ -272,13 +369,11 @@ class ShadowTests(unittest.TestCase):
         self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
         self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
         evidence = self._all_evidence()
-        status_only = {
-            d["id"]: {"status": "resolved"} for d in result["discrepancies"]
-        }
-        resolved = shadow.compare_generations(
-            baseline, candidate, resolutions=status_only
+        status_only = {d["id"]: {"status": "resolved"} for d in result["discrepancies"]}
+        resolved = shadow.compare_generations(baseline, candidate, resolutions=status_only)
+        self.assertEqual(
+            resolved["summary"]["open_discrepancies"], result["summary"]["discrepancies"]
         )
-        self.assertEqual(resolved["summary"]["open_discrepancies"], result["summary"]["discrepancies"])
         gates = shadow.go_no_go(resolved, evidence)
         self.assertFalse(gates["ready"])
         self.assertIn("zero_unexplained_differences", gates["blockers"])
@@ -401,7 +496,9 @@ class ShadowTests(unittest.TestCase):
     def test_public_spec_differences_and_required_tool_omission(self):
         base_site = self.root / "pub-spec-base"
         cand_site = self.root / "pub-spec-cand"
-        base_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}, "osv": {"ok": True}})
+        base_doc = report(
+            outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}, "osv": {"ok": True}}
+        )
         base_doc["meta"]["ruleset"] = "r1"
         base_doc["meta"]["required_checks"] = ["osv"]
         cand_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}})
@@ -425,6 +522,7 @@ class ShadowTests(unittest.TestCase):
         from rb_service.publish import Publisher
         from rb_service.db import State
         from rb_service.sources import identity
+
         base_db = self.root / "base-pub.sqlite3"
         cand_db = self.root / "cand-pub.sqlite3"
         base_site = self.root / "base-pub"
@@ -460,7 +558,9 @@ class ShadowTests(unittest.TestCase):
         zero_cand = self.root / "zero-cand-exp"
         doc = report(outcome="ALLOW", risk="GREEN")
         doc["meta"]["expiry"] = 0
-        write_report(zero_base, f"results/owner/model@{A}.json", report(outcome="ALLOW", risk="GREEN"))
+        write_report(
+            zero_base, f"results/owner/model@{A}.json", report(outcome="ALLOW", risk="GREEN")
+        )
         write_report(zero_cand, f"evidence/owner/model/{A}/zero.json", doc)
         zero = shadow.compare_generations(zero_base, zero_cand, now=TS)
         self.assertGreaterEqual(zero["summary"]["expired_evidence"], 1)
@@ -492,7 +592,15 @@ class ShadowTests(unittest.TestCase):
             repo=REPO,
             sha=A,
             scanned_at=TS,
-            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "scanned_sha": A, "report_digest": check["raw_digest"], "action": "download", "outcome": "REVIEW"},
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "scanned_sha": A,
+                "report_digest": check["raw_digest"],
+                "action": "download",
+                "outcome": "REVIEW",
+            },
             verdict="YELLOW",
             counts={},
             complete=True,
@@ -543,16 +651,28 @@ class ShadowTests(unittest.TestCase):
                 raise ReleaseError("signing_failed")
 
         first = publish_release(
-            state, origin, FakeSigner(), FakeSigner(),
-            authority="auth", fencing_token="t1", entries=[entry],
-            now=NOW, expected_previous_digest=None,
+            state,
+            origin,
+            FakeSigner(),
+            FakeSigner(),
+            authority="auth",
+            fencing_token="t1",
+            entries=[entry],
+            now=NOW,
+            expected_previous_digest=None,
         )
         pointer_before = origin.pointer()
         with self.assertRaises(ReleaseError) as ctx:
             publish_release(
-                state, origin, FailingSigner(), FakeSigner(),
-                authority="auth", fencing_token="t1", entries=[entry],
-                now=NOW + 10, expected_previous_digest=origin.pointer_digest(),
+                state,
+                origin,
+                FailingSigner(),
+                FakeSigner(),
+                authority="auth",
+                fencing_token="t1",
+                entries=[entry],
+                now=NOW + 10,
+                expected_previous_digest=origin.pointer_digest(),
             )
         self.assertEqual(ctx.exception.code, "signing_failed")
         self.assertEqual(origin.pointer(), pointer_before)

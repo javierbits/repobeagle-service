@@ -56,17 +56,22 @@ not been performed against production.
 3. Isolated shadow comparison over a complete scheduled legacy refresh.
 4. Zero unexplained evidence differences, zero stale/incomplete favorable
    authorizations, zero disallowed public fields.
-5. Isolation, budgets, owner-approved freshness targets, sustained throughput
+5. Matched shadow evidence covers all three curated sources (GitHub, Hugging
+   Face and ModelScope); `summary.matched_provider_counts` must have a positive
+   count for each required provider.
+6. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
-6. Signed publication and atomic switch tested with failures at each step;
+7. Signed publication and atomic switch tested with failures at each step;
    independent rollback and restore drills passed.
-7. Operational owner, incident contact, private monitoring, alert tests,
+8. Operational owner, incident contact, private monitoring, alert tests,
    hosting limits, retention and budget agreed.
-8. Public domain and TLS checked, docs updated, previous generation retained,
+9. Public domain and TLS checked, docs updated, previous generation retained,
    actual approval and change window recorded.
 
 Any unmet **or unknown** gate is a blocker. Evidence keys are listed in
-`shadow.py`; the current state has open gates (production signing identity,
+`shadow.py`; the three-source gate requires `summary.matched_provider_counts` in
+the saved comparison to have a positive count for GitHub, Hugging Face and
+ModelScope. The current state has open gates (production signing identity,
 shadow refresh cycle, approvals, domain/TLS confirmation, live monitoring
 channel, budget/retention/RPO/RTO).
 
