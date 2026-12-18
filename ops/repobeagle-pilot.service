@@ -1,0 +1,14 @@
+[Unit]
+Description=RepoBeagle bounded private discovery, scan and staging pass
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-service/app
+ExecStart=/usr/bin/flock -n %h/.local/share/repobeagle-service/writer.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RESERVE_GIB=32 /usr/bin/python3 -m rb_service.pilot cycle %h/.local/share/repobeagle-service
+TimeoutStartSec=10min
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+MemoryMax=768M
+CPUQuota=100%
+TasksMax=64

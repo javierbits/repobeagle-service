@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the RepoBeagle watch list every ten minutes
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=10min
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

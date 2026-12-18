@@ -1,0 +1,29 @@
+#!/bin/bash
+# Run from a reviewed service checkout after importing the historical catalog.
+set -euo pipefail
+umask 077
+d=$HOME/.local/share/repobeagle-service
+units=$HOME/.config/systemd/user
+test -s "$d/site/manifest.json"
+test -s "$d/vault/publisher.sqlite3"
+docker image inspect "$(jq -er .image ops/spec.json)" >/dev/null
+if ! docker network inspect rb-restricted-pilot >/dev/null 2>&1; then
+    docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
+        --label repobeagle.private=pilot rb-restricted-pilot
+fi
+mkdir -p "$units" "$d/tools" "$d/app/ops" "$d/app/rb_service" "$d/raw"
+exec 9>"$d/writer.lock"
+flock -n 9
+if [[ -f "$d/spec.json" ]]; then cmp ops/spec.json "$d/spec.json"; fi
+install -m600 ops/spec.json "$d/"
+for file in ops/tools/index*.txt; do
+    test -e "$d/tools/${file##*/}" || install -m600 "$file" "$d/tools/"
+done
+install -m600 rb_service/*.py "$d/app/rb_service/"
+install -m600 ops/relay.py ops/scan.sh "$d/app/ops/"
+install -m600 ops/repobeagle-* "$units/"
+systemctl --user daemon-reload
+systemctl --user enable repobeagle-local.service repobeagle-pilot.timer
+systemctl --user restart repobeagle-local.service
+flock -u 9
+systemctl --user restart repobeagle-pilot.timer
