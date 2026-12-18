@@ -255,10 +255,15 @@ branches before this handback:
   `cas_indeterminate`; carried objects require an `attempt_id`; final
   verification completes all origin reads before validating approvals across
   every submitted and carried object.
+- **Twenty-fifth Codex review findings:** post-CAS exceptions that observe a
+  later unrelated generation preserve the prepared marker for recovery instead
+  of restoring the previous marker; transient origin failures for submitted
+  objects abort publication; carried object `attempt_id` must be an exact
+  integer.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **263 tests passed on Python 3.11 and
+- Local full suite after final edits: **266 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

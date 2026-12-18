@@ -490,11 +490,8 @@ def _carried_object_valid(
         or current["latest_observed_sha"] != sha
     ):
         return False
-    if obj.get("attempt_id") is None:
-        return False
-    try:
-        attempt_id = int(obj["attempt_id"])
-    except (TypeError, ValueError):
+    attempt_id = obj.get("attempt_id")
+    if not isinstance(attempt_id, int) or isinstance(attempt_id, bool):
         return False
     approval = state.valid_approval(
         repo,
@@ -1467,9 +1464,13 @@ def publish_release(
             removed_refs = post_refs
             continue
         # Complete all origin verification before the final state/approval pass.
-        origin_checked = [
-            obj for obj in object_list if _object_origin_valid(origin, verifier, obj)
-        ]
+        submitted_ids = {id(record) for record in new_objects}
+        origin_checked = []
+        for obj in object_list:
+            if _object_origin_valid(origin, verifier, obj):
+                origin_checked.append(obj)
+            elif id(obj) in submitted_ids:
+                raise ReleaseError("destination_object_mismatch")
         state_checked = [
             obj
             for obj in origin_checked
@@ -1956,10 +1957,7 @@ def publish_withdrawal(
             )
         if current_pointer_digest == our_pointer_digest:
             cas_ok = True
-        elif pointer_read or (
-            current_pointer_digest is not None
-            and current_pointer_digest == expected_previous_digest
-        ):
+        elif current_pointer_digest == expected_previous_digest:
             state.compare_and_set_meta(
                 marker_key, prepared_marker_raw, previous_marker_raw
             )
