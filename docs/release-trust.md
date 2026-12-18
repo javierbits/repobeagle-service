@@ -85,9 +85,9 @@
   immutable object and manifest bundles for identical bytes/retries, then
   performs a compare-and-swap pointer update. Any failure before the pointer
   leaves the previous generation serving; a retry after a successful pointer
-  CAS with a missing receipt recovers and writes the receipt/event. Retries are
-  idempotent because immutable object and manifest writes verify/reuse existing
-  bytes.
+  CAS with a missing receipt recovers and writes the receipt/event, including
+  when later generations already advanced the pointer. Retries are idempotent
+  because immutable object and manifest writes verify/reuse existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the
   revoked repo/SHA from current objects, records the withdrawal with a
   reference to the prior manifest digest, updates the pointer, invalidates the

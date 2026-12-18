@@ -192,10 +192,15 @@ branches before this handback:
   block carry-forward regardless of fresh approval; private shard reads are
   followed by state revalidation; safety missing/required coverage is validated
   as identifiers and merged; drive-letter/loader path schemes are rejected.
+- **Fifteenth Codex review findings:** withdrawals without a settled marker
+  cannot be republished; a losing withdrawal CAS preserves a concurrent
+  winner's marker; withdrawal receipt recovery walks later generations and
+  emits the missing receipt/event once; malformed decision coverage types are
+  rejected; meta required-check identifiers are validated before projection.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **230 tests passed on Python 3.11 and
+- Local full suite after final edits: **234 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
