@@ -279,7 +279,9 @@ class ShadowTests(unittest.TestCase):
                 "candidate_unique": 3,
                 "generated_manifest_attempts": 3,
                 "post_refresh_reports": 3,
+                "post_refresh_unique": 3,
                 "post_refresh_parse_errors": 0,
+                "discrepancies": 0,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -473,6 +475,7 @@ class ShadowTests(unittest.TestCase):
             },
             "post_refresh": {
                 "reports": 3,
+                "unique": 3,
                 "parse_errors": 0,
                 "generation": {
                     "sha256": hashlib.sha256(
@@ -532,7 +535,9 @@ class ShadowTests(unittest.TestCase):
                 "candidate_unique": 3,
                 "generated_manifest_attempts": 3,
                 "post_refresh_reports": 3,
+                "post_refresh_unique": 3,
                 "post_refresh_parse_errors": 0,
+                "discrepancies": 0,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -625,6 +630,29 @@ class ShadowTests(unittest.TestCase):
         zero_attempts["generated_manifest"]["attempts"] = 0
         self.assertFalse(
             shadow.evaluate_release_gates(zero_attempts, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        wrong_post_count = json.loads(json.dumps(report))
+        wrong_post_count["summary"]["post_refresh_reports"] = 1
+        self.assertFalse(
+            shadow.evaluate_release_gates(wrong_post_count, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        null_discrepancies = json.loads(json.dumps(report))
+        null_discrepancies["discrepancies"] = None
+        null_discrepancies["summary"]["discrepancies"] = 1
+        self.assertFalse(
+            shadow.evaluate_release_gates(null_discrepancies, evidence, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        too_many_expiring = json.loads(json.dumps(report))
+        too_many_expiring["freshness"]["earliest_expiry"] = "2026-12-17T11:00:00Z"
+        too_many_expiring["freshness"]["expiring_reports"] = 4
+        self.assertFalse(
+            shadow.evaluate_release_gates(too_many_expiring, evidence, now="2026-12-17T10:30:00Z")[
                 "ready"
             ]
         )
@@ -923,6 +951,37 @@ class ShadowTests(unittest.TestCase):
         self.assertIn("post_refresh_action_mismatch", kinds)
         self.assertIn("post_refresh_outcome_mismatch", kinds)
         self.assertFalse(shadow.go_no_go(conflict, self._all_evidence())["ready"])
+        # Every post-refresh assessment must be accounted for, not only the
+        # latest report for a repository/SHA.
+        post_two = self.root / "conflict-post-two"
+        write_report(
+            post_two,
+            f"results/owner/model@{A}/execute.json",
+            report(repo=REPO, sha=A, outcome="BLOCK", risk="RED"),
+        )
+        execute_doc = json.loads((post_two / f"results/owner/model@{A}/execute.json").read_bytes())
+        execute_doc["action"] = "execute"
+        execute_doc["decision"]["action"] = "execute"
+        execute_doc["meta"]["action"] = "execute"
+        (post_two / f"results/owner/model@{A}/execute.json").write_bytes(
+            json.dumps(execute_doc).encode()
+        )
+        write_report(
+            post_two,
+            f"results/owner/model@{A}/download.json",
+            report(repo=REPO, sha=A, outcome="REVIEW", risk="YELLOW"),
+        )
+        two = shadow.compare_generations(
+            post_two,
+            candidate2,
+            post_refresh_dir=post_two,
+            generated_manifest=manifest2,
+        )
+        self.assertIn(
+            "post_refresh_unaccounted",
+            {item["kind"] for item in two["discrepancies"]},
+        )
+        self.assertFalse(shadow.go_no_go(two, self._all_evidence())["ready"])
 
     def test_copied_history_does_not_satisfy_generated_coverage(self):
         baseline = self.root / "copied-base"

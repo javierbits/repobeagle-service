@@ -735,63 +735,97 @@ def compare_generations(
     ):
         for error in errors:
             add("invalid_report", None, side=side, **error)
-    post_refresh_index: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    post_refresh_by_sha: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for report in post_refresh_reports:
-        post_refresh_index.setdefault(
+        post_refresh_by_sha.setdefault(
             (report["provider"], report["repository"], report["sha"]), []
         ).append(report)
-    candidate_generated_by_sha: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
-    for report in candidate.values():
+    candidate_generated_by_sha: dict[
+        tuple[str, str, str], list[tuple[tuple[str, str, str, str], dict[str, Any]]]
+    ] = {}
+    for ckey, report in candidate.items():
         if report.get("origin") == "service":
             candidate_generated_by_sha.setdefault(
                 (report["provider"], report["repository"], report["sha"]), []
-            ).append(report)
-    for pkey, olds in sorted(post_refresh_index.items()):
-        old = sorted(olds, key=lambda item: item.get("scanned_at") or "")[-1]
-        old_key = (pkey[0], pkey[1], pkey[2], old.get("action") or "advisory")
-        news = candidate_generated_by_sha.get(pkey)
-        if not news:
+            ).append((ckey, report))
+    reconciled_generated_keys: set[tuple[str, str, str, str]] = set()
+    for pkey, olds in sorted(post_refresh_by_sha.items()):
+        unused = list(candidate_generated_by_sha.get(pkey, []))
+        for old in sorted(
+            olds,
+            key=lambda item: (
+                item.get("action") or "",
+                item.get("scanned_at") or "",
+                item.get("path") or "",
+            ),
+        ):
+            old_key = (pkey[0], pkey[1], pkey[2], old.get("action") or "advisory")
+            chosen = None
+            for index, (ckey, creport) in enumerate(unused):
+                if ckey == old_key:
+                    chosen = (index, ckey, creport)
+                    break
+            if chosen is None and old.get("action") == "advisory" and len(unused) == 1:
+                chosen = (0, unused[0][0], unused[0][1])
+            if chosen is None and len(unused) == 1:
+                chosen = (0, unused[0][0], unused[0][1])
+            if chosen is None:
+                add(
+                    "post_refresh_unaccounted",
+                    old_key,
+                    post_refresh_path=old.get("path"),
+                )
+                continue
+            index, new_key, new = chosen
+            unused.pop(index)
+            conflict = False
+            if old.get("action") not in (None, "advisory") and new.get("action") != old.get(
+                "action"
+            ):
+                add(
+                    "post_refresh_action_mismatch",
+                    new_key,
+                    post_refresh_action=old.get("action"),
+                    candidate_action=new.get("action"),
+                )
+                conflict = True
+            if old.get("outcome") is not None and new.get("outcome") != old.get("outcome"):
+                add(
+                    "post_refresh_outcome_mismatch",
+                    new_key,
+                    post_refresh_outcome=old.get("outcome"),
+                    candidate_outcome=new.get("outcome"),
+                )
+                conflict = True
+            if old.get("risk") != new.get("risk"):
+                add(
+                    "post_refresh_risk_mismatch",
+                    new_key,
+                    post_refresh_risk=old.get("risk"),
+                    candidate_risk=new.get("risk"),
+                )
+                conflict = True
+            if (
+                old.get("tool_gaps") != new.get("tool_gaps")
+                or old.get("complete") != new.get("complete")
+                or old.get("missing_checks") != new.get("missing_checks")
+            ):
+                add(
+                    "post_refresh_coverage_difference",
+                    new_key,
+                    post_refresh_gaps=old.get("tool_gaps"),
+                    candidate_gaps=new.get("tool_gaps"),
+                    post_refresh_complete=old.get("complete"),
+                    candidate_complete=new.get("complete"),
+                )
+                conflict = True
+            if not conflict:
+                reconciled_generated_keys.add(new_key)
+        for ckey, creport in unused:
             add(
                 "post_refresh_unaccounted",
-                old_key,
-                post_refresh_path=old.get("path"),
-            )
-            continue
-        new = sorted(news, key=lambda item: item.get("scanned_at") or "")[-1]
-        new_key = (pkey[0], pkey[1], pkey[2], new.get("action") or "advisory")
-        if old.get("action") not in (None, "advisory") and new.get("action") != old.get("action"):
-            add(
-                "post_refresh_action_mismatch",
-                new_key,
-                post_refresh_action=old.get("action"),
-                candidate_action=new.get("action"),
-            )
-        if old.get("outcome") is not None and new.get("outcome") != old.get("outcome"):
-            add(
-                "post_refresh_outcome_mismatch",
-                new_key,
-                post_refresh_outcome=old.get("outcome"),
-                candidate_outcome=new.get("outcome"),
-            )
-        if old.get("risk") != new.get("risk"):
-            add(
-                "post_refresh_risk_mismatch",
-                new_key,
-                post_refresh_risk=old.get("risk"),
-                candidate_risk=new.get("risk"),
-            )
-        if (
-            old.get("tool_gaps") != new.get("tool_gaps")
-            or old.get("complete") != new.get("complete")
-            or old.get("missing_checks") != new.get("missing_checks")
-        ):
-            add(
-                "post_refresh_coverage_difference",
-                new_key,
-                post_refresh_gaps=old.get("tool_gaps"),
-                candidate_gaps=new.get("tool_gaps"),
-                post_refresh_complete=old.get("complete"),
-                candidate_complete=new.get("complete"),
+                ckey,
+                candidate_path=creport.get("path"),
             )
 
     # Primary join is provider/repo/exact SHA/action.  Legacy advisory reports
@@ -833,6 +867,7 @@ def compare_generations(
     matched_generated_in_refresh = 0
     matched_imported = 0
     matched_unknown = 0
+    matched_service_keys: set[tuple[str, str, str, str]] = set()
     coverage_deltas = []
     advisory_vs_enforced = 0
     stale_or_incomplete_favorable = []
@@ -847,9 +882,7 @@ def compare_generations(
         if origin == "service":
             matched_generated += 1
             matched_provider_counts_generated[key[0]] += 1
-            if (new["provider"], new["repository"], new["sha"]) in post_refresh_keys:
-                matched_generated_in_refresh += 1
-                matched_provider_counts_generated_in_refresh[key[0]] += 1
+            matched_service_keys.add(key)
         elif origin == "imported":
             matched_imported += 1
             matched_provider_counts_imported[key[0]] += 1
@@ -915,6 +948,10 @@ def compare_generations(
             )
         elif not comparable:
             add("spec_difference", key, baseline_spec=old_spec, candidate_spec=new_spec)
+    for key in sorted(matched_service_keys):
+        if key in reconciled_generated_keys:
+            matched_generated_in_refresh += 1
+            matched_provider_counts_generated_in_refresh[key[0]] += 1
     missing_in_candidate = sorted(set(baseline) - used_baseline)
     extra_in_candidate = sorted(set(candidate) - used_candidate)
     for key in missing_in_candidate:
@@ -1342,6 +1379,7 @@ def go_no_go(
     candidate_unique = summary.get("candidate_unique")
     generated_manifest_attempts = summary.get("generated_manifest_attempts")
     post_refresh_reports = summary.get("post_refresh_reports")
+    post_refresh_unique = summary.get("post_refresh_unique")
     post_refresh_parse_errors = summary.get("post_refresh_parse_errors")
     generated_coverage = None
 
@@ -1371,6 +1409,7 @@ def go_no_go(
             candidate_unique,
             generated_manifest_attempts,
             post_refresh_reports,
+            post_refresh_unique,
             post_refresh_parse_errors,
         )
         if all(
@@ -1407,11 +1446,14 @@ def go_no_go(
                 and generated_in_refresh <= generated_matched
                 and generated_in_refresh <= post_refresh_reports
                 and generated_matched <= candidate_generated
+                and candidate_generated <= generated_manifest_attempts
                 and candidate_generated + candidate_imported + candidate_unknown == candidate_unique
                 and candidate_unique > 0
                 and candidate_unique <= summary.get("candidate_reports", 0)
                 and generated_manifest_attempts > 0
                 and generated_manifest_attempts >= generated_matched
+                and post_refresh_unique > 0
+                and post_refresh_unique <= post_refresh_reports
                 and all(
                     generated_in_refresh_counts.get(provider, 0)
                     <= generated_counts.get(provider, 0)
@@ -1446,6 +1488,11 @@ def go_no_go(
             or expiring_count < 0
         ):
             freshness_detail = "invalid or missing expiring_reports"
+        elif not isinstance(summary.get("candidate_reports"), int) or (
+            isinstance(summary.get("candidate_reports"), bool)
+            or expiring_count > summary["candidate_reports"]
+        ):
+            freshness_detail = "expiring_reports exceeds candidate reports"
         elif expiring_count > 0:
             if earliest is None:
                 freshness_detail = "earliest_expiry missing while expiring reports exist"
@@ -1685,6 +1732,12 @@ def validate_evidence(
             "post_refresh_parse_errors"
         ) != post_refresh.get("parse_errors"):
             errors.append("summary post_refresh_parse_errors does not match report")
+        if (
+            post_refresh.get("unique") is not None
+            and summary.get("post_refresh_unique") is not None
+            and summary.get("post_refresh_unique") != post_refresh.get("unique")
+        ):
+            errors.append("summary post_refresh_unique does not match report")
     candidate_info = report.get("candidate")
     if isinstance(candidate_info, dict):
         if (
@@ -1700,21 +1753,55 @@ def validate_evidence(
         ):
             errors.append("summary candidate_unique does not match report")
     discrepancies_info = report.get("discrepancies")
-    if isinstance(discrepancies_info, list):
-        actual_open = sum(
-            1
-            for item in discrepancies_info
-            if isinstance(item, dict) and item.get("status") != "resolved"
-        )
-        if (
-            summary.get("open_discrepancies") is not None
-            and summary.get("open_discrepancies") != actual_open
-        ):
+    if not isinstance(discrepancies_info, list):
+        errors.append("report discrepancies must be a list")
+    else:
+        actual_open = 0
+        seen_ids = set()
+        for item in discrepancies_info:
+            if not isinstance(item, dict):
+                errors.append("invalid discrepancy entry")
+                continue
+            rid = item.get("id")
+            if not isinstance(rid, str) or not rid.strip():
+                errors.append("discrepancy missing id")
+            elif rid in seen_ids:
+                errors.append("duplicate discrepancy id: " + rid)
+            else:
+                seen_ids.add(rid)
+            status = item.get("status")
+            if status not in ("open", "resolved"):
+                errors.append("invalid discrepancy status")
+            elif status != "resolved":
+                actual_open += 1
+        if summary.get("open_discrepancies") != actual_open:
             errors.append("summary open_discrepancies does not match discrepancies")
-        if summary.get("discrepancies") is not None and summary.get("discrepancies") != len(
-            discrepancies_info
-        ):
+        if summary.get("discrepancies") != len(discrepancies_info):
             errors.append("summary discrepancies does not match discrepancies")
+    for key in (
+        "baseline_reports",
+        "candidate_reports",
+        "candidate_unique",
+        "candidate_generated",
+        "candidate_imported",
+        "candidate_unknown",
+        "post_refresh_reports",
+        "post_refresh_unique",
+        "post_refresh_parse_errors",
+        "generated_manifest_attempts",
+        "matched",
+        "matched_generated",
+        "matched_generated_in_refresh",
+        "matched_imported",
+        "matched_unknown",
+        "parse_errors",
+        "discrepancies",
+        "open_discrepancies",
+    ):
+        if key in summary and (
+            not isinstance(summary[key], int) or isinstance(summary[key], bool) or summary[key] < 0
+        ):
+            errors.append(f"invalid nonnegative count: summary.{key}")
 
     commits = evidence.get("commits")
     if not isinstance(commits, dict):
@@ -1840,9 +1927,16 @@ def validate_evidence(
                                 errors.append(
                                     f"resolution explanation mismatch for discrepancy: {rid}"
                                 )
+                resolved_ids = {
+                    d.get("id")
+                    for d in report_discrepancies
+                    if isinstance(d, dict) and d.get("status") == "resolved"
+                }
                 for rid in resolution_map:
                     if rid not in discrepancy_ids:
                         errors.append(f"resolution does not match a report discrepancy: {rid}")
+                if set(resolution_map) != resolved_ids:
+                    errors.append("resolutions must match resolved discrepancies exactly")
 
     approvals = evidence.get("approvals")
     if not isinstance(approvals, dict):
