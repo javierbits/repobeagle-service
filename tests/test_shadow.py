@@ -261,6 +261,33 @@ class ShadowTests(unittest.TestCase):
             )
         self.assertEqual(rc, 2)
         self.assertIn("resolution", err.getvalue())
+        null_resolutions = {
+            d["id"]: {
+                "owner": "operator",
+                "resolution": "reviewed",
+                "status": "resolved",
+            }
+            for d in result["discrepancies"]
+        }
+        next(iter(null_resolutions.values()))["id"] = None
+        with self.assertRaisesRegex(ValueError, "invalid resolution id"):
+            shadow.compare_generations(self.baseline, self.candidate, resolutions=null_resolutions)
+        null_path = self.root / "null-resolutions.json"
+        null_path.write_text(json.dumps(null_resolutions))
+        null_err = io.StringIO()
+        with contextlib.redirect_stderr(null_err):
+            null_rc = shadow.main(
+                [
+                    "--baseline",
+                    str(self.baseline),
+                    "--candidate",
+                    str(self.candidate),
+                    "--resolutions",
+                    str(null_path),
+                ]
+            )
+        self.assertEqual(null_rc, 2)
+        self.assertIn("resolution", null_err.getvalue())
         markdown = shadow.to_markdown(result)
         self.assertIn("# Shadow comparison", markdown)
         self.assertIn("Color/outcome totals are not proof of equivalence", markdown)

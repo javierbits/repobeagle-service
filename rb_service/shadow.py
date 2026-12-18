@@ -703,8 +703,8 @@ def compare_generations(
     for key, entry in resolutions.items():
         if not isinstance(entry, dict):
             raise ValueError("invalid resolution entry")
-        embedded = entry.get("id")
-        if embedded is not None:
+        if "id" in entry:
+            embedded = entry.get("id")
             if not isinstance(embedded, str) or not re.fullmatch(r"[0-9a-f]{12}", embedded):
                 raise ValueError("invalid resolution id")
             if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{12}", key) and embedded != key:
@@ -716,9 +716,12 @@ def compare_generations(
         resolution = (
             resolutions.get(ident) or resolutions.get("|".join(key) if key else ident) or {}
         )
-        embedded = resolution.get("id") if isinstance(resolution, dict) else None
-        if embedded is not None and embedded != ident:
-            raise ValueError("resolution id does not match discrepancy")
+        if isinstance(resolution, dict) and "id" in resolution:
+            embedded = resolution.get("id")
+            if not isinstance(embedded, str) or not re.fullmatch(r"[0-9a-f]{12}", embedded):
+                raise ValueError("invalid resolution id")
+            if embedded != ident:
+                raise ValueError("resolution id does not match discrepancy")
         owner_value = resolution.get("owner")
         explanation = resolution.get("resolution")
         resolved = (
