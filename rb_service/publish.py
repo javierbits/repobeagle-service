@@ -587,10 +587,16 @@ class Publisher:
         # Commit only after every affected catalog row is durable. A crash
         # before this point safely replays an idempotent partial update.
         with self.db:
+            cleared = self.db.execute(
+                """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
+                WHERE chosen IS NOT NULL AND
+                (state_generation IS NULL OR state_visibility IS NULL)"""
+            ).rowcount
             self.db.execute(
                 "INSERT OR REPLACE INTO settings VALUES('checkpoint',?)",
                 (json.dumps({"id": catalog_id, "spec": state.spec, "offset": upper}),),
             )
+        total += int(cleared)
         return total
 
     def approve(self, state, attempt, expected, raw_dir, key, pub, *, expiry=None):

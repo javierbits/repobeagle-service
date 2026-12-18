@@ -496,6 +496,84 @@ def _carried_object_valid(state: State, obj: dict[str, Any]) -> bool:
     )
 
 
+def _object_origin_valid(origin: Any, verifier: Any, obj: dict[str, Any]) -> bool:
+    path = obj.get("path")
+    digest = obj.get("digest")
+    bundle_path = obj.get("bundle_path")
+    bundle_digest = obj.get("bundle_digest")
+    if not all(isinstance(v, str) and v for v in (path, digest, bundle_path, bundle_digest)):
+        return False
+    try:
+        if not origin.exists(path) or not origin.exists(bundle_path):
+            return False
+        data = origin.get(path)
+        bundle = origin.get(bundle_path)
+    except Exception:
+        return False
+    if sha256_hex(data) != digest or sha256_hex(bundle) != bundle_digest:
+        return False
+    try:
+        return bool(verifier.verify(data, bundle))
+    except Exception:
+        return False
+
+
+def _sanitize_shards(
+    origin: Any,
+    shards: list[dict[str, Any]] | None,
+    removed_repos: set[str],
+) -> list[dict[str, Any]]:
+    """Verify shards and remove references to withdrawn/revoked repositories."""
+    out: list[dict[str, Any]] = []
+    for shard in shards or []:
+        if not isinstance(shard, dict):
+            continue
+        path = shard.get("path")
+        digest = shard.get("digest")
+        if not isinstance(path, str) or not isinstance(digest, str):
+            continue
+        if not origin.exists(path):
+            continue
+        data = origin.get(path)
+        if sha256_hex(data) != digest:
+            continue
+        changed = False
+        try:
+            doc = json.loads(data)
+        except (UnicodeDecodeError, ValueError):
+            doc = None
+        if isinstance(doc, list):
+            filtered = []
+            for item in doc:
+                if isinstance(item, dict) and item.get("repo") in removed_repos:
+                    changed = True
+                    continue
+                filtered.append(item)
+            if changed:
+                if not filtered:
+                    continue
+                new_data = json.dumps(
+                    filtered, sort_keys=True, separators=(",", ":")
+                ).encode()
+                new_digest = sha256_hex(new_data)
+                parent = path.rsplit("/", 1)[0] if "/" in path else ""
+                new_path = (
+                    f"{parent}/{new_digest}.json" if parent else f"{new_digest}.json"
+                )
+                origin.put(new_path, new_data)
+                if origin.get(new_path) != new_data:
+                    raise ReleaseError("shard_store_failed")
+                out.append({"path": new_path, "digest": new_digest})
+                continue
+        elif removed_repos and any(
+            isinstance(repo, str) and repo.encode("utf-8") in data
+            for repo in removed_repos
+        ):
+            continue
+        out.append({"path": path, "digest": digest})
+    return out
+
+
 def publish_release(
     state: State,
     origin: Any,
@@ -523,7 +601,109 @@ def publish_release(
     if not authority or not fencing_token:
         raise ReleaseError("missing_authority_or_fencing_token")
     pointer, previous_bytes, _ = _load_pointer(origin, verifier, authority=authority)
-    if origin.pointer_digest() != expected_previous_digest:
+    current_pointer_digest = origin.pointer_digest()
+    if current_pointer_digest != expected_previous_digest:
+        if pointer is not None and previous_bytes is not None:
+            try:
+                current_manifest = json.loads(previous_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                current_manifest = None
+            if (
+                isinstance(current_manifest, dict)
+                and current_manifest.get("parent_digest") == expected_previous_digest
+            ):
+                current_objects = {
+                    (o.get("repo"), o.get("sha"), o.get("action")): o
+                    for o in current_manifest.get("objects", [])
+                    if isinstance(o, dict)
+                }
+                matches = True
+                for entry in entries:
+                    try:
+                        check = disclosure.disclosure_check(entry["raw_bytes"])
+                        public_bytes = entry.get("public_bytes") or check["public_bytes"]
+                        verify = disclosure.verify_disclosure(
+                            entry["raw_bytes"], public_bytes
+                        )
+                    except Exception:
+                        matches = False
+                        break
+                    obj = current_objects.get(
+                        (entry["repo"], entry["sha"], entry.get("action"))
+                    )
+                    if (
+                        not verify["ok"]
+                        or obj is None
+                        or obj.get("digest") != verify["public_digest"]
+                        or obj.get("report_digest") != check["raw_digest"]
+                        or obj.get("disclosure_digest") != verify["public_digest"]
+                    ):
+                        matches = False
+                        break
+                if matches:
+                    if expected_previous_digest:
+                        previous_manifest_path, _ = _manifest_paths(
+                            expected_previous_digest
+                        )
+                        if origin.exists(previous_manifest_path):
+                            try:
+                                previous_manifest = json.loads(
+                                    origin.get(previous_manifest_path)
+                                )
+                            except (UnicodeDecodeError, ValueError):
+                                previous_manifest = None
+                            if isinstance(previous_manifest, dict):
+                                expected_keys = {
+                                    (o.get("repo"), o.get("sha"), o.get("action"))
+                                    for o in previous_manifest.get("objects", [])
+                                    if isinstance(o, dict)
+                                }
+                                expected_keys |= {
+                                    (e["repo"], e["sha"], e.get("action"))
+                                    for e in entries
+                                }
+                                if set(current_objects) != expected_keys:
+                                    matches = False
+                    else:
+                        expected_keys = {
+                            (e["repo"], e["sha"], e.get("action")) for e in entries
+                        }
+                        if set(current_objects) != expected_keys:
+                            matches = False
+                if matches:
+                    manifest_digest = pointer["manifest_digest"]
+                    receipt = ReleaseReceipt(
+                        release_id=manifest_digest,
+                        generation=int(current_manifest["generation"]),
+                        manifest_digest=manifest_digest,
+                        parent_digest=current_manifest.get("parent_digest"),
+                        pointer_digest=current_pointer_digest,
+                        objects=tuple(current_manifest.get("objects", [])),
+                        issued_at=current_manifest["issued_at"],
+                        expires_at=current_manifest["expires_at"],
+                        authority=current_manifest["authority"],
+                    ).to_dict()
+                    receipt_path = (
+                        f"releases/{int(current_manifest['generation'])}/"
+                        f"{manifest_digest}.json"
+                    )
+                    receipt_data = _canonical(receipt)
+                    if origin.exists(receipt_path):
+                        if origin.get(receipt_path) != receipt_data:
+                            raise ReleaseError("receipt_conflict")
+                    else:
+                        origin.put(receipt_path, receipt_data)
+                    state.record_event(
+                        "publication_completed",
+                        {
+                            "generation": int(current_manifest["generation"]),
+                            "manifest_digest": manifest_digest,
+                            "pointer_digest": current_pointer_digest,
+                            "objects": len(current_manifest.get("objects", [])),
+                        },
+                        idempotency_key=f"release:{manifest_digest}",
+                    )
+                    return receipt
         raise ReleaseError("stale_pointer")
     previous_doc = json.loads(previous_bytes.decode("utf-8")) if previous_bytes else None
     generation = (previous_doc["generation"] + 1) if previous_doc else 1
@@ -532,9 +712,16 @@ def publish_release(
         raise ReleaseError("recovery_without_previous")
     objects: dict[tuple[str, str, str], dict[str, Any]] = {}
     previous_withdrawals: list[dict[str, Any]] = []
+    removed_repos: set[str] = set()
     if previous_doc:
         for obj in previous_doc.get("objects", []):
-            if not isinstance(obj, dict) or not _carried_object_valid(state, obj):
+            if (
+                not isinstance(obj, dict)
+                or not _carried_object_valid(state, obj)
+                or not _object_origin_valid(origin, verifier, obj)
+            ):
+                if isinstance(obj, dict) and isinstance(obj.get("repo"), str):
+                    removed_repos.add(obj["repo"])
                 continue
             repo = obj.get("repo")
             sha = obj.get("sha")
@@ -545,6 +732,9 @@ def publish_release(
             for item in previous_doc.get("withdrawals", [])
             if isinstance(item, dict)
         ]
+        for item in previous_withdrawals:
+            if isinstance(item.get("repo"), str):
+                removed_repos.add(item["repo"])
     new_objects: list[dict[str, Any]] = []
     for entry in entries:
         repo = entry["repo"]
@@ -568,6 +758,23 @@ def publish_release(
         if entry.get("disclosure_digest") and entry["disclosure_digest"] != public_digest:
             raise ReleaseError("disclosure_digest_mismatch")
         approval = _approval_matches(state, entry, raw_digest, public_digest)
+        for withdrawal in previous_withdrawals:
+            if (
+                withdrawal.get("repo") == repo
+                and withdrawal.get("sha") == sha
+            ):
+                withdrawn_at = withdrawal.get("withdrawn_at")
+                reviewed_at = approval.get("reviewed_at")
+                try:
+                    fresh = bool(
+                        withdrawn_at
+                        and reviewed_at
+                        and parse_ts(reviewed_at) > parse_ts(withdrawn_at)
+                    )
+                except (ValueError, TypeError):
+                    fresh = False
+                if not fresh:
+                    raise ReleaseError("withdrawn_requires_fresh_approval")
         try:
             public_doc = json.loads(public_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
@@ -640,6 +847,7 @@ def publish_release(
             raise ReleaseError("missing_shard")
         if sha256_hex(origin.get(shard["path"])) != shard["digest"]:
             raise ReleaseError("shard_digest_mismatch")
+    current_shards = _sanitize_shards(origin, shards or [], removed_repos)
     object_list = sorted(objects.values(), key=lambda o: (o["path"], o["digest"]))
     manifest_bytes = build_manifest(
         generation=generation,
@@ -652,7 +860,7 @@ def publish_release(
         authority=authority,
         writer_fencing_token=fencing_token,
         objects=object_list,
-        shards=shards or [],
+        shards=current_shards,
         withdrawals=previous_withdrawals,
         recovery=recovery,
     )
@@ -686,10 +894,24 @@ def publish_release(
             _approval_matches(
                 state, entry, record["report_digest"], record["disclosure_digest"]
             )
-        final_objects = [obj for obj in object_list if _carried_object_valid(state, obj)]
-        if len(final_objects) == len(object_list):
+            if not _object_origin_valid(origin, verifier, record):
+                raise ReleaseError("destination_object_mismatch")
+        final_objects = [
+            obj
+            for obj in object_list
+            if _carried_object_valid(state, obj)
+            and _object_origin_valid(origin, verifier, obj)
+        ]
+        new_removed = set(removed_repos)
+        for obj in object_list:
+            if obj not in final_objects and isinstance(obj.get("repo"), str):
+                new_removed.add(obj["repo"])
+        final_shards = _sanitize_shards(origin, current_shards, new_removed)
+        if final_objects == object_list and final_shards == current_shards:
             break
         object_list = final_objects
+        current_shards = final_shards
+        removed_repos = new_removed
         manifest_bytes = build_manifest(
             generation=generation,
             parent_digest=parent_digest,
@@ -701,7 +923,7 @@ def publish_release(
             authority=authority,
             writer_fencing_token=fencing_token,
             objects=object_list,
-            shards=shards or [],
+            shards=current_shards,
             withdrawals=previous_withdrawals,
             recovery=recovery,
         )
@@ -796,13 +1018,23 @@ def publish_withdrawal(
     previous_doc = json.loads(previous_bytes.decode("utf-8"))
     generation = previous_doc["generation"] + 1
     parent_digest = sha256_hex(previous_bytes)
-    objects = [
-        obj
-        for obj in previous_doc.get("objects", [])
-        if isinstance(obj, dict)
-        and not (obj.get("repo") == repo and obj.get("sha") == sha)
-        and _carried_object_valid(state, obj)
-    ]
+    objects = []
+    removed_repos: set[str] = {repo}
+    for obj in previous_doc.get("objects", []):
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("repo") == repo and obj.get("sha") == sha:
+            continue
+        if not _carried_object_valid(state, obj) or not _object_origin_valid(
+            origin, verifier, obj
+        ):
+            if isinstance(obj.get("repo"), str):
+                removed_repos.add(obj["repo"])
+            continue
+        objects.append(obj)
+    shards = _sanitize_shards(
+        origin, previous_doc.get("shards", []), removed_repos
+    )
     withdrawals = list(previous_doc.get("withdrawals", []))
     withdrawal = {
         "repo": repo,
@@ -823,7 +1055,7 @@ def publish_withdrawal(
         authority=authority,
         writer_fencing_token=fencing_token,
         objects=objects,
-        shards=previous_doc.get("shards", []),
+        shards=shards,
         withdrawals=withdrawals,
     )
     manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(
@@ -840,10 +1072,22 @@ def publish_withdrawal(
         now=now,
     )
     for _attempt in range(4):
-        final_objects = [obj for obj in objects if _carried_object_valid(state, obj)]
-        if len(final_objects) == len(objects):
+        final_objects = [
+            obj
+            for obj in objects
+            if _carried_object_valid(state, obj)
+            and _object_origin_valid(origin, verifier, obj)
+        ]
+        new_removed = set(removed_repos)
+        for obj in objects:
+            if obj not in final_objects and isinstance(obj.get("repo"), str):
+                new_removed.add(obj["repo"])
+        final_shards = _sanitize_shards(origin, shards, new_removed)
+        if final_objects == objects and final_shards == shards:
             break
         objects = final_objects
+        shards = final_shards
+        removed_repos = new_removed
         manifest_bytes = build_manifest(
             generation=generation,
             parent_digest=parent_digest,
@@ -855,7 +1099,7 @@ def publish_withdrawal(
             authority=authority,
             writer_fencing_token=fencing_token,
             objects=objects,
-            shards=previous_doc.get("shards", []),
+            shards=shards,
             withdrawals=withdrawals,
         )
         manifest_digest, manifest_path, manifest_bundle_path, manifest_bundle = _store_manifest(

@@ -169,10 +169,19 @@ branches before this handback:
   revalidates objects in a bounded loop after every manifest signing (including
   rebuilds/withdrawals), and reuses verified manifest bundles on identical
   retries.
+- **Eleventh Codex review findings:** legacy selected rows are cleared at the
+  end of any incremental sync; all weight scalar values reject `/` except
+  numeric ratios, backslashes and `~`; disclosure checks `ref`,
+  `resolved_revision`, `artifact_digest` and safety decision action/outcome
+  consistency; release retry recovers a missing receipt/event when the pointer
+  already advanced to the same parent/entries; withdrawn objects require an
+  approval reviewed after withdrawal; carried objects/shards are validated
+  against origin bytes/bundles/signatures, and withdrawal rebuilds search
+  shards to remove withdrawn repos.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **210 tests passed on Python 3.11 and
+- Local full suite after final edits: **214 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
