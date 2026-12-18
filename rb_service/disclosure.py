@@ -54,6 +54,27 @@ ALLOWED_FINDING_FIELDS = (
     "category",
     "implications",
 )
+WEIGHT_METADATA_KEYS = {
+    "architecture",
+    "architectures",
+    "model_type",
+    "format",
+    "quantization",
+    "quantization_config",
+    "vocab_size",
+    "hidden_size",
+    "intermediate_size",
+    "num_layers",
+    "num_hidden_layers",
+    "num_attention_heads",
+    "max_position_embeddings",
+    "torch_dtype",
+    "dtype",
+    "parameters",
+    "parameter_count",
+    "context_length",
+    "sliding_window",
+}
 LIMITATIONS = [
     "Static analysis can flag malicious code, sketchy serialization, hidden instructions and inconsistent metadata.",
     "It cannot establish that learned weights are free of poisoning.",
@@ -161,24 +182,52 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
     meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
     weight = meta.get("weight") if isinstance(meta.get("weight"), dict) else {}
 
-    def pick(*keys):
+    def scalar(value: Any) -> str | None:
+        if not isinstance(value, (str, int, float, bool)):
+            return None
+        return sanitize_text(value)
+
+    def metadata(value: Any) -> str | None:
+        if isinstance(value, str):
+            return sanitize_text(value)
+        if isinstance(value, dict):
+            out: dict[str, str] = {}
+            for key in sorted(value):
+                if key not in WEIGHT_METADATA_KEYS:
+                    continue
+                text = scalar(value[key])
+                if text is not None:
+                    out[str(key)] = text
+            return (
+                json.dumps(out, sort_keys=True, separators=(",", ":"))
+                if out
+                else None
+            )
+        if isinstance(value, list):
+            clean = [
+                text
+                for item in value[:20]
+                if (text := scalar(item)) is not None
+            ]
+            return json.dumps(clean, separators=(",", ":")) if clean else None
+        return None
+
+    def pick(*keys: str, allow_metadata: bool = False) -> str | None:
         for source in (weight, meta):
             for key in keys:
-                if key in source:
-                    value = source[key]
-                    if isinstance(value, (dict, list)):
-                        text = sanitize_text(json.dumps(value, sort_keys=True))
-                    else:
-                        text = sanitize_text(value)
-                    if text is not None:
-                        return text
+                if key not in source:
+                    continue
+                value = source[key]
+                text = metadata(value) if allow_metadata else scalar(value)
+                if text is not None:
+                    return text
         return None
 
     return {
         "format": pick("format", "model_format", "file_format"),
         "size": pick("size", "total_size"),
         "bytes_inspected": pick("bytes_inspected", "inspected_bytes"),
-        "parsed_metadata": pick("parsed_metadata", "metadata"),
+        "parsed_metadata": pick("parsed_metadata", "metadata", allow_metadata=True),
         "shard_completeness": pick("shard_completeness", "shards", "shard_complete"),
         "loader_risk": pick("loader_risk", "loader"),
         "template_risk": pick("template_risk", "template"),

@@ -181,6 +181,7 @@ class ShadowTests(unittest.TestCase):
             "summary": {
                 "baseline_reports": 1,
                 "candidate_reports": 1,
+                "matched": 1,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -238,6 +239,86 @@ class ShadowTests(unittest.TestCase):
         self.assertGreaterEqual(result["summary"]["parse_errors"], 1)
         self.assertIn("invalid_report", {d["kind"] for d in result["discrepancies"]})
         self.assertFalse(shadow.go_no_go(result, evidence)["ready"])
+
+    def test_public_assessment_evidence_is_accepted(self):
+        site = self.root / "public"
+        doc = disclosure.project_report(report())
+        path = site / "evidence" / "owner" / "model" / A / "public.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(json.dumps(doc).encode())
+        (path.with_name("public.sigstore.json")).write_bytes(b"bundle")
+        reports, errors = shadow.load_reports_checked(site)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(reports), 1)
+        loaded = reports[0]
+        self.assertEqual(loaded["repository"], REPO)
+        self.assertEqual(loaded["sha"], A)
+        self.assertEqual(loaded["outcome"], "REVIEW")
+        self.assertTrue(loaded["complete"])
+        self.assertTrue(loaded["pii_redacted"])
+
+    def test_missing_tool_inventory_blocks_favorable_authorization(self):
+        baseline = self.root / "tools-base"
+        candidate = self.root / "tools-cand"
+        write_report(
+            baseline,
+            f"results/owner/model@{A}.json",
+            report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}}),
+        )
+        write_report(
+            candidate,
+            f"evidence/owner/model/{A}/cand.json",
+            report(outcome="ALLOW", risk="GREEN", tools={}),
+        )
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertIn("incomplete_favorable_authorization", {d["kind"] for d in result["discrepancies"]})
+
+    def test_zero_matched_and_status_only_resolution_cannot_pass(self):
+        baseline = self.root / "zero-base"
+        candidate = self.root / "zero-cand"
+        write_report(baseline, f"results/owner/one@{A}.json", report(repo="owner/one", sha=A))
+        write_report(
+            candidate,
+            f"evidence/owner/two/{B}/two.json",
+            report(repo="owner/two", sha=B, outcome="ALLOW", risk="GREEN", complete=False),
+            bundle=False,
+        )
+        result = shadow.compare_generations(baseline, candidate)
+        self.assertEqual(result["summary"]["matched"], 0)
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
+        evidence = {
+            "historical_accounted": True,
+            "urls_preserved": True,
+            "verifier_released": True,
+            "trust_migration_tested": True,
+            "isolation_demonstrated": True,
+            "throughput_demonstrated": True,
+            "freshness_approved": True,
+            "signed_publication_tested": True,
+            "rollback_drills_passed": True,
+            "restore_drills_passed": True,
+            "operations_owner_agreed": True,
+            "monitoring_agreed": True,
+            "hosting_limits_agreed": True,
+            "retention_agreed": True,
+            "budget_agreed": True,
+            "domain_tls_checked": True,
+            "docs_updated": True,
+            "previous_generation_retained": True,
+            "approval_recorded": True,
+        }
+        status_only = {
+            d["id"]: {"status": "resolved"} for d in result["discrepancies"]
+        }
+        resolved = shadow.compare_generations(
+            baseline, candidate, resolutions=status_only
+        )
+        self.assertEqual(resolved["summary"]["open_discrepancies"], result["summary"]["discrepancies"])
+        gates = shadow.go_no_go(resolved, evidence)
+        self.assertFalse(gates["ready"])
+        self.assertIn("zero_unexplained_differences", gates["blockers"])
 
     def test_failed_signing_leaves_pointer_intact(self):
         state = State(self.root / "state.sqlite3")

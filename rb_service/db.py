@@ -707,10 +707,21 @@ class State:
                         },
                         now,
                     )
+                    invalidate_reason = (
+                        "head_changed"
+                        if visibility == "public"
+                        else f"visibility:{visibility}"
+                    )
                     invalidated = self.conn.execute(
-                        "UPDATE current_assessments SET state='pending', reason='head_changed', "
+                        "UPDATE current_assessments SET state=?, reason=?, "
                         "head_generation=?, updated_at=? WHERE repo_id=?",
-                        (generation, now, rid),
+                        (
+                            "pending" if visibility == "public" else "withdrawn",
+                            invalidate_reason,
+                            generation,
+                            now,
+                            rid,
+                        ),
                     )
                     if invalidated.rowcount:
                         self._outbox_locked(
@@ -721,7 +732,7 @@ class State:
                                 "repo": repo,
                                 "sha": sha,
                                 "generation": generation,
-                                "reason": "head_changed",
+                                "reason": invalidate_reason,
                                 "observed_at": now,
                             },
                             now,
@@ -736,6 +747,15 @@ class State:
                         "next_due=COALESCE(?, next_due) WHERE id=?",
                         (visibility, now, next_due, rid),
                     )
+                    if visibility != "public":
+                        self.conn.execute(
+                            "UPDATE current_assessments SET state='withdrawn', reason=?, "
+                            "updated_at=? WHERE repo_id=?",
+                            (f"visibility:{visibility}", now, rid),
+                        )
+                        self._revoke_approvals_locked(
+                            rid, f"visibility:{visibility}", now
+                        )
                 # Legacy table kept in sync for existing publisher/poller paths.
                 self.conn.execute(
                     "INSERT INTO repos(repo, last_seen_sha, last_modified, first_seen, updated_at) "

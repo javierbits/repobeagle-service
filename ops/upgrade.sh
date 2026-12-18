@@ -76,7 +76,7 @@ case "$cmd" in
     stop_timers
     exec 9>"$data_dir/writer.lock"
     flock -n 9 || { echo "writer lock is busy" >&2; exit 1; }
-    python3 -m ops.backup --data-dir "$data_dir" --dest "$backup_dir" --commit "$commit" >/dev/null
+    python3 -m ops.backup --data-dir "$data_dir" --dest "$backup_dir" --commit "$commit" --lock-held >/dev/null
     (cd "$release" && PYTHONPATH="$release" python3 -m rb_service.migrate "$data_dir/state.sqlite3" --apply >/dev/null)
     python3 -m rb_service.deploy switch "$data_dir" "$release_id"
     mkdir -p "$units"

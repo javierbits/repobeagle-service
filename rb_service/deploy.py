@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -68,9 +69,26 @@ def _verify_git_commit(root: Path, files: list[Path], commit: str) -> None:
     head_sha = head.stdout.strip()
     if not (head_sha == commit or head_sha.startswith(commit)):
         raise ValueError("commit does not match checkout HEAD")
-    paths = [str(f.relative_to(root)) for f in files]
+    tree = subprocess.run(
+        ["git", "-C", str(root), "ls-tree", "-r", "--name-only", "HEAD", "--", "rb_service", "ops"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    if tree.returncode != 0:
+        raise ValueError("cannot list tracked release files")
+    tracked = {
+        rel
+        for rel in (line.strip() for line in tree.stdout.splitlines())
+        if rel and any(fnmatch.fnmatchcase(rel, pattern) for pattern in ALLOWED_PATTERNS)
+    }
+    present = {f.relative_to(root).as_posix() for f in files}
+    missing = sorted(tracked - present)
+    if missing:
+        raise ValueError("tracked release file missing from checkout: " + missing[0])
     dirty = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain", "--", *paths],
+        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", "rb_service", "ops"],
         check=False,
         capture_output=True,
         text=True,
