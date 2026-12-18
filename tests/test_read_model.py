@@ -465,12 +465,16 @@ class ReadModelTests(unittest.TestCase):
     def test_missing_v1_manifest_and_search_index_are_repaired(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)
-        (self.out / "v1/manifest.json").unlink()
         (self.out / "v1/search/index.json").unlink()
         self.assertEqual(self.pub.render(), 0)
-        self.assertTrue((self.out / "v1/manifest.json").is_file())
+        self.assertTrue((self.out / "v1/search/index.json").is_file())
+        (self.out / "v1/search/index.json").write_text("{bad")
+        self.assertEqual(self.pub.render(), 0)
         rebuilt = json.loads((self.out / "v1/search/index.json").read_bytes())
         self.assertIn("ow", rebuilt["prefix_map"])
+        (self.out / "v1/manifest.json").unlink()
+        self.assertEqual(self.pub.render(), 0)
+        self.assertTrue((self.out / "v1/manifest.json").is_file())
 
     def test_backfilled_prefix_marks_repo_dirty(self):
         self.add_evidence(REPO, A)

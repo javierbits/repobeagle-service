@@ -760,6 +760,21 @@ class Publisher:
                 raise ValueError("head changed during signing")
 
     # -- read model -------------------------------------------------------
+    def _search_index_healthy(self) -> bool:
+        path = self.out / "v1/search/index.json"
+        if not path.is_file():
+            return False
+        try:
+            doc = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            return False
+        return (
+            isinstance(doc, dict)
+            and isinstance(doc.get("prefix_map"), dict)
+            and isinstance(doc.get("shards"), dict)
+            and isinstance(doc.get("counts"), dict)
+        )
+
     def _as_of(self, now: float | None = None) -> str:
         row = self.db.execute(
             "SELECT max(value) FROM ("
@@ -1256,7 +1271,14 @@ class Publisher:
                     )
             dirty = self.db.execute("SELECT * FROM catalog WHERE dirty=1").fetchall()
         self.last_stats["rows_examined"] = len(dirty)
-        if not dirty and pointer.exists() and v1_pointer.exists() and not renderer_changed:
+        search_index_healthy = self._search_index_healthy()
+        if (
+            not dirty
+            and pointer.exists()
+            and v1_pointer.exists()
+            and not renderer_changed
+            and search_index_healthy
+        ):
             return 0
         if full or not pointer.exists():
             refs: dict[str, str] = {}
@@ -1348,7 +1370,7 @@ class Publisher:
             or full
             or not pointer.exists()
             or not v1_pointer.exists()
-            or not (self.out / "v1/search/index.json").exists()
+            or not search_index_healthy
         ):
             self._rebuild_legacy_search(affected_buckets, refs, full, now=now)
             search_doc = self._rebuild_search_v1(affected_prefixes, now=now)
