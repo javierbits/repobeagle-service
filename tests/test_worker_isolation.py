@@ -1,0 +1,449 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from rb_service import isolation, poller, specs, worker
+from rb_service.db import State
+from rb_service.sources import target
+from rb_service.worker import (
+    OUTCOMES,
+    ScanError,
+    classify_failure,
+    coverage_summary,
+    run_scan,
+    tool_gaps,
+    tool_state,
+    tool_states,
+    validate,
+)
+
+REPO = "owner/model"
+A = "a" * 40
+B = "b" * 40
+TS = "2026-12-17T10:00:00Z"
+
+
+def consumer_report(code=0, action="download", sha=A, *, version="v1", tools=None, missing=None, verdict="GREEN"):
+    subject = "git-sha1:" + sha
+    decision = {
+        "schema": "decision",
+        "schema_version": 1,
+        "risk": verdict,
+        "action": action,
+        "enforcement": "enforced",
+        "subject_digest": subject,
+        "outcome": OUTCOMES[code],
+        "missing_checks": list(
+            missing if missing is not None else (["digest"] if code == 3 else [])
+        ),
+    }
+    meta = {
+        "commit": sha,
+        "ref": sha,
+        "target": target(REPO),
+        "artifact_digest": subject,
+        "scanned_at": TS,
+        "complete": True,
+        "pii_redacted": True,
+        "ruleset": "r",
+        "ruleset_version": "1.0.0",
+        "profile": "balanced",
+        "tools": tools if tools is not None else {"agent": {"ok": True}},
+        "safety": {
+            "identity": {"subject_digest": subject, "commit": sha, "target": target(REPO)},
+            "request": {"action": action, "report_mode": "consumer"},
+            "enforcement": "enforced",
+            "decisions": {action: decision},
+        },
+    }
+    return {
+        "schema": "report",
+        "schema_version": 2,
+        "version": version,
+        "verdict": verdict,
+        "risk": verdict,
+        "action": action,
+        "decision": decision,
+        "meta": meta,
+    }
+
+
+class ToolStateTests(unittest.TestCase):
+    def test_explicit_states_and_skipped_not_clean(self):
+        cases = {
+            "successful": {"ok": True, "status": "completed"},
+            "failed": {"ok": False},
+            "disabled": {"disabled": True},
+            "unavailable": {"available": False},
+            "budget_limited": {"budget_limited": True},
+            "not_applicable": {"ok": True, "status": "skipped", "applicable": False},
+            "successful": {"ok": True, "status": "completed"},
+        }
+        for expected, result in cases.items():
+            self.assertEqual(tool_state(result), expected, result)
+        # Skipped without an explicit not_applicable state is a gap.
+        self.assertEqual(tool_state({"ok": True, "status": "skipped"}), "unavailable")
+        self.assertEqual(tool_state({"state": "not_applicable"}), "not_applicable")
+        self.assertEqual(tool_state("garbage"), "failed")
+        meta = {
+            "tools": {
+                "a": {"ok": True, "status": "completed"},
+                "b": {"ok": True, "status": "skipped"},
+                "c": {"ok": True, "status": "skipped", "applicable": False},
+            }
+        }
+        self.assertEqual(tool_gaps(meta), ["b"])
+        self.assertEqual(tool_states(meta), {"a": "successful", "b": "unavailable", "c": "not_applicable"})
+        self.assertEqual(tool_gaps({}), ["tool inventory"])
+
+    def test_coverage_separates_completeness_risk_and_outcome(self):
+        meta = {
+            "complete": True,
+            "required_checks": ["digest", "osv"],
+            "tools": {"agent": {"ok": True}, "osv": {"ok": False}},
+        }
+        decision = {"outcome": "REVIEW", "missing_checks": ["digest"]}
+        coverage = coverage_summary(meta, decision)
+        self.assertTrue(coverage["report_complete"])
+        self.assertEqual(coverage["missing_tools"], ["osv"])
+        self.assertEqual(coverage["missing_checks"], ["digest"])
+        self.assertEqual(coverage["required_missing"], ["digest", "osv"])
+        self.assertFalse(coverage["public_allow_eligible"])
+        # A fully covered BLOCK keeps outcome separate from coverage.
+        meta2 = {"complete": True, "tools": {"agent": {"ok": True}}}
+        decision2 = {"outcome": "BLOCK", "missing_checks": []}
+        cov2 = coverage_summary(meta2, decision2)
+        self.assertTrue(cov2["public_allow_eligible"])
+        self.assertEqual(decision2["outcome"], "BLOCK")
+        # A fresh partial REVIEW is representable independently.
+        meta3 = {"complete": False, "tools": {"agent": {"ok": True}}}
+        cov3 = coverage_summary(meta3, {"outcome": "REVIEW", "missing_checks": []})
+        self.assertFalse(cov3["public_allow_eligible"])
+        self.assertFalse(cov3["report_complete"])
+
+    def test_validate_never_allows_incomplete_tools(self):
+        ok = validate(consumer_report(0), REPO, A, 0, "download")
+        self.assertEqual(ok["outcome"], "ALLOW")
+        gap = consumer_report(0, tools={"agent": {"ok": True}, "osv": {"ok": False}})
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(gap, REPO, A, 0, "download")
+        # Partial BLOCK remains a valid consumer outcome.
+        block = consumer_report(2, verdict="RED", missing=["digest"])
+        self.assertEqual(validate(block, REPO, A, 2, "download")["outcome"], "BLOCK")
+        with self.assertRaises(ScanError):
+            validate(consumer_report(3, missing=[]), REPO, A, 3, "download")
+
+    def test_classify_failure(self):
+        self.assertEqual(
+            classify_failure(ScanError("inconsistent consumer decision")),
+            ("validation", False),
+        )
+        self.assertEqual(
+            classify_failure(ScanError("oversized report")), ("containment", False)
+        )
+        self.assertEqual(
+            classify_failure(ScanError("scan timed out after 5s")), ("timeout", True)
+        )
+        self.assertEqual(
+            classify_failure(subprocess.TimeoutExpired(["x"], 1)), ("timeout", True)
+        )
+        self.assertEqual(
+            classify_failure(OSError("network")), ("infrastructure", True)
+        )
+
+
+class ScanRunTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+
+    def test_report_size_cap(self):
+        script = self.root / "big.py"
+        script.write_text(
+            "import sys\n"
+            "out = sys.argv[sys.argv.index('--json')+1]\n"
+            "open(out,'w').write('{\"x\":\"' + 'a'*200 + '\"}')\n"
+            "sys.exit(0)\n"
+        )
+        with mock.patch.object(worker, "MAX_REPORT_BYTES", 64):
+            with self.assertRaisesRegex(ScanError, "oversized report"):
+                run_scan(
+                    REPO,
+                    A,
+                    out_dir=self.root / "out",
+                    command=[sys.executable, str(script)],
+                )
+
+    def test_operator_label_validation_refuses_missing_or_mismatched_evidence(self):
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "platform": "linux/arm64",
+            "toolchain": "v1",
+            "ruleset": "r",
+            "profile": "balanced",
+            "args": ["--consumer", "--action", "download"],
+            "tool_versions": {"semgrep": "1.2.3"},
+        }
+        doc = consumer_report(
+            3, version="v1",
+            tools={"semgrep": {"ok": True, "version": "1.2.3"}, "osv": {"ok": False}},
+        )
+        raw = json.dumps(doc).encode()
+        with mock.patch("rb_service.isolation.isolated", return_value=(3, raw)):
+            res = run_scan(
+                REPO, A, out_dir=self.root / "out", spec=spec, extra_args=[]
+            )
+            self.assertEqual(res["meta"]["outcome"], "INSUFFICIENT")
+            self.assertEqual(res["exit_code"], 3)
+        # Wrong scanner version is refused.
+        bad = consumer_report(
+            3, version="other",
+            tools={"semgrep": {"ok": True, "version": "1.2.3"}},
+        )
+        with mock.patch("rb_service.isolation.isolated", return_value=(3, json.dumps(bad).encode())):
+            with self.assertRaisesRegex(ScanError, "operator label"):
+                run_scan(REPO, A, out_dir=self.root / "out", spec=spec)
+        # Missing tool version evidence is refused.
+        missing = consumer_report(3, version="v1", tools={"semgrep": {"ok": True}})
+        with mock.patch("rb_service.isolation.isolated", return_value=(3, json.dumps(missing).encode())):
+            with self.assertRaisesRegex(ScanError, "operator label"):
+                run_scan(REPO, A, out_dir=self.root / "out", spec=spec)
+
+    def test_offline_advisory_and_trust_metadata_in_spec(self):
+        doc = {
+            "schema_version": 2,
+            "image": "scanner@sha256:" + "a" * 64,
+            "toolchain": "v1",
+            "ruleset": "r",
+            "profile": "balanced",
+            "policy": "builtin",
+            "selection": "repository",
+            "platform": "linux/arm64",
+            "args": ["--consumer", "--action", "download"],
+            "network_policy": {"egress": ["huggingface.co"]},
+            "intelligence": {
+                "osv_snapshot": {"digest": "1" * 64, "expires_at": "2026-12-31T00:00:00Z"},
+            },
+            "trust": {"source": "github-api", "observed_sha": A, "expires_at": "2026-12-31T00:00:00Z"},
+        }
+        base = specs.fingerprint(doc)
+        changed = specs.fingerprint(
+            {**doc, "intelligence": {"osv_snapshot": {"digest": "2" * 64}}}
+        )
+        self.assertNotEqual(base, changed)
+        trust_changed = specs.fingerprint(
+            {**doc, "trust": {"source": "github-api", "observed_sha": B}}
+        )
+        self.assertNotEqual(base, trust_changed)
+
+
+class LeaseAndQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def result(self, **overrides):
+        base = {
+            "repo": REPO,
+            "sha": A,
+            "report": {},
+            "meta": {
+                "report_digest": "d" * 64,
+                "action": "load",
+                "outcome": "ALLOW",
+                "scanner_version": "v1",
+                "tools": {"agent": {"ok": True}},
+                "ruleset": "r",
+                "profile": "balanced",
+            },
+            "verdict": "GREEN",
+            "counts": {},
+            "complete": True,
+            "tools_ok": True,
+            "coverage": {},
+            "missing_checks": [],
+            "report_path": "results/x.json",
+            "scanned_at": TS,
+            "exit_code": 0,
+            "raw_bytes": 10,
+        }
+        base.update(overrides)
+        return base
+
+    def test_heartbeat_requires_lease_and_generation(self):
+        self.state.enqueue(REPO, A)
+        row = self.state.claim(1)[0]
+        self.assertEqual(row["lease_generation"], 1)
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE queue SET expires='2030-01-01T00:00:00Z' WHERE lease=?",
+                (row["lease"],),
+            )
+        self.state.heartbeat([{"lease": row["lease"], "lease_generation": 0}])
+        expires = self.state.conn.execute(
+            "SELECT expires FROM queue WHERE lease=?", (row["lease"],)
+        ).fetchone()[0]
+        self.assertEqual(expires, "2030-01-01T00:00:00Z")
+        self.state.heartbeat([{"lease": row["lease"], "lease_generation": 1}])
+        expires2 = self.state.conn.execute(
+            "SELECT expires FROM queue WHERE lease=?", (row["lease"],)
+        ).fetchone()[0]
+        self.assertNotEqual(expires2, "2030-01-01T00:00:00Z")
+        # Finishing with a stale generation is rejected.
+        with self.assertRaises(RuntimeError):
+            self.state.finish(REPO, A, row["lease"], generation=0)
+        self.state.finish(REPO, A, row["lease"], generation=1)
+        self.assertEqual(self.state.queue_size(), 0)
+
+    def test_two_controllers_expired_lease_and_late_completion(self):
+        self.state.enqueue(REPO, A)
+        first = self.state.claim(1)[0]
+        # Expire the lease and let a second controller claim it.
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE queue SET expires='2000-01-01T00:00:00Z' WHERE lease=?",
+                (first["lease"],),
+            )
+        second_state = State(self.root / "state.sqlite3")
+        self.addCleanup(second_state.close)
+        second = second_state.claim(1)[0]
+        self.assertEqual(second["lease_generation"], 2)
+        self.assertNotEqual(second["lease"], first["lease"])
+        with self.assertRaises(RuntimeError):
+            self.state.finish(REPO, A, first["lease"], generation=first["lease_generation"])
+        second_state.finish(REPO, A, second["lease"], generation=second["lease_generation"])
+        self.assertEqual(self.state.queue_size(), 0)
+
+    def test_process_queue_late_result_audits_without_moving_pointer(self):
+        self.state.enqueue(REPO, A)
+        other = State(self.root / "state.sqlite3")
+        self.addCleanup(other.close)
+
+        def steal(*args, **kwargs):
+            # Simulate lease expiry and a second controller claiming the job.
+            with self.state.conn:
+                self.state.conn.execute(
+                    "UPDATE queue SET expires='2000-01-01T00:00:00Z'"
+                )
+            stolen = other.claim(1)
+            self.assertEqual(len(stolen), 1)
+            return self.result()
+
+        with mock.patch.object(poller, "run_scan", side_effect=steal):
+            summary = poller.process_queue(
+                self.state, out_dir=self.root / "out", workers=1, log=lambda _: None
+            )
+        self.assertEqual(summary["lost_leases"], 1)
+        self.assertEqual(summary["scanned"], 0)
+        # The job is still owned by the second controller.
+        self.assertEqual(self.state.queue_size(), 1)
+        # An audit attempt exists, but the serving latest scan ignores it.
+        rows = self.state.history(REPO)
+        self.assertEqual([r["status"] for r in rows], ["lease_lost"])
+        self.assertIsNone(self.state.latest_scan(REPO))
+        self.assertIsNone(self.state.eligible_attempt(REPO, A))
+
+    def test_process_queue_retry_classification_and_bounded_repair(self):
+        self.state.enqueue(REPO, A)
+        with mock.patch.object(
+            poller, "run_scan", side_effect=ScanError("inconsistent consumer decision")
+        ):
+            summary = poller.process_queue(
+                self.state, out_dir=self.root / "out", workers=1, log=lambda _: None
+            )
+        self.assertEqual(summary["failed"], 1)
+        row = self.state.conn.execute(
+            "SELECT attempts,failure,retry_class FROM queue WHERE repo=? AND sha=?",
+            (REPO, A),
+        ).fetchone()
+        self.assertEqual(row["attempts"], 1)
+        self.assertIsNotNone(row["failure"])  # deterministic validation is not retried
+        self.assertEqual(row["retry_class"], "validation")
+
+        # Infrastructure failure is retryable with a classified reason.
+        self.state.enqueue("other/model", B)
+        with mock.patch.object(
+            poller, "run_scan", side_effect=OSError("network down")
+        ):
+            summary2 = poller.process_queue(
+                self.state, out_dir=self.root / "out", workers=1, log=lambda _: None
+            )
+        self.assertEqual(summary2["failed"], 1)
+        row2 = self.state.conn.execute(
+            "SELECT attempts,failure,retry_class,available_at FROM queue WHERE repo='other/model' AND sha=?",
+            (B,),
+        ).fetchone()
+        self.assertEqual(row2["attempts"], 1)
+        self.assertIsNone(row2["failure"])
+        self.assertEqual(row2["retry_class"], "infrastructure")
+        self.assertIsNotNone(row2["available_at"])
+
+        # Bounded repair: one partial attempt allows a retry, two stop.
+        self.state.record_scan(
+            repo="partial/model",
+            sha=A,
+            scanned_at=TS,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced"},
+            verdict="YELLOW",
+            counts={},
+            complete=False,
+            tools_ok=False,
+            report_path="results/p1.json",
+        )
+        self.assertTrue(self.state.should_enqueue("partial/model", A))
+        self.state.record_scan(
+            repo="partial/model",
+            sha=A,
+            scanned_at=TS,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced"},
+            verdict="YELLOW",
+            counts={},
+            complete=False,
+            tools_ok=False,
+            report_path="results/p2.json",
+        )
+        self.assertFalse(self.state.should_enqueue("partial/model", A))
+        self.assertFalse(self.state.has_eligible_scan("partial/model", A))
+
+
+class IsolationTests(unittest.TestCase):
+    def test_bounded_run_reads_cap_and_times_out(self):
+        rc, out = isolation.bounded_run(
+            [sys.executable, "-c", "print('ok')"], timeout=5
+        )
+        self.assertEqual((rc, out), (0, b"ok\n"))
+        with self.assertRaisesRegex(ValueError, "oversized"):
+            isolation.bounded_run(
+                [sys.executable, "-c", "import sys; sys.stdout.write('x'*10000)"],
+                timeout=5,
+                max_bytes=100,
+            )
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            isolation.bounded_run(
+                [sys.executable, "-c", "import time; time.sleep(10)"], timeout=0.2
+            )
+        self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_scan_script_syntax_and_unique_relay(self):
+        root = Path(__file__).resolve().parent.parent
+        script = root / "ops" / "scan.sh"
+        self.assertEqual(subprocess.run(["bash", "-n", str(script)]).returncode, 0)
+        text = script.read_text()
+        self.assertIn("rb-pilot-relay-$$", text)
+        self.assertIn("trap cleanup EXIT", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -12,8 +12,21 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import specs
 from .archive import store
 from .sources import revision, target
+
+MAX_REPORT_BYTES = 32 * 1024 * 1024
+TOOL_STATES = (
+    "applicable",
+    "successful",
+    "failed",
+    "disabled",
+    "unavailable",
+    "budget_limited",
+    "not_applicable",
+)
+SUCCESS_STATES = {"successful", "not_applicable"}
 
 
 class ScanError(RuntimeError):
@@ -37,6 +50,48 @@ def report_relpath(repo: str, sha: str, report_digest: str) -> str:
 OUTCOMES = ("ALLOW", "REVIEW", "BLOCK", "INSUFFICIENT")
 
 
+def tool_state(result: Any) -> str:
+    """Normalize a tool result to an explicit coverage state."""
+    if not isinstance(result, dict):
+        return "failed"
+    explicit = result.get("state")
+    if isinstance(explicit, str) and explicit in TOOL_STATES:
+        return explicit
+    status = str(result.get("status") or "").casefold()
+    if result.get("applicable") is False:
+        return "not_applicable"
+    if status in ("not_applicable", "not-applicable", "not applicable", "na"):
+        return "not_applicable"
+    if status in ("disabled", "skipped_disabled") or result.get("disabled") is True:
+        return "disabled"
+    if status in ("unavailable", "missing", "not_installed") or result.get(
+        "unavailable"
+    ) is True or result.get("available") is False:
+        return "unavailable"
+    if status in ("budget_limited", "budget-limited") or result.get(
+        "budget_limited"
+    ) is True or result.get("budget_exceeded") is True:
+        return "budget_limited"
+    if status in ("failed", "error") or result.get("error"):
+        return "failed"
+    if status in ("skipped",) or result.get("skipped") is True:
+        # A skipped tool is not automatically clean; require an explicit
+        # not_applicable/disabled state for it to leave the gap list.
+        return "unavailable"
+    if result.get("ok") is True:
+        return "successful"
+    if result.get("ok") is False:
+        return "failed"
+    return "failed"
+
+
+def tool_states(meta: dict[str, Any]) -> dict[str, str]:
+    tools = meta.get("tools")
+    if not isinstance(tools, dict) or not tools:
+        return {}
+    return {str(name): tool_state(result) for name, result in sorted(tools.items())}
+
+
 def tool_gaps(meta):
     tools = meta.get("tools")
     if not isinstance(tools, dict) or not tools:
@@ -44,8 +99,49 @@ def tool_gaps(meta):
     return sorted(
         name
         for name, result in tools.items()
-        if not isinstance(result, dict) or result.get("ok") is not True
+        if tool_state(result) not in SUCCESS_STATES
     )
+
+
+def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Keep report completeness, required coverage, risk and outcome separate."""
+    states = tool_states(meta)
+    gaps = tool_gaps(meta)
+    missing_checks = (
+        list(decision.get("missing_checks") or []) if isinstance(decision, dict) else []
+    )
+    required = meta.get("required_checks")
+    if not isinstance(required, list):
+        required = (
+            list(decision.get("required_checks") or [])
+            if isinstance(decision, dict) and isinstance(decision.get("required_checks"), list)
+            else []
+        )
+    required_missing = sorted(
+        {
+            item
+            for item in (missing_checks + gaps)
+            if (not required and item) or item in required
+        }
+    )
+    counts = {state: 0 for state in TOOL_STATES}
+    for state in states.values():
+        counts[state] = counts.get(state, 0) + 1
+    return {
+        "tool_states": states,
+        "tool_state_counts": counts,
+        "missing_tools": gaps,
+        "missing_checks": missing_checks,
+        "required_checks": list(required),
+        "required_missing": required_missing,
+        "report_complete": meta.get("complete") is True,
+        "public_allow_eligible": (
+            meta.get("complete") is True
+            and not gaps
+            and not missing_checks
+            and not required_missing
+        ),
+    }
 
 
 def validate(report, repo, sha, code, action=None):
@@ -100,7 +196,57 @@ def validate(report, repo, sha, code, action=None):
         and (code != 0 or not d["missing_checks"])
     ):
         raise ScanError("inconsistent consumer decision")
+    if code == 0 and OUTCOMES[code] == "ALLOW" and tool_gaps(meta):
+        raise ScanError("incomplete tool coverage cannot authorize ALLOW")
+    if OUTCOMES[code] == "INSUFFICIENT" and not d["missing_checks"]:
+        raise ScanError("INSUFFICIENT requires explicit missing checks")
     return d
+
+
+def classify_failure(exc: BaseException) -> tuple[str, bool]:
+    """Return (retry_class, retryable) distinct from valid scanner outcomes."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "timeout", True
+    text = str(exc).casefold()
+    if isinstance(exc, ScanError):
+        if "timed out" in text or "timeout" in text:
+            return "timeout", True
+        if "oversized" in text or "worker failed" in text or "containment" in text:
+            return "containment", False
+        if any(
+            token in text
+            for token in (
+                "mismatch",
+                "inconsistent",
+                "unreadable",
+                "malformed",
+                "missing report",
+                "operator label",
+                "missing observed",
+                "specification",
+                "invalid",
+                "pinned source",
+            )
+        ):
+            return "validation", False
+        return "scanner", True
+    if isinstance(exc, (OSError, ConnectionError, TimeoutError)):
+        return "infrastructure", True
+    return "scanner", True
+
+
+def _read_report_limited(path: Path) -> bytes:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise ScanError(f"unreadable report: {exc}") from exc
+    if size > MAX_REPORT_BYTES:
+        raise ScanError("oversized report")
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_REPORT_BYTES + 1)
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ScanError("oversized report")
+    return raw
 
 
 def run_scan(
@@ -120,6 +266,7 @@ def run_scan(
     identity = target(repo)
     extra_args = list(extra_args)
     action = None
+    exit_code = None
     if "--consumer" in extra_args:
         if "--action" not in extra_args:
             raise ScanError("consumer mode requires explicit --action")
@@ -128,13 +275,37 @@ def run_scan(
         from .isolation import isolated
 
         code, raw = isolated(repo, sha, spec, timeout)
-        report = json.loads(raw)
+        if len(raw) > MAX_REPORT_BYTES:
+            raise ScanError("oversized report")
+        try:
+            report = json.loads(raw)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ScanError(f"malformed report: {exc}") from exc
         action = spec["args"][2]
         if (
-            report["meta"]["profile"] != spec["profile"]
-            or report["meta"]["ruleset"] != spec["ruleset"]
+            report.get("meta", {}).get("profile") != spec["profile"]
+            or report.get("meta", {}).get("ruleset") != spec["ruleset"]
         ):
             raise ScanError("worker specification mismatch")
+        meta_for_labels = report.get("meta") if isinstance(report.get("meta"), dict) else {}
+        observed = {
+            "image": spec["image"],
+            "platform": spec.get("platform"),
+            "scanner_version": str(
+                report.get("version") or meta_for_labels.get("scanner_version") or ""
+            ),
+            "tools": meta_for_labels.get("tools") or {},
+            "args": spec["args"],
+            "action": action,
+            "ruleset": meta_for_labels.get("ruleset"),
+            "profile": meta_for_labels.get("profile"),
+        }
+        try:
+            specs.validate_operator_labels(spec, meta_for_labels, observed)
+        except ValueError as exc:
+            raise ScanError(f"operator label validation failed: {exc}") from exc
+        code = code
+        exit_code = code
     else:
         cmd = list(command or repobeagle_command())
         with tempfile.TemporaryDirectory(prefix="rb-service-") as td:
@@ -170,28 +341,33 @@ def run_scan(
                     f"scan failed for {repo}@{sha[:12]} (exit {proc.returncode}): {tail}"
                 )
             try:
-                raw = report_tmp.read_bytes()
+                raw = _read_report_limited(report_tmp)
                 report = json.loads(raw)
             except (OSError, ValueError) as ex:
                 raise ScanError(
                     f"unreadable report for {repo}@{sha[:12]}: {ex}"
                 ) from ex
-
         code = proc.returncode
+        exit_code = proc.returncode
     decision = validate(report, repo, sha, code, action)
     meta = report["meta"]
     verdict = report["verdict"]
     fingerprint = hashlib.sha256(raw).hexdigest()
     rel = report_relpath(repo, sha, fingerprint)
     store(Path(out_dir) / rel, raw)
-
-    tools_ok = not tool_gaps(meta)
+    gaps = tool_gaps(meta)
+    tools_ok = not gaps
     complete = meta.get("complete") is True and bool(tools_ok)
+    coverage = coverage_summary(meta, decision)
     meta = dict(meta)
     meta["report_digest"] = fingerprint
     meta["outcome"] = decision["outcome"] if decision else None
     meta["action"] = action
     meta["scanner_version"] = str(report.get("version") or "unknown")
+    meta["tool_states"] = coverage["tool_states"]
+    missing_checks = list(decision.get("missing_checks") or []) if decision else []
+    missing_checks.extend("tool: " + name for name in gaps)
+    meta["missing_checks"] = missing_checks
     return {
         "repo": repo,
         "sha": sha,
@@ -201,6 +377,10 @@ def run_scan(
         "counts": report.get("counts") or {},
         "complete": complete,
         "tools_ok": tools_ok,
+        "coverage": coverage,
+        "missing_checks": missing_checks,
         "report_path": rel,
         "scanned_at": str(meta.get("scanned_at") or ""),
+        "exit_code": exit_code,
+        "raw_bytes": len(raw),
     }

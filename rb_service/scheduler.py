@@ -93,8 +93,10 @@ def reconcile(state, repos, *, lookup=resolve, delay=1.0, limit=None):
         else:
             state.set_meta("unavailable:" + repo, "")
             state.upsert_repo(repo, sha, None)
-            if not state.has_scan(repo, sha):
-                counts["queued"] += int(state.enqueue(repo, sha, priority=10))
+            if state.should_enqueue(repo, sha):
+                counts["queued"] += int(
+                    state.enqueue(repo, sha, priority=10, reason="curated")
+                )
         next_time[host] = time.monotonic() + delay
         state.set_meta("catalog_offset", str((offset + counts["checked"]) % len(names)))
     if counts["checked"] > counts["unavailable"]:

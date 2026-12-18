@@ -195,7 +195,9 @@ class Publisher:
         total = 0
         for row in state.conn.execute(
             f"""SELECT r.repo,r.last_seen_sha,
-            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=? ORDER BY s.id DESC LIMIT 1) AS latest,
+            (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=?
+             AND COALESCE(s.status,'completed') NOT IN ('lease_lost','rejected')
+             ORDER BY s.id DESC LIMIT 1) AS latest,
             m.value AS unavailable FROM {sources}
             LEFT JOIN meta m ON m.key='unavailable:'||r.repo""",
             (state.spec, *args),
