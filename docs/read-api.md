@@ -42,8 +42,9 @@ staging output with `Cache-Control: no-store`.
   concurrent change leaves the row dirty for the next pass.
 - A no-op pass returns 0 before writing any file. A single repository change
   rewrites its page/alias, latest view, history index/tail chunk, assessment
-  if missing, only its affected prefix search shard(s), search index, manifests
-  and index HTML. It reads only that repository's current evidence object
+  if missing, its affected prefix search shard(s) normally (a corrupt/non-list
+  old shard forces a full prefix rebuild), search index, manifests and index
+  HTML. It reads only that repository's current evidence object
   (public derivative for new evidence, allowlist-projected historical raw
   report otherwise).
 - Search summaries use the same status precedence as repository views
@@ -62,10 +63,10 @@ staging output with `Cache-Control: no-store`.
   observed timestamp, status, status reason and a user-facing next step.
 - Current assessment line includes risk, action, outcome, scan time, coverage,
   missing checks/tools, report JSON, signature bundle and read model links.
-- Findings are rendered from the public allowlist projection as inert escaped
-  text with severity, rule, tool, file/line, evidence/meaning, snippet, evidence
-  tier, implications, confidence and remediation; scanner diagnostics are
-  separate.
+- Findings (up to 50 per page) are rendered from the public allowlist projection
+  as inert escaped text with title, severity, rule, tool, file/line,
+  evidence/meaning, snippet, evidence tier, implications, confidence and
+  remediation; scanner diagnostics are separate.
 - Service pages are independently rendered from `public-assessment` evidence;
   the standalone CLI's offline HTML report remains separate (CLI #212).
 - Changes since the previous comparable scan, model-weight scope (format, size,
@@ -91,23 +92,22 @@ report exists for the hot repository. Counts are for that synthetic setup.
 
 | Size | Full render | Files written (full) | No-op return | No-op time / writes / SQL | Single change | Single-change writes / raw reads / SQL | Peak RSS |
 | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: |
-| 1,000 | 7.63 s | 5,301 (11.6 MB) | 0 | 0.0002 s / 0 / 2 | 0.039 s | 11 files (82 KB) / 1 / 32 / 9 rows | 793 MB |
-| 10,000 | 145.51 s | 50,324 (108.5 MB) | 0 | 0.0005 s / 0 / 2 | 0.098 s | 11 files (110 KB) / 1 / 90 | 784 MB |
-| 100,000 | 2,878.58 s | 500,504 (1.01 GiB) | 0 | 0.0446 s / 0 / 3 | 0.26 s | 11 files (398 KiB) / 1 / 358 / 341 rows | 669 MiB |
+| 1,000 | 9.615 s | 5,301 (11.8 MB) | 0 | 0.0003 s / 0 / 3 | 0.049 s | 11 files (80 KiB) / 1 / 25 / 9 rows | 932 MiB |
+| 10,000 | 93.431 s | 50,324 (109.4 MB) | 0 | 0.0026 s / 0 / 3 | 0.076 s | 11 files (109 KiB) / 1 / 54 / 38 rows | 932 MiB |
+| 100,000 | 1,094.67 s | 500,504 (1.01 GiB) | 0 | 0.024 s / 0 / 3 | 0.195 s | 11 files (398 KiB) / 1 / 357 / 341 rows | 911 MiB |
 
-The 1k and 10k rows were re-measured after incremental search counts and
-public-report projection (10k predates only the rows-examined counter). The
-100k fixture (`ops/bench_render.py --sizes 100000`) completed with full render
-2,878.58 s, no-op 0.0446 s / 0 writes / 3 SQL, and single change 0.26 s / 11
-files / 1 raw report / 358 SQL / 341 rows examined; peak RSS 669 MiB. A no-op
-pass writes zero files and performs a small constant number of SQL statements
-(3 in the 100k fixture); a single change writes 11 files and reads only 1 raw
-report. However, a change still loads every row
-of the affected legacy bucket and search prefix, and a blank/one-character
-query shows a prompt instead of fetching all shards. Worst-case prefix
-distributions (for example every repo under one two-character prefix) make that
-work grow with the affected prefix; there is no O(1) guarantee. Rows examined
-are recorded in `Publisher.last_stats` for incremental renders; browser memory
+These rows were re-measured after PR #52 removed the per-repository `_as_of()`
+scan and stale history/immutable rewrites (previous 100k full render:
+2,878.58 s; current 1,094.67 s, 2.6× faster). A no-op pass writes zero files
+and performs a small constant number of SQL statements (3 in these runs); a
+single change writes 11 files and reads only 1 raw report. However, a change
+still loads every row of the affected legacy bucket and search prefix, and a
+blank/one-character query shows a prompt instead of fetching all shards.
+Worst-case prefix distributions (for example every repo under one two-character
+prefix) make that work grow with the affected prefix; there is no O(1)
+guarantee. A corrupt or non-list old search shard triggers a complete prefix
+rebuild rather than leaving stale shards. Rows examined are recorded in
+`Publisher.last_stats` for full and incremental renders; browser memory
 and worst-case prefix benchmarks are not yet measured. The benchmark is not
 part of the unit test suite.
 

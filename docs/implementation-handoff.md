@@ -1,8 +1,8 @@
 # RepoBeagle Service implementation handoff
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
-Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#50
-(issues #43–#45 closed) are on main; main has 296 offline tests passing on
+Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#53
+(issues #43–#45 closed) are on main; main has 303 offline tests passing on
 Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
 cutover, DNS/TLS change, paid infrastructure or live notification channel was
 performed; the service host
@@ -59,6 +59,9 @@ original stack):
 | #48 | `feat/curated-worker-integration` | `main` | Curated bootstrap, managed relay, strict worker spec and provider outcomes |
 | #49 | `docs/post-review-status` | `main` | Record merged post-review PRs and 296-test main status |
 | #50 | `fix/mobile-repo-header` | `main` | Keep repository header brand intact on narrow screens |
+| #51 | `docs/rehearsal-status` | `main` | Record 100k benchmark, mobile smoke check and migration rehearsal |
+| #52 | `fix/render-findings` | `main` | Project CLI findings and repair incremental render correctness |
+| #53 | `fix/search-index-repair` | `main` | Repair missing or corrupt search index on no-op render |
 
 CI repair commits were propagated to earlier PR branches (migration test uses
 current schema version; publisher creates DB parent; backup reserve override
@@ -324,8 +327,8 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 ### Original offline snapshot
 
-- Local full suite after final edits: **296 tests passed on main on Python 3.11
-  and 3.12** after PRs #46–#50 (original stack snapshot: 272 tests;
+- Local full suite after final edits: **303 tests passed on main on Python 3.11
+  and 3.12** after PRs #46–#53 (original stack snapshot: 272 tests;
   `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. Baseline
@@ -366,16 +369,17 @@ See `docs/measurements.md`. Summary:
   24/h admits 4,232 (402 curated), peak 209, p50 314 s, p95 97,796 s, 44.4 s
   wall; hot publisher capped; no catch-up at this arrival rate. Provider
   request budgets/cooldowns are approximated, not full API simulation.
-- Render benchmark (re-measured after incremental counts/public projection):
-  1k repos full 7.63 s / 5,301 files (11.6 MB), 3,000 rows examined; 10k full
-  145.51 s / 50,324 files (108.5 MB); 100k full 2,878.58 s / 500,504 files
-  (1.01 GiB), 300,000 rows examined; no-op writes 0 files and a small constant
-  number of SQL statements (3 in the 100k fixture); single change writes 11
-  files and reads 1 raw report in 0.039 s (1k, 32 SQL, 9 rows examined,
-  793 MB peak RSS) / 0.098 s (10k, 90 SQL, 784 MB peak RSS) / 0.26 s (100k,
-  358 SQL, 341 rows examined, 669 MiB peak RSS). A change still loads the
-  affected legacy bucket and search prefix (worst-case prefix distributions
-  grow with catalog size; no O(1) claim).
+- Render benchmark (re-measured after PR #52 removed the per-repository
+  `_as_of()` scan and stale history/immutable rewrites): 1k repos full 9.615 s
+  / 5,301 files (11.8 MB), 3,000 rows examined; 10k full 93.431 s / 50,324
+  files (109.4 MB); 100k full 1,094.67 s / 500,504 files (1.01 GiB), 300,000
+  rows examined (previous 100k: 2,878.58 s; 2.6× faster); no-op writes 0 files
+  and a small constant number of SQL statements (3 in these runs); single
+  change writes 11 files and reads 1 raw report in 0.049 s (1k, 25 SQL, 9 rows
+  examined, 932 MiB peak RSS) / 0.076 s (10k, 54 SQL, 38 rows examined,
+  932 MiB peak RSS) / 0.195 s (100k, 357 SQL, 341 rows examined, 911 MiB peak
+  RSS). A change still loads the affected legacy bucket and search prefix
+  (worst-case prefix distributions grow with catalog size; no O(1) claim).
 
 ## 5. What is actually deployed and running
 
