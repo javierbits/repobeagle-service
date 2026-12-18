@@ -29,8 +29,9 @@
    relay setup/cleanup. The relay still cannot inspect TLS contents; full
    egress qualification remains required before raising concurrency.
   Relay containers use an explicit lifecycle (no `--rm`): cleanup always
-  attempts forced removal, accepts only definitive missing-container/object
-  diagnostics as absence, and preserves daemon/socket/context or ambiguous
+  attempts forced removal, accepts only complete missing-container/object
+  diagnostics naming the requested reference as absence (rejecting empty,
+  unrelated or mixed output), and preserves daemon/socket/context or ambiguous
   cleanup failures alongside startup errors. Curated provider lookups validate
   visibility field types, classify authoritative 404/gated/private visibility
   separately from malformed Hub payloads and transient transport errors, and

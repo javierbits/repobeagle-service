@@ -661,7 +661,9 @@ class IsolationTests(unittest.TestCase):
             if cmd[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(cmd, 1, b"", b"No such container")
             if cmd[:2] == ["docker", "inspect"]:
-                return subprocess.CompletedProcess(cmd, 1, b"", b"No such object")
+                return subprocess.CompletedProcess(
+                    cmd, 1, b"", b"Error: No such object: relay-name"
+                )
             return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
         with mock.patch("subprocess.run", side_effect=already_removed):
@@ -724,6 +726,25 @@ class IsolationTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
             with mock.patch("subprocess.run", side_effect=infrastructure_failure):
+                with self.assertRaisesRegex(RuntimeError, "relay cleanup failed"):
+                    isolation.stop_relay({"name": "relay-name", "id": "container-id"})
+        for code, stderr in (
+            (0, b""),
+            (1, b"Error: No such object: other"),
+            (1, b'context "no such object" not found'),
+            (
+                1,
+                b"Error: No such container: relay-name\nCannot connect to the Docker daemon",
+            ),
+        ):
+            with mock.patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 1, b"", b"failed"),
+                    subprocess.CompletedProcess([], 1, b"", b"failed"),
+                    subprocess.CompletedProcess([], code, b"", stderr),
+                ],
+            ):
                 with self.assertRaisesRegex(RuntimeError, "relay cleanup failed"):
                     isolation.stop_relay({"name": "relay-name", "id": "container-id"})
 

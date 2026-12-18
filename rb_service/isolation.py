@@ -349,9 +349,21 @@ def _relay_absent(ref: str) -> bool:
     except Exception:
         return False
     if result.returncode == 0:
-        return not result.stdout.strip()
-    stderr = (result.stderr or b"").decode("utf-8", "replace").lower()
-    return "no such container" in stderr or "no such object" in stderr
+        return False
+    stderr = (result.stderr or b"").decode("utf-8", "replace")
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = lines[0].lower()
+    for prefix in ("error: ", "error response from daemon: "):
+        if line.startswith(prefix):
+            line = line[len(prefix) :].strip()
+            break
+    expected = ref.lower()
+    return line in (
+        f"no such container: {expected}",
+        f"no such object: {expected}",
+    )
 
 
 def stop_relay(relay: dict) -> None:
