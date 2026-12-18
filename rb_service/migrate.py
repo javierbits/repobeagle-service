@@ -1,62 +1,348 @@
-"""Upgrade an offline v1 Hub catalog with a mandatory SQLite backup."""
+"""Numbered, reversible migrations with preflight, backup and invariants.
+
+Rollback: stop all writers, restore the printed pre-migration SQLite backup
+into a clean path without WAL sidecars and use the prior service revision.
+"""
+
+from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sqlite3
+import time
 from pathlib import Path
+from typing import Any
 
-from .db import SCHEMA
-from .sources import identity, revision
+from .db import (
+    LATEST_SCHEMA_VERSION,
+    PROVENANCE_ALTER,
+    SCHEMA,
+    _split_sql,
+    apply_provenance_schema,
+    repository_id,
+    schema_version,
+    utcnow,
+)
+from .sources import HOSTS, identity, revision
+
+LEGACY_REBUILD = (
+    """BEGIN IMMEDIATE;
+ ALTER TABLE scans RENAME TO old_scans;
+ ALTER TABLE queue RENAME TO old_queue;
+ DROP INDEX IF EXISTS idx_scans_repo_time;
+ DROP INDEX IF EXISTS idx_scans_sha;
+ """
+    + SCHEMA[SCHEMA.index("CREATE TABLE") :]
+    + """
+ INSERT INTO scans(id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,
+   verdict,counts_json,complete,tools_ok,report_path,scanned_sha)
+   SELECT id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,
+   verdict,counts_json,complete,tools_ok,report_path,scanned_sha FROM old_scans;
+ INSERT INTO queue(repo,sha,enqueued_at,attempts,available_at)
+   SELECT repo,sha,enqueued_at,attempts,available_at FROM old_queue;
+ DROP TABLE old_scans;
+ DROP TABLE old_queue;
+ """
+)
+
+
+def _table_count(conn: sqlite3.Connection, table: str) -> int:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone()
+    if not exists:
+        return 0
+    return int(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+
+
+def _preflight(conn: sqlite3.Connection, version: int) -> None:
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "scans" not in tables and "queue" not in tables and "repos" not in tables:
+        raise ValueError("unrecognized database: no scan, queue or repository tables")
+    for table, repo_col, sha_col in (
+        ("scans", "repo", "sha"),
+        ("queue", "repo", "sha"),
+        ("repos", "repo", "last_seen_sha"),
+    ):
+        if table not in tables:
+            continue
+        for row in conn.execute(f"SELECT {repo_col}, {sha_col} FROM {table}"):
+            repo, sha = row[0], row[1]
+            if repo is not None:
+                identity(str(repo))
+            if sha is not None:
+                revision(str(sha))
+    if version >= 1:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(scans)")}
+        if "spec" not in columns:
+            raise ValueError("schema version mismatch: scans.spec missing")
+
+
+def _backfill_v2(conn: sqlite3.Connection) -> None:
+    now = utcnow()
+    tables = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    unavailable = set()
+    if "meta" in tables:
+        unavailable = {
+            row[0].removeprefix("unavailable:")
+            for row in conn.execute(
+                "SELECT key FROM meta WHERE key LIKE 'unavailable:%' AND value!=''"
+            )
+        }
+    repo_info: dict[str, dict[str, Any]] = {}
+
+    def touch(repo: str, **values: Any) -> dict[str, Any]:
+        info = repo_info.setdefault(
+            repo,
+            {
+                "sha": None,
+                "last_modified": None,
+                "first_seen": None,
+                "updated_at": None,
+                "last_scan": None,
+                "latest_scan_sha": None,
+                "revisions": {},
+                "specs": set(),
+            },
+        )
+        for key, value in values.items():
+            if value is None:
+                continue
+            if key in ("first_seen",):
+                if info[key] is None or value < info[key]:
+                    info[key] = value
+            elif key in ("updated_at", "last_scan"):
+                if info[key] is None or value > info[key]:
+                    info[key] = value
+            elif key == "sha":
+                info[key] = value
+            else:
+                info[key] = value
+        return info
+
+    if "repos" in tables:
+        for row in conn.execute(
+            "SELECT repo,last_seen_sha,last_modified,first_seen,updated_at FROM repos"
+        ):
+            if row[0] is None:
+                continue
+            touch(
+                row[0],
+                sha=row[1],
+                last_modified=row[2],
+                first_seen=row[3],
+                updated_at=row[4],
+            )
+    if "scans" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(scans)")}
+        spec_expr = "spec" if "spec" in cols else "'legacy'"
+        for row in conn.execute(
+            f"SELECT repo,sha,scanned_at,{spec_expr} FROM scans ORDER BY id"
+        ):
+            if row[0] is None or row[1] is None:
+                continue
+            info = touch(
+                row[0],
+                first_seen=row[2],
+                updated_at=row[2],
+                last_scan=row[2],
+                latest_scan_sha=row[1],
+            )
+            rev = info["revisions"].setdefault(
+                row[1], {"first": row[2], "last": row[2], "availability": "assessed"}
+            )
+            if row[2] and (rev["first"] is None or row[2] < rev["first"]):
+                rev["first"] = row[2]
+            if row[2] and (rev["last"] is None or row[2] > rev["last"]):
+                rev["last"] = row[2]
+            if row[3]:
+                info["specs"].add(str(row[3]))
+    if "queue" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
+        spec_expr = "spec" if "spec" in cols else "'legacy'"
+        for row in conn.execute(
+            f"SELECT repo,sha,enqueued_at,{spec_expr} FROM queue"
+        ):
+            if row[0] is None or row[1] is None:
+                continue
+            info = touch(row[0], first_seen=row[2], updated_at=row[2])
+            info["revisions"].setdefault(
+                row[1], {"first": row[2], "last": row[2], "availability": "queued"}
+            )
+            if row[3]:
+                info["specs"].add(str(row[3]))
+
+    for repo in sorted(repo_info):
+        info = repo_info[repo]
+        host, owner, name = identity(repo)
+        provider = HOSTS[host]
+        rid = repository_id(repo)
+        latest = info["sha"] or info["latest_scan_sha"]
+        if latest is None:
+            # Pick a deterministic existing revision if only scans/queue exist.
+            latest = sorted(info["revisions"])[-1] if info["revisions"] else None
+        generation = 1 if latest else 0
+        visibility = "unavailable" if repo in unavailable else "public"
+        conn.execute(
+            "INSERT OR IGNORE INTO repositories(id,provider,host,owner,name,provider_id,"
+            "canonical_key,visibility,latest_observed_sha,head_generation,first_seen,"
+            "updated_at,last_success,last_attempt,next_due) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
+            (
+                rid,
+                provider,
+                host,
+                owner,
+                name,
+                None,
+                repo,
+                visibility,
+                latest,
+                generation,
+                info["first_seen"] or info["updated_at"],
+                info["updated_at"],
+                info["last_scan"],
+                info["last_scan"],
+            ),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO repository_aliases(alias_key,repo_id,reason,created_at) "
+            "VALUES(?,?,?,?)",
+            (repo, rid, "backfill", now),
+        )
+        if latest:
+            conn.execute(
+                "INSERT OR IGNORE INTO head_events(repo_id,from_sha,to_sha,observed_at,"
+                "source,confidence,event_key) VALUES(?,?,?,?,?,?,?)",
+                (
+                    rid,
+                    None,
+                    latest,
+                    info["updated_at"] or now,
+                    "backfill",
+                    "confirmed",
+                    f"backfill:{rid}:{latest}",
+                ),
+            )
+        for sha, rev in sorted(info["revisions"].items()):
+            conn.execute(
+                "INSERT INTO revisions(repo_id,sha,first_observed,last_observed,"
+                "provider_timestamp,availability) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(repo_id,sha) DO UPDATE SET "
+                "first_observed=COALESCE(revisions.first_observed, excluded.first_observed), "
+                "last_observed=excluded.last_observed",
+                (
+                    rid,
+                    sha,
+                    rev["first"],
+                    rev["last"],
+                    info["last_modified"] if sha == info["sha"] else None,
+                    rev["availability"],
+                ),
+            )
+        for spec in sorted(info["specs"] or {"legacy"}):
+            schema_v = 2 if spec.startswith("v2:") else 1
+            conn.execute(
+                "INSERT OR IGNORE INTO scan_specs(spec_id,canonical_json,action,"
+                "tool_provenance,schema_version,approval,created_at) VALUES(?,?,?,?,?,?,?)",
+                (spec, "{}", None, "{}", schema_v, None, now),
+            )
+
+
+def _restore_backup(path: Path, backup: Path) -> None:
+    for suffix in ("", "-wal", "-shm"):
+        candidate = Path(str(path) + suffix)
+        if suffix and candidate.exists():
+            candidate.unlink()
+    shutil.copyfile(backup, path)
+    os.chmod(path, 0o600)
 
 
 def migrate(path, apply=False):
     path = Path(path).resolve(strict=True)
     conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
     try:
+        version = schema_version(conn)
+        if version is None:
+            raise ValueError("empty database has no schema")
+        if version > LATEST_SCHEMA_VERSION:
+            raise RuntimeError(
+                f"database schema version {version} is newer than supported "
+                f"{LATEST_SCHEMA_VERSION}"
+            )
         counts = {
-            t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-            for t in ("queue", "repos", "scans")
+            t: _table_count(conn, t) for t in ("queue", "repos", "scans")
         }
-        if "spec" in [r[1] for r in conn.execute("pragma table_info(scans)")]:
-            return dict(counts, current=True)
-        for repo, sha in conn.execute(
-            "SELECT repo,sha FROM scans UNION SELECT repo,sha FROM queue UNION SELECT repo,last_seen_sha FROM repos"
-        ):
-            if identity(repo)[0] != "huggingface.co":
-                raise ValueError("unrecognized legacy provider")
-            revision(sha)
+        if version == LATEST_SCHEMA_VERSION:
+            return dict(counts, current=True, schema_version=version)
+        _preflight(conn, version)
         if not apply:
-            return counts
-        backup = path.with_name(path.name + ".pre-migration")
+            return dict(counts, schema_version=version)
+        backup = path.with_name(path.name + f".pre-migration-v{version}")
         backup.touch(mode=0o600, exist_ok=False)
         dest = sqlite3.connect(backup)
         try:
             conn.backup(dest)
         finally:
             dest.close()
-        with conn:
-            conn.executescript(
-                """BEGIN IMMEDIATE;
-             ALTER TABLE scans RENAME TO old_scans;
-             ALTER TABLE queue RENAME TO old_queue;
-             DROP INDEX IF EXISTS idx_scans_repo_time;
-             DROP INDEX IF EXISTS idx_scans_sha;
-             """
-                + SCHEMA[SCHEMA.index("CREATE TABLE") :]
-                + """
-             INSERT INTO scans(id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,counts_json,complete,tools_ok,report_path,scanned_sha)
-               SELECT id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,counts_json,complete,tools_ok,report_path,scanned_sha FROM old_scans;
-             INSERT INTO queue(repo,sha,enqueued_at,attempts,available_at)
-               SELECT repo,sha,enqueued_at,attempts,available_at FROM old_queue;
-             DROP TABLE old_scans;
-             DROP TABLE old_queue;
-             """
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            if version == 0:
+                conn.executescript(LEGACY_REBUILD)
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+            apply_provenance_schema(conn)
+            _backfill_v2(conn)
+            conn.commit()
+            after = {
+                t: _table_count(conn, t) for t in ("queue", "repos", "scans")
+            }
+            if after != counts:
+                raise RuntimeError(f"row count mismatch: {counts} -> {after}")
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError("foreign key violation after migration")
+            if schema_version(conn) != LATEST_SCHEMA_VERSION:
+                raise RuntimeError("schema version not recorded")
+            repo_count = int(
+                conn.execute("SELECT count(*) FROM repositories").fetchone()[0]
             )
-            for table, count in counts.items():
-                if conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] != count:
-                    raise RuntimeError("row count mismatch")
-        return dict(counts, backup=str(backup))
+            expected_repos = len(
+                {
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT repo FROM repos UNION SELECT repo FROM scans UNION SELECT repo FROM queue"
+                    )
+                }
+            )
+            if repo_count != expected_repos:
+                raise RuntimeError("repository backfill mismatch")
+            return dict(
+                counts,
+                backup=str(backup),
+                schema_version=LATEST_SCHEMA_VERSION,
+            )
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            conn.close()
+            _restore_backup(path, backup)
+            raise
     finally:
-        conn.close()
+        try:
+            conn.close()
+        except sqlite3.Error:
+            pass
 
 
 if __name__ == "__main__":
