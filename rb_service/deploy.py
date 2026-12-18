@@ -1,0 +1,213 @@
+"""Versioned immutable release directories with verification and atomic switch."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+RELEASE_MANIFEST = "release.json"
+RELEASE_SCHEMA = "service-release"
+RELEASE_SCHEMA_VERSION = 1
+ALLOWED_PATTERNS = (
+    "rb_service/*.py",
+    "ops/*.py",
+    "ops/*.sh",
+    "ops/*.service",
+    "ops/*.timer",
+    "ops/spec.json",
+    "ops/modes.example.json",
+    "ops/tools/index-*.txt",
+)
+
+
+def _digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _collect_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for pattern in ALLOWED_PATTERNS:
+        for path in sorted(root.glob(pattern)):
+            if path.is_symlink() or not path.is_file():
+                continue
+            files.append(path)
+    return files
+
+
+def stage_release(
+    root: str | Path, dest: str | Path, *, commit: str, created_at: str | None = None
+) -> dict[str, Any]:
+    root = Path(root).resolve()
+    dest = Path(dest)
+    if not commit or len(commit) < 7:
+        raise ValueError("a full or short commit is required")
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError("release destination is not empty")
+    files = _collect_files(root)
+    if not files:
+        raise ValueError("no release files found")
+    dest.mkdir(parents=True, exist_ok=True)
+    manifest_files: dict[str, dict[str, Any]] = {}
+    for source in files:
+        rel = source.relative_to(root).as_posix()
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        os.chmod(target, 0o600)
+        manifest_files[rel] = {
+            "sha256": _digest(target),
+            "size": target.stat().st_size,
+        }
+    manifest = {
+        "schema": RELEASE_SCHEMA,
+        "schema_version": RELEASE_SCHEMA_VERSION,
+        "commit": commit,
+        "created_at": created_at
+        or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "files": dict(sorted(manifest_files.items())),
+    }
+    data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    (dest / RELEASE_MANIFEST).write_bytes(data)
+    os.chmod(dest / RELEASE_MANIFEST, 0o600)
+    verify_release(dest)
+    return manifest
+
+
+def verify_release(release_dir: str | Path) -> dict[str, Any]:
+    release_dir = Path(release_dir)
+    manifest_path = release_dir / RELEASE_MANIFEST
+    if not manifest_path.is_file():
+        raise ValueError("partial or incomplete release: missing manifest")
+    try:
+        manifest = json.loads(manifest_path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("invalid release manifest") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != RELEASE_SCHEMA
+        or manifest.get("schema_version") != RELEASE_SCHEMA_VERSION
+        or not isinstance(manifest.get("files"), dict)
+        or not manifest.get("commit")
+    ):
+        raise ValueError("invalid release manifest")
+    expected = manifest["files"]
+    actual = set()
+    for path in release_dir.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("symlink in release")
+        if path.is_file():
+            rel = path.relative_to(release_dir).as_posix()
+            if rel == RELEASE_MANIFEST:
+                continue
+            actual.add(rel)
+    unknown = sorted(actual - set(expected))
+    if unknown:
+        raise ValueError("unknown file in release: " + unknown[0])
+    missing = sorted(set(expected) - actual)
+    if missing:
+        raise ValueError("missing file in release: " + missing[0])
+    for rel, meta in expected.items():
+        path = release_dir / rel
+        if not isinstance(meta, dict):
+            raise ValueError("invalid release file entry")
+        if path.stat().st_size != meta.get("size") or _digest(path) != meta.get(
+            "sha256"
+        ):
+            raise ValueError("release file hash mismatch: " + rel)
+    return manifest
+
+
+def check_spec(release_dir: str | Path, data_spec: str | Path) -> None:
+    release_spec = Path(release_dir) / "ops" / "spec.json"
+    data_spec = Path(data_spec)
+    if not release_spec.is_file() or not data_spec.is_file():
+        raise ValueError("missing spec for comparison")
+    try:
+        a = json.loads(release_spec.read_bytes())
+        b = json.loads(data_spec.read_bytes())
+    except ValueError as exc:
+        raise ValueError("invalid spec JSON") from exc
+    if a != b:
+        raise ValueError("spec mismatch between release and data directory")
+
+
+def _release_path(releases_root: Path, release_id: str) -> Path:
+    if (
+        not release_id
+        or "/" in release_id
+        or "\\" in release_id
+        or release_id in (".", "..")
+    ):
+        raise ValueError("invalid release id")
+    return releases_root / release_id
+
+
+def switch_release(
+    data_dir: str | Path, release_id: str, *, allow_legacy: bool = False
+) -> dict[str, Any]:
+    data_dir = Path(data_dir)
+    releases_root = data_dir / "releases"
+    target = _release_path(releases_root, release_id)
+    manifest = verify_release(target)
+    current = data_dir / "current"
+    legacy = data_dir / "app"
+    if current.exists() or current.is_symlink():
+        if not current.is_symlink():
+            raise ValueError("current is not a managed symlink")
+    elif legacy.exists() and not allow_legacy:
+        raise ValueError("legacy app directory exists; migrate explicitly")
+    temp_link = data_dir / f".current-{os.getpid()}"
+    if temp_link.exists() or temp_link.is_symlink():
+        temp_link.unlink()
+    os.symlink(os.path.join("releases", release_id), temp_link)
+    os.replace(temp_link, current)
+    return {"release_id": release_id, "commit": manifest["commit"]}
+
+
+def rollback_release(data_dir: str | Path, release_id: str) -> dict[str, Any]:
+    return switch_release(data_dir, release_id, allow_legacy=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sp = sub.add_parser("stage")
+    sp.add_argument("root", type=Path)
+    sp.add_argument("dest", type=Path)
+    sp.add_argument("--commit", required=True)
+    sp = sub.add_parser("verify")
+    sp.add_argument("release", type=Path)
+    sp = sub.add_parser("check-spec")
+    sp.add_argument("release", type=Path)
+    sp.add_argument("data_spec", type=Path)
+    sp = sub.add_parser("switch")
+    sp.add_argument("data_dir", type=Path)
+    sp.add_argument("release_id")
+    sp = sub.add_parser("rollback")
+    sp.add_argument("data_dir", type=Path)
+    sp.add_argument("release_id")
+    args = parser.parse_args(argv)
+    if args.cmd == "stage":
+        out = stage_release(args.root, args.dest, commit=args.commit)
+    elif args.cmd == "verify":
+        out = verify_release(args.release)
+    elif args.cmd == "check-spec":
+        check_spec(args.release, args.data_spec)
+        out = {"ok": True}
+    elif args.cmd == "switch":
+        out = switch_release(args.data_dir, args.release_id)
+    else:
+        out = rollback_release(args.data_dir, args.release_id)
+    print(json.dumps(out, sort_keys=True, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,142 @@
+# Operating RepoBeagle Service 24/7
+
+Private runbook. Keep credentials, keys and host details out of public issues,
+fixtures and logs.
+
+## Roles, timers and modes
+
+Split one-shot roles replace `pilot.cycle` once the shadow run passes:
+
+| Role | Unit | Cadence | Notes |
+| --- | --- | --- | --- |
+| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Curated reconciliation + bounded recent sweep; emits candidates only |
+| Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
+| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job |
+| Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled` |
+| Health | `repobeagle-health.service/.timer` | 2 min after completion | Read-only aggregated check |
+
+Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
+a per-role `flock`, minimal `env -i`, `UMask=0077`, `NoNewPrivileges`,
+`MemoryMax`, `CPUQuota`, `TasksMax` and `TimeoutStartSec`. No approval keys are
+passed to timers.
+
+Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
+**Every outward action defaults off** (`observe_only: true`,
+`admission_dry_run: true`, `admission_enabled/scan_enabled/publish_enabled/
+webhook_enabled/notify_enabled: false`). Effective mode digests are logged
+without secrets. `ops/upgrade.sh` installs the example if no mode file exists
+and only enables discovery/admission/health timers; enable scan/staging timers
+explicitly after reviewing the mode file.
+
+## Versioned upgrade and rollback
+
+```bash
+# From a reviewed checkout, with a private existing backup destination:
+bash ops/upgrade.sh upgrade --backup-dir /private/backups
+# Roll back the active symlink to a verified previous release:
+bash ops/upgrade.sh rollback --release-id <id>
+```
+
+`ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
+SHA-256 file manifest (`rb_service.deploy`), verifies it, refuses a spec
+mismatch between release and data directory, refuses unknown/missing files or
+a non-symlink legacy `app` directory, stops timers, takes the exclusive writer
+lock, runs a coordinated backup, migrates SQLite with the new release code,
+atomically replaces the `current` symlink, installs units and restarts the
+safe timers. The prior release directory and pre-migration SQLite backup stay
+for rollback. A failed stage leaves `current` unchanged. Do not copy modules
+in place over a running service.
+
+## Health, readiness and alerts
+
+- `/healthz` (pilot loopback handler): existing heartbeat check (25 min
+  heartbeat freshness, storage hold, queue health); HTTP 503 when unhealthy.
+- `/livez`: process liveness (`200 {"ok":true,"live":true}`).
+- `/readyz`: aggregated readiness from `rb_service.health.components`:
+  database access; discovery age and per-provider progress; oldest
+  ready/delayed job; failed jobs and expired leases; latest observations;
+  signed generation/freshness (expiry/unsigned when required); disk reserve;
+  worker image availability; alert delivery state; separate observer status.
+  Observer transitions to `completed` at its planned end instead of staying
+  red. Empty queue reports `no_work: true` separately from `stalled`.
+  Partial evidence count is reported as a separate quality indicator.
+- Host header restriction remains on all pilot endpoints. Do not bind to all
+  interfaces, expose the Docker socket or publish control paths.
+
+### Starting alert rules (`rb_service/alerts.py`)
+
+Missing heartbeat (25 min), unexplained discovery gap over two intervals plus
+jitter, repeated provider outage, oldest ready work beyond goal, exhausted
+retries, missing mandatory tool, disk below reserve, failed backup, expired
+evidence, verifier failure and signing failure. Verifier and signing failures
+set `stop_promotion` immediately. Alerts are deduplicated by rule/subject with
+a quiet period; recovery events are delivered once. Delivery is **disabled by
+default** (`sink=None`) and state is recorded to `alerts.json`; a fake sink is
+used in tests. Do not enable a live channel until an operator selects and
+approves one; monitoring must survive the monitored host failing.
+
+### Runbook table
+
+| Signal | Diagnosis | Safe action | Expected recovery | Timeout | Escalate |
+| --- | --- | --- | --- | --- | --- |
+| `/healthz` 503 heartbeat stale | timer stopped, machine down, lock held | check `systemctl --user status`, journal, `flock` holders; restart timer | next pass writes heartbeat | 25 min | host/operator |
+| `/readyz` discovery_stale | provider outage, cursor reset, mode observe-only misconfig | inspect checkpoint reason/retry-after; do not reset cursor | next successful sweep advances watermark | 2 intervals + jitter | operator |
+| queue oldest_ready_exceeded | worker disabled, disk hold, image missing, repeated failures | check mode flags, disk reserve, image digest, failed rows | worker drains; backlog falls | 15 min | operator |
+| retries_exhausted | deterministic validation/containment failure | inspect attempt retry_class/error; fix or explicit `retry` | new attempt completes | 30 min | security reviewer if containment |
+| missing_mandatory_tool | OSV/trust unavailable, CLI tool state missing | use dated offline advisory snapshot/provider-bound trust; do not waive ALLOW | required tool successful or outcome stays partial/BLOCK | 1 hour | owner |
+| disk_below_reserve / storage_hold | volume full, Docker/log growth | stop new work, verify backups, investigate; never delete operator files | free space above reserve | immediate | operator |
+| backup_failed | destination space/lock/corruption | verify dest, rerun backup, inspect inventory signature | verified inventory | 1 hour | operator |
+| evidence_expired / unsigned | expiry passed, signer missing, verifier failure | stop promotion; publish fresh verified generation or show unavailable | new verified generation within freshness | immediate | owner |
+| verifier/signing failure | tamper, wrong identity, key unavailable | stop promotion immediately, preserve evidence, check trust root/key | root cause fixed and reverified | immediate | owner/security |
+| observer stale/incomplete | observer timer stopped or machine down | check observer journal/storage hold; finite sample completes at planned end | pass resumes or study completes | 2 intervals | operator |
+
+Never report healthy solely because a process is running. A partial assessment
+is a quality signal, not a green light.
+
+## Per-pass metrics
+
+`rb_service.metrics` records bounded-label pass summaries (role, provider,
+action, wall/CPU, memory peak, payload bytes, tool gaps, failure class, config
+digest, storage delta, jobs, wait, publication lag, review age, missing checks,
+catalog rewrites, rate limits, signing failures, transfer bytes/cost). It
+aggregates p50/p95/max, throughput, failures and tool gaps by role/provider/
+action and prunes by retention days. No raw identifiers or unbounded labels are
+stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdown`.
+
+## Backup, restore rehearsal and GC
+
+- `python3 -m ops.backup --data-dir $DATA --dest $PRIVATE_BACKUP_DIR
+  --observer-dir $OBSERVER --commit <sha>` takes the writer lock, refuses if
+  less than data size + 32 GiB free, snapshots SQLite databases with the
+  backup API (state, vault archive/publisher, observer), copies raw/site/tools/
+  vault objects/imports/spec/snapshot/import/modes (excluding SQLite files and
+  WAL), seals an inventory with per-file SHA-256 and DB integrity/table counts.
+  With `RB_BACKUP_SIGNING_KEY` set, the inventory gets an HMAC-SHA256 signature;
+  otherwise only a SHA-256 checksum is written. Keep credentials/keys in a
+  separate credential system. A same-disk copy is rehearsal only; encrypt and
+  transfer off-host only after RPO/RTO/retention approval.
+- `python3 -m ops.restore --backup DIR --dest NEW_EMPTY_DIR` verifies the
+  inventory signature/digests and file set (rejecting symlinks), copies into a
+  clean directory, checks SQLite integrity/foreign keys/table counts, verifies
+  raw report digests, publisher evidence/bundles, search shards, aliases and
+  manifests, reports queue/lease recovery counts, asserts a no-change render
+  writes zero files, and renders one synthetic change in an isolated copy.
+  Corrupt/missing files and DB corruption fail. Never replace running data
+  during a rehearsal.
+- `python3 -m ops.gc --site SITE --publisher-db DB` is dry-run by default. It
+  marks current evidence/bundles, history chunks, search shards, assessments,
+  retained manifests/releases and explicit holds; only unreferenced
+  `evidence/`/`results/` objects older than the grace period are candidates.
+  `--apply` requires `--backup-verified`. Object loss or hash mismatch freezes
+  release.
+- Approved proposal to record: daily recovery points plus pre-upgrade backup
+  and weekly restore rehearsal; retention/deletion policy requires owner
+  approval.
+
+## Hosting, cost and portability
+
+See `docs/hosting-cost.md`. Continue compute on Faraday while resources permit;
+keep public verified static objects decoupled so a home outage cannot serve
+privileged content. A later VPS move freezes the old writer, restores into
+private staging, verifies a final delta, transfers the single-writer lease and
+requalifies architecture-specific images/specs. Never run two active writers.
