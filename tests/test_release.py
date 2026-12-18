@@ -682,6 +682,89 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(receipt["generation"], 2)
         self.assertEqual([o["repo"] for o in manifest["objects"]], [REPO2])
 
+    def test_release_identity_coverage_and_bundle_reuse(self):
+        bad_identity = raw_report(repo=REPO2, sha=B)
+        entry = self.approve_entry(raw_bytes=json.dumps(bad_identity).encode())
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish([entry])
+        self.assertEqual(ctx.exception.code, "report_identity_mismatch")
+        self.assertIsNone(self.origin.pointer())
+        bad_allow = raw_report()
+        bad_allow["decision"]["outcome"] = "ALLOW"
+        bad_allow["meta"]["outcome"] = "ALLOW"
+        bad_allow["meta"]["required_checks"] = None
+        entry = self.approve_entry(raw_bytes=json.dumps(bad_allow).encode())
+        with self.assertRaises(ReleaseError) as ctx:
+            self.publish([entry])
+        self.assertEqual(ctx.exception.code, "incomplete_favorable_authorization")
+        # Same bytes reapproved with a new attempt reuse the immutable bundle.
+        raw = json.dumps(raw_report()).encode()
+        entry1 = self.approve_entry(raw_bytes=raw)
+        first = self.publish([entry1])
+        entry2 = self.approve_entry(raw_bytes=raw)
+        second = self.publish(
+            [entry2], expected_previous_digest=self.origin.pointer_digest()
+        )
+        self.assertEqual(second["generation"], first["generation"] + 1)
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(len(manifest["objects"]), 1)
+
+    def test_revocation_during_and_after_signing_drops_objects(self):
+        entry_a = self.approve_entry()
+        self.publish([entry_a])
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        receipt = self.publish(
+            [entry_b],
+            expected_previous_digest=self.origin.pointer_digest(),
+            before_pointer=lambda: self.state.set_visibility(
+                REPO, "private", observed_at="2026-12-17T11:00:00Z"
+            ),
+        )
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        self.assertEqual([o["repo"] for o in manifest["objects"]], [REPO2])
+        # Withdrawal of B also drops private A from current objects.
+        withdrawn = publish_withdrawal(
+            self.state,
+            self.origin,
+            self.signer,
+            self.verifier,
+            repo=REPO2,
+            sha=B,
+            reason="withdraw B",
+            authority=AUTHORITY,
+            fencing_token=TOKEN,
+            expected_previous_digest=self.origin.pointer_digest(),
+            now=NOW,
+        )
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(withdrawn["generation"], 3)
+        self.assertEqual(manifest["objects"], [])
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

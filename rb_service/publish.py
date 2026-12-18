@@ -522,13 +522,20 @@ class Publisher:
             visibility = row["visibility"] or "public"
             generation = int(row["head_generation"] or 0)
             catalog_state = self.db.execute(
-                "SELECT state_generation,state_visibility FROM catalog WHERE repo=?",
+                "SELECT chosen,state_generation,state_visibility FROM catalog WHERE repo=?",
                 (row["repo"],),
             ).fetchone()
             stale = bool(
                 catalog_state is not None
                 and (
                     (
+                        catalog_state["chosen"] is not None
+                        and (
+                            catalog_state["state_generation"] is None
+                            or catalog_state["state_visibility"] is None
+                        )
+                    )
+                    or (
                         catalog_state["state_generation"] is not None
                         and int(catalog_state["state_generation"]) != generation
                     )

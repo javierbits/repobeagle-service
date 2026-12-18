@@ -44,8 +44,8 @@ CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
 EMAIL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 ABS_PATH_PATTERN = re.compile(
-    r"(?:^|[\s=(])/(?:[^\s/]+/)+[^\s]*|(?:^|[\s=(])~/|"
-    r"(?:^|[\s=(])[A-Za-z]:[\\/]|\\\\"
+    r"""(?:^|[\s=(\"'`])/(?!/)[^\s\"'`]+|(?:^|[\s=(\"'`])~/|"""
+    r"""(?:^|[\s=(\"'`])[A-Za-z]:[\\/]|\\"""
 )
 ALLOWED_FINDING_FIELDS = (
     "rule",

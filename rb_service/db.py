@@ -940,22 +940,24 @@ class State:
             if conflict:
                 raise ValueError("target canonical key already exists")
             host, owner, name = identity(new_repo)
+            old_canonical = old_row["canonical_key"]
             self.conn.execute(
                 "UPDATE repositories SET canonical_key=?, owner=?, name=?, "
                 "provider_id=COALESCE(?, provider_id), updated_at=? WHERE id=?",
                 (new_repo, owner, name, provider_id, now, old_row["id"]),
             )
-            self.conn.execute(
-                "INSERT INTO repository_aliases(alias_key,repo_id,reason,created_at) "
-                "VALUES(?,?,?,?) ON CONFLICT(alias_key) DO UPDATE SET repo_id=excluded.repo_id",
-                (old_repo, old_row["id"], "renamed", now),
-            )
+            for alias_key in {old_repo, old_canonical, new_repo}:
+                self.conn.execute(
+                    "INSERT INTO repository_aliases(alias_key,repo_id,reason,created_at) "
+                    "VALUES(?,?,?,?) ON CONFLICT(alias_key) DO UPDATE SET repo_id=excluded.repo_id",
+                    (alias_key, old_row["id"], "renamed", now),
+                )
             self.conn.execute(
                 "UPDATE OR REPLACE repos SET repo=? WHERE repo=?",
-                (new_repo, old_repo),
+                (new_repo, old_canonical),
             )
-            self._touch_change_locked(old_repo)
-            self._touch_change_locked(new_repo)
+            for touched in {old_repo, old_canonical, new_repo}:
+                self._touch_change_locked(touched)
             self._outbox_locked(
                 f"rename:{old_row['id']}:{old_repo}:{new_repo}",
                 "repository_renamed",
