@@ -1,0 +1,199 @@
+# RepoBeagle Service implementation handoff
+
+Prepared 18 December 2026 UTC for an independent reviewer. Private copy.
+No production change, merge, DNS/TLS change, visibility/license change, paid
+infrastructure or live notification channel was performed. Faraday remains on
+the baseline deployment.
+
+## 1. What was implemented (mapped to the specification)
+
+| Handoff | Deliverable | PR / issue | Status |
+| --- | --- | --- | --- |
+| §2 | Live baseline verification, PR stack/issue inspection, read-only Faraday preflight | #1/#17 | Done read-only |
+| §4 | Deterministic read-only observation sizing report (JSON/Markdown) | PR #28 / #19 | Done |
+| §5 | Provider adapters, immutable manifests, sorted-merge comparison, bounded metadata-only dry run | PR #29 / #20 | Done |
+| §6 | Numbered migrations (v0/v1→v3), durable identities, revisions, head events, outbox, approvals, spec v1/v2 | PR #30 / #21 | Done |
+| §7 | Role split, mode flags (outward off by default), curated provenance, durable discovery, admission decisions + week simulation, webhook/manual | PR #31 / #22 | Done (admission dry-run default) |
+| §8 | Bounded worker I/O/isolation, lease generations, late-result audit, coverage taxonomy, retry classes, offline advisory/trust spec fields | PR #32 / #23 | Done offline; live OSV/trust gaps documented |
+| §9 | Archive verification cache/quarantine/accounting, public disclosure projection, signed generation manifests, atomic origin/pointer, withdrawals | PR #33 / #24 | Rehearsal done; production identity open |
+| §10 | v1 read model, prefix search shards, bounded history, incremental render, report/index UX | PR #34 / #25 | Done |
+| §11 | Readiness/liveness components, alerts (disabled sink), metrics, immutable upgrades, role timers, backup/restore rehearsal, GC, cost model | PR #35 / #26 | Done offline; live deployment/channel open |
+| §12 | Shadow reconciliation, go/no-go gates, rehearsal matrix, cutover/rollback runbook | PR #36 / #27 | Comparison/gates done; real shadow refresh open |
+| §13 | Optional clients, watches, lineage, open-source readiness | separate decisions | Not started intentionally |
+| §14–15 | Tests, benchmarks, documentation, persistent checklist | all PRs | See below |
+
+Full item-by-item status: `docs/progress-checklist.md`. Design/runbooks:
+`docs/observation.md`, `docs/manifests.md`, `docs/provenance.md`,
+`docs/admission.md`, `docs/worker-isolation.md`, `docs/release-trust.md`,
+`docs/read-api.md`, `docs/operations.md`, `docs/hosting-cost.md`,
+`docs/release-gates.md`, `docs/measurements.md`.
+
+## 2. Issues and pull requests
+
+Focused issues created and claimed (assignee `javierbits`, labels
+`enhancement`, `status: claimed`): **#19–#27**. Existing tracker/claimed issues
+#1–#17 were respected and not reassigned; existing open PRs #16 and #18 were
+not modified or merged.
+
+Stacked PRs (each targets the previous branch, all open, none merged):
+
+| PR | Branch | Base | Title |
+| ---: | --- | --- | --- |
+| #28 | `feat/observation-report` | `feat/hub-observation` | PR A: deterministic observation sizing report |
+| #29 | `feat/manifest-comparison` | `feat/observation-report` | PR B: bounded provider manifests and artifact-level comparison |
+| #30 | `feat/durable-provenance` | `feat/manifest-comparison` | PR C: durable identities, numbered migrations and provenance |
+| #31 | `feat/admission-discovery` | `feat/durable-provenance` | PR D: scheduler roles, durable discovery and controlled admission |
+| #32 | `feat/worker-isolation` | `feat/admission-discovery` | PR E: worker isolation, leases, coverage validation and gap resolution |
+| #33 | `feat/signed-release` | `feat/worker-isolation` | PR F: signed history, disclosure and production trust boundary |
+| #34 | `feat/read-api-site` | `feat/signed-release` | PR G: incremental read API, prefix search shards and report pages |
+| #35 | `feat/operations` | `feat/read-api-site` | PR H: operating the service 24/7 |
+| #36 | `feat/shadow-gates` | `feat/operations` | PR I: shadow comparison, go/no-go gates and cutover/rollback runbook |
+
+CI repair commits were propagated to earlier PR branches (migration test uses
+current schema version; publisher creates DB parent; backup reserve override
+for low-space CI runners). The local private handoff copy
+`docs/server-implementation-handoff.md` remains untracked and was not committed.
+
+## 3. Test results and CI status
+
+- Local full suite after final edits: **149 tests passed on Python 3.11 and
+  3.12** (`python3.11 -m unittest discover -s tests`,
+  `python3.12 -m unittest discover -s tests`). Baseline was 25 tests.
+- Shell syntax: `for f in ops/*.sh; do bash -n "$f"; done` passed.
+- CI on PRs #28–#36: both `offline (3.11)` and `offline (3.12)` **passed** on
+  every PR after the propagated fixes.
+- CI runs are offline fixture-only; internet-dependent provider checks remain
+  canary-style (live metadata dry run was executed manually, not in CI).
+- Test highlights: observation report fixtures; provider origin/budget/cache
+  and metadata-only HTTP fixture; manifest path/immutability/pagination;
+  comparison classification matrix; migration legacy/v1/failure rollback;
+  A→B→A, delayed poll, late lease result, bounded repair; discovery disorder/
+  future/429/expired cursor/concurrency; curated review/reinstate/next_due;
+  admission caps/fairness/simulation; worker output cap/timeout/operator
+  labels/tool states; archive quarantine/resume; disclosure secret redaction;
+  signed manifest tamper/identity/expiry/rollback/recovery/withdrawal/interrupted
+  upload/failed pointer/changed head; read-model precedence/no-op/single-change/
+  prefix split/HTML escaping/CSP/link crawl; health components/observer
+  completion/alerts/metrics/deploy/backup/restore/GC/cost; shadow
+  reconciliation/gates/failed signing.
+
+## 4. Performance and resource measurements
+
+See `docs/measurements.md`. Summary:
+
+- Observation report on Faraday copy: 37 passes, 6,296 rows, 2,018 first
+  sightings, 2,210 observed SHA transitions, 841 created in window, 0 failures/
+  gaps, staleness 391 s; ~1.4 s runtime.
+- Live metadata-only manifest dry run: 4 public repos, 160,960 bytes fetched,
+  9.25 s / 8.13 s, 0 jobs enqueued; 424 files listed for the GitHub repo
+  without downloading listed bytes.
+- Admission simulation (synthetic 126k-event week at 750/h): 6/h capacity
+  admits 1,517 (149 curated), peak backlog 510, p50 wait 185,707 s; 24/h
+  admits 4,232 (412 curated), p50 313 s, p95 96,376 s; hot publisher capped;
+  no catch-up at this arrival rate.
+- Render benchmark: 1k repos full 6.79 s / 5,300 files; 10k full 91.52 s /
+  50,324 files (107 MB); no-op writes 0 files; single change writes 11 files
+  and reads 1 raw report in 0.029 s (1k) / 0.122 s (10k); peak RSS ~479 MB.
+  100k fixture is supported by `ops/bench_render.py` but was not executed
+  (projected ~15 min and ~1.1 GB output).
+
+## 5. What is actually deployed and running
+
+- **Faraday:** unchanged. At 2026-12-17 23:19 UTC read-only checks showed
+  active `repobeagle-local.service`, `repobeagle-pilot.timer`,
+  `repobeagle-observe.timer`, `/healthz` HTTP 200 (`ok: true`, 3 scans, 3
+  partial, 0 queued, 803 MB storage, 174 GB free), snapshot
+  `7e85d9e3…` with manifest `972c451c…` (3,902 files, 1,420 reports, 0
+  quarantined). The seven-day observer remained untouched; at report time
+  (23:27 UTC) it had 37 passes, 6,296 rows, 2,018 first sightings, 2,210 SHA
+  transitions, 0 failures, source staleness 391 s, planned end
+  2026-12-24T17:35:02Z.
+- The only Faraday write was a temporary `/tmp/rbobs` module copy used to run
+  the read-only observation report, removed immediately after. No app, unit,
+  DB, spec, timer or observer file was changed.
+- **Local/GitHub:** nine stacked branches pushed and nine PRs open; all CI
+  checks pass. Nothing merged; no deployment performed.
+
+## 6. Remaining limitations and security risks
+
+- Pilot OSV and GitHub trust tools still return `ok:false` without explicit
+  reason/version; all three pilot attempts are partial (`complete=0`,
+  `tools_ok=0`). Resolution needs offline dated OSV snapshot / provider-bound
+  trust and CLI explicit tool states; do not waive or relabel to turn green.
+- No production signing identity, trust root, rotation/dual-read (CLI #206) or
+  transparency-log policy approved. Local cosign keys are rehearsal only.
+- No real shadow run across a scheduled legacy refresh; no cutover approval.
+- Public origin is `LocalOrigin` only; production object-store/CDN adapter,
+  cache headers and TLS/domain verification are not implemented/confirmed.
+- Backup encryption, off-host destination, RPO/RTO, retention/legal-hold and
+  deletion policies are not approved; backup inventory signing is optional
+  HMAC only.
+- Alerts delivery is disabled by default; no live channel/incident contact.
+- Broad auto-enqueue remains off; admission is dry-run by default. Canary
+  expansion and freshness target need approval.
+- Render benchmark 100k not run; repository page 375px headless Chromium
+  screenshot hung (index 375px and desktop, repo desktop screenshots were
+  inspected; narrow repo layout covered by fixture/CSS checks only).
+- GitHub LFS pointers remain git-object references (not resolved to SHA-256);
+  ModelScope visibility assumes observed `Visibility == 5` enum; unsupported
+  values are held unknown. These are documented manifest limitations.
+- Observation report showed expected 36 vs actual 37 passes on the live sample
+  (timer/manual start extra pass); the report surfaces the difference rather
+  than hiding it.
+- Optional §13 work (clients/watches/lineage/open-source readiness) is not
+  started; CLI coordination issues #203–#212 remain in the CLI repository.
+- A few operator scripts (`ops/backup.py`, `ops/restore.py`, `ops/gc.py`,
+  `ops/bench_*.py`) are invoked as Python modules with the checkout on
+  `PYTHONPATH`; runbook commands reflect that.
+
+## 7. Decisions requiring owner approval
+
+1. Review/merge the stacked PRs #28–#36 (order and integration).
+2. Production signing identity: release-only OIDC workflow vs dedicated managed
+   key; rotation/revocation/dual-read with CLI #206.
+3. Shadow run window against a complete legacy refresh; cutover window and
+   public domain/TLS confirmation (`repobeagle.com` vs current host).
+4. Hosting/CDN provider, budget, quotas and cost stops.
+5. Backup destination/encryption, RPO/RTO, retention, deletion and legal hold.
+6. Live alert channel and incident contact.
+7. Admission enablement/canary cohort (3/10/50/measured) and freshness target.
+8. OSV offline advisory snapshot provenance/expiry and trust broker privacy
+   review; CLI rule regression corpus/severity changes.
+9. Repository visibility/license/open-source release (#11).
+
+## 8. Exact next steps
+
+1. Review PRs #28–#36; run the offline suite in a disposable checkout with
+   cosign 3.1.3 on Python 3.11/3.12; merge only after review.
+2. Rehearse migration on a **copy** of the Faraday state DB using
+   `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
+   rollback before any deployment.
+3. Approve signing identity; release CLI dual-read verifier support; run
+   controlled sign/verify/withdrawal/tamper tests with the approved identity.
+4. Schedule one complete legacy refresh in isolated shadow staging; capture
+   baseline/post/candidate; run `python3 -m rb_service.shadow`; resolve every
+   discrepancy with a named owner and fill the go/no-go evidence keys.
+5. Deliver CLI changes: explicit tool states/versions, offline OSV snapshot,
+   provider-bound trust, #207 regression corpus; rerun a controlled sample for
+   GitHub/Hugging Face/ModelScope with `download`/`load`/`open`.
+6. Approve backup/alert/hosting decisions; configure encrypted off-host backup,
+   weekly restore rehearsal and a private alert sink.
+7. Run the 100k render fixture and add a browser smoke check for the repository
+   mobile page; address any visual findings.
+8. Enable discovery/admission dry-run/health timers on a staging release via
+   `ops/upgrade.sh`; keep scan/publish outward flags off until approved.
+9. After all gates pass and approval is recorded, execute the cutover sequence
+   in `docs/release-gates.md` with the legacy writer fenced and rollback ready.
+
+## 9. Reviewer guide
+
+- Start with `docs/progress-checklist.md`, then each PR diff in order.
+- Verify claims with the listed commands/tests in `docs/measurements.md` and
+  the runbooks; every design tradeoff/limitation is called out in the module
+  docs and above.
+- For the live baseline, use read-only SSH preflight commands from §2 of the
+  original handoff; do not paste credentials or raw logs.
+- Reproduce the observation report with `--db` on a read-only copy and a fixed
+  `--now`; reproduce manifest dry run with `rb_service.compare --candidates`.
+- Check that no secrets/keys/production credentials were committed; local
+  cosign keys were generated only in temporary test directories.
