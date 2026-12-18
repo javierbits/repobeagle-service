@@ -268,23 +268,40 @@ class Migration(unittest.TestCase):
             "proxy": "http://egress:3128",
             "args": ["--consumer", "--action", "load"],
             "profile": "balanced",
+            "platform": "linux/arm64",
         }
-        with patch(
-            "subprocess.run",
-            side_effect=[
-                subprocess.CompletedProcess([], 0, b"true"),
-                subprocess.CompletedProcess([], 3, b"{}"),
-            ],
-        ) as run:
+        with (
+            patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, b"linux/arm64"),
+                    subprocess.CompletedProcess([], 0, b"true"),
+                ],
+            ) as run,
+            patch(
+                "rb_service.isolation.bounded_run",
+                return_value=(3, b"{}"),
+            ) as bounded,
+        ):
             isolated(REPO, A, spec, 60)
-            cmd = run.call_args.args[0]
+            cmd = bounded.call_args.args[0]
             self.assertIn("--read-only", cmd)
             self.assertNotIn("-v", cmd)
             self.assertIn("--pull=never", cmd)
+            self.assertIn("--label", cmd)
+            self.assertTrue(any("repobeagle.job=" in x for x in cmd))
+            self.assertIn("--ulimit", cmd)
+            self.assertEqual(run.call_count, 2)
             with self.assertRaises(ValueError):
                 isolated(REPO, A, dict(spec, network="host"), 60)
             with self.assertRaises(ValueError):
                 isolated(REPO, A, dict(spec, image="latest"), 60)
+            with patch(
+                "subprocess.run",
+                return_value=subprocess.CompletedProcess([], 0, b"linux/amd64"),
+            ):
+                with self.assertRaisesRegex(ValueError, "platform"):
+                    isolated(REPO, A, spec, 60)
 
     @unittest.skipUnless(shutil.which("cosign"), "requires local cosign")
     def test_approved_signature_and_changed_head(self):
@@ -371,6 +388,7 @@ class Migration(unittest.TestCase):
         self.db.upsert_repo(REPO, A, None)
         self.db.enqueue(REPO, A)
         doc = report(3)
+        doc["version"] = "v1"
         doc["meta"].update(
             profile="balanced", ruleset="v1", tools={"osv": {"ok": False}}
         )
@@ -407,15 +425,21 @@ class Migration(unittest.TestCase):
         ) as run:
             with self.assertRaisesRegex(ValueError, "must be internal"):
                 isolated(REPO, A, spec, 60)
-            self.assertEqual(run.call_count, 1)
-        with patch(
-            "subprocess.run",
-            side_effect=[
-                subprocess.CompletedProcess([], 0, b"true"),
-                subprocess.TimeoutExpired(["docker"], 2),
-                subprocess.CompletedProcess([], 0),
-            ],
-        ) as run:
+            self.assertEqual(run.call_count, 2)
+        with (
+            patch(
+                "subprocess.run",
+                side_effect=[
+                    subprocess.CompletedProcess([], 0, b"true"),
+                    subprocess.CompletedProcess([], 0, b"true"),
+                    subprocess.CompletedProcess([], 0),
+                ],
+            ) as run,
+            patch(
+                "rb_service.isolation.bounded_run",
+                side_effect=subprocess.TimeoutExpired(["docker"], 2),
+            ),
+        ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 isolated(REPO, A, spec, 2)
             self.assertEqual(run.call_args.args[0][:2], ["docker", "kill"])

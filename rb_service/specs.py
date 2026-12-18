@@ -84,6 +84,7 @@ def v2_canonical_document(doc: dict[str, Any]) -> dict[str, Any]:
         "args": list(doc["args"]),
         "coverage": doc.get("coverage") or {},
         "intelligence": doc.get("intelligence") or {},
+        "trust": doc.get("trust") or {},
         "network_policy": network_policy
         if network_policy is not None
         else {
