@@ -1206,6 +1206,18 @@ class State:
         """Conditionally select an attempt only if it is still the current head."""
         now = utcnow()
         identity(repo)
+        if (
+            not isinstance(attempt_id, int)
+            or isinstance(attempt_id, bool)
+            or attempt_id <= 0
+        ):
+            return False
+        if (
+            not isinstance(head_generation, int)
+            or isinstance(head_generation, bool)
+            or head_generation < 0
+        ):
+            return False
         if spec != self.spec:
             return False
         with self._lock:
@@ -1216,12 +1228,12 @@ class State:
                 if rep["visibility"] != "public":
                     self.conn.rollback()
                     return False
-                if int(rep["head_generation"] or 0) != int(head_generation):
+                if int(rep["head_generation"] or 0) != head_generation:
                     self.conn.rollback()
                     return False
                 scan = self.conn.execute(
                     "SELECT * FROM scans WHERE id=? AND repo=?",
-                    (int(attempt_id), repo),
+                    (attempt_id, repo),
                 ).fetchone()
                 if scan is None:
                     self.conn.rollback()
@@ -1240,7 +1252,7 @@ class State:
                     "AND status='completed'",
                     (repo, scan["sha"], action),
                 ).fetchone()[0]
-                if latest_attempt != int(attempt_id):
+                if latest_attempt != attempt_id:
                     self.conn.rollback()
                     return False
                 if scan["outcome"] == "ALLOW":
@@ -1266,8 +1278,8 @@ class State:
                         action,
                         policy_family,
                         spec,
-                        int(head_generation),
-                        int(attempt_id),
+                        head_generation,
+                        attempt_id,
                         release_id,
                         expiry,
                         state,
@@ -1283,9 +1295,9 @@ class State:
                         "repo": repo,
                         "action": action,
                         "policy_family": policy_family,
-                        "attempt_id": int(attempt_id),
+                        "attempt_id": attempt_id,
                         "spec": spec,
-                        "head_generation": int(head_generation),
+                        "head_generation": head_generation,
                         "release_id": release_id,
                         "state": state,
                         "observed_at": now,
