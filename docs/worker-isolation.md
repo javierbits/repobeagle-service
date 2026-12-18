@@ -18,10 +18,12 @@
   to 32 MiB + 1, and kills the process group on cap or timeout. A timeout or
   oversized output triggers `docker kill <unique-name>`; `--rm` removes the
   container. A timed-out shell cannot leave an unowned Docker process.
-- `ops/scan.sh` now uses a unique relay container name per invocation
-  (`rb-pilot-relay-<pid>-<random>`) with a cleanup trap, so concurrent jobs
-  cannot collide. The relay still cannot inspect TLS contents; full egress
-  qualification remains required before raising concurrency.
+- `rb_service.isolation.relay_for()` manages a unique relay container name per
+  scan job (`rb-pilot-relay-<pid>-<random>`) with a `--network-alias` matching
+  the spec proxy host and cleanup in `finally`. Both `ops/scan.sh` and the
+  split-role worker use the same Python path, so the worker no longer bypasses
+  relay setup/cleanup. The relay still cannot inspect TLS contents; full
+  egress qualification remains required before raising concurrency.
 - The service host's 32 GiB free-space floor and 2 GiB pilot data threshold are
   unchanged.
 

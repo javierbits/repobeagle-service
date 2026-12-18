@@ -59,9 +59,7 @@ def diff_membership(state: State, proposed: dict[str, str]) -> dict[str, Any]:
             if row["state"] == "active" and repo not in proposed
         ),
         "reinstated": sorted(
-            repo
-            for repo, row in existing.items()
-            if row["state"] != "active" and repo in proposed
+            repo for repo, row in existing.items() if row["state"] != "active" and repo in proposed
         ),
         "unchanged": sorted(set(proposed) & set(existing)),
         "proposed": len(proposed),
@@ -85,6 +83,34 @@ def import_curated(
     result["source_commit"] = source_commit
     result["digests"] = {item["name"]: item["digest"] for item in sources}
     return result
+
+
+def import_if_changed(
+    state: State,
+    folder: str | Path,
+    *,
+    source_commit: str,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Import curated lists only when the approved commit or digests changed."""
+    if not source_commit or len(source_commit) < 7:
+        raise ValueError("an approved source commit is required")
+    sources, proposed = parse_lists(folder)
+    with state._lock:
+        rows = state.conn.execute(
+            "SELECT name, source_commit, digest FROM curated_sources WHERE active=1"
+        ).fetchall()
+    existing = {row[0]: (row[1], row[2]) for row in rows}
+    if len(existing) == len(sources) and all(
+        existing.get(item["name"]) == (source_commit, item["digest"]) for item in sources
+    ):
+        return {
+            "skipped": "unchanged",
+            "source_commit": source_commit,
+            "digests": {item["name"]: item["digest"] for item in sources},
+            "active": len(proposed),
+        }
+    return import_curated(state, folder, source_commit=source_commit, now=now)
 
 
 def _resolve(repo: str) -> str:
@@ -154,9 +180,7 @@ def reconcile_curated(
             )
             counts["observed"] += 1
             counts["transitioned"] += int(bool(result.get("transitioned")))
-        next_due = (now_dt + timedelta(seconds=interval_seconds)).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        next_due = (now_dt + timedelta(seconds=interval_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
         state.mark_curated_checked(repo, next_due, now=now)
         next_time[host] = time.monotonic() + max(0.0, delay)
     return counts
@@ -184,9 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "import":
             out = import_curated(state, args.folder, source_commit=args.commit)
         else:
-            out = reconcile_curated(
-                state, limit=args.limit, interval_seconds=args.interval
-            )
+            out = reconcile_curated(state, limit=args.limit, interval_seconds=args.interval)
     finally:
         state.close()
     print(json.dumps(out, sort_keys=True, indent=2))

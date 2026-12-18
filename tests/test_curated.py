@@ -52,12 +52,11 @@ class CuratedTests(unittest.TestCase):
             repos=["owner/a", "owner/b"],
             hf=["hf:owner/model"],
         )
-        first = curated.import_curated(
-            self.state, self.folder, source_commit="abc1234", now=NOW
+        first = curated.import_curated(self.state, self.folder, source_commit="abc1234", now=NOW)
+        self.assertEqual(
+            sorted(first["added"]),
+            sorted(["owner@github.com/a", "owner@github.com/b", "owner/model"]),
         )
-        self.assertEqual(sorted(first["added"]), sorted([
-            "owner@github.com/a", "owner@github.com/b", "owner/model"
-        ]))
         self.assertEqual(first["removed"], [])
         members = {r["repo"]: r for r in self.state.curated_members()}
         self.assertEqual(members["owner/model"]["state"], "active")
@@ -70,14 +69,10 @@ class CuratedTests(unittest.TestCase):
             repos=["owner/new", "owner/a"],
             hf=["hf:owner/model"],
         )
-        diff = curated.diff_membership(
-            self.state, curated.parse_lists(self.folder)[1]
-        )
+        diff = curated.diff_membership(self.state, curated.parse_lists(self.folder)[1])
         self.assertEqual(diff["added"], ["owner@github.com/new"])
         self.assertEqual(diff["removed"], ["owner@github.com/b"])
-        second = curated.import_curated(
-            self.state, self.folder, source_commit="def5678", now=NOW
-        )
+        second = curated.import_curated(self.state, self.folder, source_commit="def5678", now=NOW)
         self.assertEqual(second["added"], ["owner@github.com/new"])
         self.assertEqual(second["removed"], ["owner@github.com/b"])
         members = {r["repo"]: r for r in self.state.curated_members()}
@@ -94,13 +89,29 @@ class CuratedTests(unittest.TestCase):
             repos=["owner/new", "owner/a", "owner/b"],
             hf=["hf:owner/model"],
         )
-        third = curated.import_curated(
-            self.state, self.folder, source_commit="9999999", now=NOW
-        )
+        third = curated.import_curated(self.state, self.folder, source_commit="9999999", now=NOW)
         self.assertEqual(third["reinstated"], ["owner@github.com/b"])
         members = {r["repo"]: r for r in self.state.curated_members()}
         self.assertEqual(members["owner@github.com/b"]["state"], "active")
         self.assertIsNone(members["owner@github.com/b"]["removed_at"])
+
+    def test_import_if_changed_skips_same_commit_and_digests(self):
+        write_lists(self.folder, repos=["owner/a"], hf=["hf:owner/model"])
+        first = curated.import_if_changed(self.state, self.folder, source_commit="abc1234", now=NOW)
+        self.assertEqual(first["added"], ["owner/model", "owner@github.com/a"])
+        second = curated.import_if_changed(
+            self.state, self.folder, source_commit="abc1234", now=LATER
+        )
+        self.assertEqual(second["skipped"], "unchanged")
+        write_lists(
+            self.folder,
+            repos=["owner/a", "owner/b"],
+            hf=["hf:owner/model"],
+        )
+        third = curated.import_if_changed(
+            self.state, self.folder, source_commit="abc1234", now=LATER
+        )
+        self.assertEqual(third["added"], ["owner@github.com/b"])
 
     def test_reconcile_observes_without_enqueueing_and_round_robins(self):
         write_lists(

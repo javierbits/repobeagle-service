@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import stat
@@ -30,7 +31,9 @@ B = "b" * 40
 TS = "2026-12-17T10:00:00Z"
 
 
-def consumer_report(code=0, action="download", sha=A, *, version="v1", tools=None, missing=None, verdict="GREEN"):
+def consumer_report(
+    code=0, action="download", sha=A, *, version="v1", tools=None, missing=None, verdict="GREEN"
+):
     subject = "git-sha1:" + sha
     decision = {
         "schema": "decision",
@@ -99,7 +102,9 @@ class ToolStateTests(unittest.TestCase):
             }
         }
         self.assertEqual(tool_gaps(meta), ["b"])
-        self.assertEqual(tool_states(meta), {"a": "successful", "b": "unavailable", "c": "not_applicable"})
+        self.assertEqual(
+            tool_states(meta), {"a": "successful", "b": "unavailable", "c": "not_applicable"}
+        )
         self.assertEqual(tool_gaps({}), ["tool inventory"])
 
     def test_coverage_separates_completeness_risk_and_outcome(self):
@@ -173,18 +178,10 @@ class ToolStateTests(unittest.TestCase):
             classify_failure(ScanError("inconsistent consumer decision")),
             ("validation", False),
         )
-        self.assertEqual(
-            classify_failure(ScanError("oversized report")), ("containment", False)
-        )
-        self.assertEqual(
-            classify_failure(ScanError("scan timed out after 5s")), ("timeout", True)
-        )
-        self.assertEqual(
-            classify_failure(subprocess.TimeoutExpired(["x"], 1)), ("timeout", True)
-        )
-        self.assertEqual(
-            classify_failure(OSError("network")), ("infrastructure", True)
-        )
+        self.assertEqual(classify_failure(ScanError("oversized report")), ("containment", False))
+        self.assertEqual(classify_failure(ScanError("scan timed out after 5s")), ("timeout", True))
+        self.assertEqual(classify_failure(subprocess.TimeoutExpired(["x"], 1)), ("timeout", True))
+        self.assertEqual(classify_failure(OSError("network")), ("infrastructure", True))
 
 
 class ScanRunTests(unittest.TestCase):
@@ -221,27 +218,47 @@ class ScanRunTests(unittest.TestCase):
             "tool_versions": {"semgrep": "1.2.3"},
         }
         doc = consumer_report(
-            3, version="v1",
+            3,
+            version="v1",
             tools={"semgrep": {"ok": True, "version": "1.2.3"}, "osv": {"ok": False}},
         )
         raw = json.dumps(doc).encode()
-        with mock.patch("rb_service.isolation.isolated", return_value=(3, raw)):
-            res = run_scan(
-                REPO, A, out_dir=self.root / "out", spec=spec, extra_args=[]
-            )
+        with (
+            mock.patch("rb_service.isolation.isolated", return_value=(3, raw)),
+            mock.patch(
+                "rb_service.isolation.relay_for",
+                lambda spec: contextlib.nullcontext(),
+            ),
+        ):
+            res = run_scan(REPO, A, out_dir=self.root / "out", spec=spec, extra_args=[])
             self.assertEqual(res["meta"]["outcome"], "INSUFFICIENT")
             self.assertEqual(res["exit_code"], 3)
         # Wrong scanner version is refused.
         bad = consumer_report(
-            3, version="other",
+            3,
+            version="other",
             tools={"semgrep": {"ok": True, "version": "1.2.3"}},
         )
-        with mock.patch("rb_service.isolation.isolated", return_value=(3, json.dumps(bad).encode())):
+        with (
+            mock.patch("rb_service.isolation.isolated", return_value=(3, json.dumps(bad).encode())),
+            mock.patch(
+                "rb_service.isolation.relay_for",
+                lambda spec: contextlib.nullcontext(),
+            ),
+        ):
             with self.assertRaisesRegex(ScanError, "operator label"):
                 run_scan(REPO, A, out_dir=self.root / "out", spec=spec)
         # Missing tool version evidence is refused.
         missing = consumer_report(3, version="v1", tools={"semgrep": {"ok": True}})
-        with mock.patch("rb_service.isolation.isolated", return_value=(3, json.dumps(missing).encode())):
+        with (
+            mock.patch(
+                "rb_service.isolation.isolated", return_value=(3, json.dumps(missing).encode())
+            ),
+            mock.patch(
+                "rb_service.isolation.relay_for",
+                lambda spec: contextlib.nullcontext(),
+            ),
+        ):
             with self.assertRaisesRegex(ScanError, "operator label"):
                 run_scan(REPO, A, out_dir=self.root / "out", spec=spec)
 
@@ -260,12 +277,14 @@ class ScanRunTests(unittest.TestCase):
             "intelligence": {
                 "osv_snapshot": {"digest": "1" * 64, "expires_at": "2026-12-31T00:00:00Z"},
             },
-            "trust": {"source": "github-api", "observed_sha": A, "expires_at": "2026-12-31T00:00:00Z"},
+            "trust": {
+                "source": "github-api",
+                "observed_sha": A,
+                "expires_at": "2026-12-31T00:00:00Z",
+            },
         }
         base = specs.fingerprint(doc)
-        changed = specs.fingerprint(
-            {**doc, "intelligence": {"osv_snapshot": {"digest": "2" * 64}}}
-        )
+        changed = specs.fingerprint({**doc, "intelligence": {"osv_snapshot": {"digest": "2" * 64}}})
         self.assertNotEqual(base, changed)
         trust_changed = specs.fingerprint(
             {**doc, "trust": {"source": "github-api", "observed_sha": B}}
@@ -361,9 +380,7 @@ class LeaseAndQueueTests(unittest.TestCase):
         def steal(*args, **kwargs):
             # Simulate lease expiry and a second controller claiming the job.
             with self.state.conn:
-                self.state.conn.execute(
-                    "UPDATE queue SET expires='2000-01-01T00:00:00Z'"
-                )
+                self.state.conn.execute("UPDATE queue SET expires='2000-01-01T00:00:00Z'")
             stolen = other.claim(1)
             self.assertEqual(len(stolen), 1)
             return self.result()
@@ -401,9 +418,7 @@ class LeaseAndQueueTests(unittest.TestCase):
 
         # Infrastructure failure is retryable with a classified reason.
         self.state.enqueue("other/model", B)
-        with mock.patch.object(
-            poller, "run_scan", side_effect=OSError("network down")
-        ):
+        with mock.patch.object(poller, "run_scan", side_effect=OSError("network down")):
             summary2 = poller.process_queue(
                 self.state, out_dir=self.root / "out", workers=1, log=lambda _: None
             )
@@ -447,9 +462,7 @@ class LeaseAndQueueTests(unittest.TestCase):
 
 class IsolationTests(unittest.TestCase):
     def test_bounded_run_reads_cap_and_times_out(self):
-        rc, out = isolation.bounded_run(
-            [sys.executable, "-c", "print('ok')"], timeout=5
-        )
+        rc, out = isolation.bounded_run([sys.executable, "-c", "print('ok')"], timeout=5)
         self.assertEqual((rc, out), (0, b"ok\n"))
         with self.assertRaisesRegex(ValueError, "oversized"):
             isolation.bounded_run(
@@ -464,13 +477,44 @@ class IsolationTests(unittest.TestCase):
             )
         self.assertLess(time.monotonic() - started, 5.0)
 
-    def test_scan_script_syntax_and_unique_relay(self):
+    def test_scan_script_syntax_and_managed_relay(self):
         root = Path(__file__).resolve().parent.parent
         script = root / "ops" / "scan.sh"
         self.assertEqual(subprocess.run(["bash", "-n", str(script)]).returncode, 0)
         text = script.read_text()
-        self.assertIn("rb-pilot-relay-$$", text)
-        self.assertIn("trap cleanup EXIT", text)
+        self.assertIn("rb_service", text)
+        self.assertNotIn("rb-pilot-relay", text)
+        self.assertTrue(callable(isolation.relay_for))
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "args": ["--consumer", "--action", "load"],
+        }
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "image"]:
+                return subprocess.CompletedProcess(cmd, 0, b"linux/arm64")
+            if cmd[:2] == ["docker", "network"] and cmd[2] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, b"true")
+            if cmd[:2] == ["docker", "run"]:
+                return subprocess.CompletedProcess(cmd, 0, b"container-id\n", "")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, b"172.18.0.2\n", "")
+            return subprocess.CompletedProcess(cmd, 0, b"", "")
+
+        with mock.patch("subprocess.run", side_effect=fake_run):
+            relay = isolation.start_relay(spec)
+            isolation.stop_relay(relay)
+        self.assertTrue(relay["name"].startswith("rb-pilot-relay-"))
+        self.assertIn("--network-alias", calls[2])
+        self.assertIn("rb-pilot-relay", calls[2])
+        self.assertTrue(any(cmd[:2] == ["docker", "stop"] for cmd in calls))
+        self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
 
 
 if __name__ == "__main__":
