@@ -710,6 +710,7 @@ class DeployTests(unittest.TestCase):
         self.assertNotEqual(stop_failed.returncode, 0)
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
         self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
+        self.assertIn("recovery incomplete", stop_failed.stderr)
         fail_stop.unlink()
         upgraded = subprocess.run(
             [
@@ -834,6 +835,193 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
         log = systemctl_log.read_text()
         self.assertIn("disable --now repobeagle-pilot.timer", log)
+
+    def test_upgrade_modes_compensation_quiescence_and_release_root(self):
+        import shutil
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "upgrade-modes"
+        checkout = work / "checkout"
+        shutil.copytree(repo / "rb_service", checkout / "rb_service")
+        shutil.copytree(repo / "ops", checkout / "ops")
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test Operator"], cwd=checkout, check=True)
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture release"], cwd=checkout, check=True)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        data.mkdir(parents=True)
+        backups = work / "backups"
+        backups.mkdir()
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        systemctl_log = work / "systemctl.log"
+        fail_enable = work / "fail-enable"
+        bad_active = work / "bad-active"
+        systemctl = fakebin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {systemctl_log}\n'
+            'if [ "$1" = --user ]; then shift; fi\n'
+            "cmd=$1; unit=$2\n"
+            f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
+            'case "$cmd" in\n'
+            "  is-active)\n"
+            f'    if [ -f {bad_active} ]; then case "$unit" in *.service) cat {bad_active}; exit 0;; esac; fi\n'
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
+            "    ;;\n"
+            "  is-enabled)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        systemctl.chmod(0o755)
+        db = data / "state.sqlite3"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """CREATE TABLE repos(repo,last_seen_sha,last_modified,first_seen,updated_at);
+            CREATE TABLE scans(id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,counts_json,complete,tools_ok,report_path,scanned_sha);
+            CREATE TABLE queue(repo,sha,enqueued_at,attempts,available_at);"""
+        )
+        conn.execute("INSERT INTO queue VALUES(?,?,?,0,NULL)", (REPO, A, NOW))
+        conn.commit()
+        conn.close()
+        (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        env["RB_BACKUP_SIGNING_KEY"] = "upgrade-test-key"
+        script = checkout / "ops" / "upgrade.sh"
+        external = work / "external-releases"
+        external.mkdir()
+        sentinel = external / ".r1.tmp"
+        sentinel.write_text("keep")
+        os.symlink(external, data / "releases")
+        symlink_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r1",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(symlink_failed.returncode, 0)
+        self.assertIn("releases root must not be a symlink", symlink_failed.stderr)
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertFalse((external / "r1").exists())
+        os.unlink(data / "releases")
+        previous = data / "releases" / "r1"
+        deploy.stage_release(checkout, previous, commit=commit, allow_unverified=True)
+        deploy.switch_release(data, "r1")
+        upgraded = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr + upgraded.stdout)
+        self.assertTrue((data / "modes.json").is_file())
+        # A failed rollback restores the modes file created by the upgrade.
+        fail_enable.write_text("1")
+        failed_rollback = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed_rollback.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        self.assertTrue((data / "modes.json").is_file())
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        fail_enable.unlink()
+        rolled = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rolled.returncode, 0, rolled.stderr + rolled.stdout)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertFalse((data / "modes.json").exists())
+        # A later failed rollback skips compensation when quiescence is not
+        # positively confirmed.
+        upgraded3 = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r3",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upgraded3.returncode, 0, upgraded3.stderr + upgraded3.stdout)
+        self.assertTrue((data / "modes.json").is_file())
+        fail_enable.write_text("1")
+        bad_active.write_text("activating")
+        log_before = systemctl_log.read_text()
+        unconfirmed = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(unconfirmed.returncode, 0)
+        self.assertIn("could not confirm writer quiescence", unconfirmed.stderr)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertFalse((data / "modes.json").exists())
+        new_log = systemctl_log.read_text()[len(log_before) :]
+        self.assertNotIn("start repobeagle-pilot.timer", new_log)
 
     def test_install_units_transaction_and_symlink_validation(self):
         ops = self.src / "ops"
@@ -1194,6 +1382,53 @@ class BackupRestoreGcCostTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "invalid database inventory"):
                 restore_mod.verify_inventory(broken)
+            # A database file present in files must be declared in databases.
+            undeclared = self.root / "undeclared-db"
+            shutil.copytree(backup_dir, undeclared)
+            archive = undeclared / "vault" / "archive.sqlite3"
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            archive.write_bytes(b"archive-bytes")
+            doc = json.loads((undeclared / "inventory.json").read_bytes())
+            doc["files"].append(
+                {
+                    "path": "vault/archive.sqlite3",
+                    "size": len(b"archive-bytes"),
+                    "sha256": hashlib.sha256(b"archive-bytes").hexdigest(),
+                }
+            )
+            raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            (undeclared / "inventory.json").write_bytes(raw)
+            (undeclared / "inventory.sig").write_text(
+                hmac.new(b"test-key", raw, hashlib.sha256).hexdigest() + "\n"
+            )
+            with self.assertRaisesRegex(
+                ValueError, "database file missing from database inventory"
+            ):
+                restore_mod.verify_inventory(undeclared)
+            with self.assertRaisesRegex(
+                ValueError, "database file missing from database inventory"
+            ):
+                restore_mod.restore_runtime_data(
+                    undeclared,
+                    target,
+                    restore_modes=False,
+                    expected_inventory_digest=hashlib.sha256(raw).hexdigest(),
+                )
+            # A pre-existing WAL with no base database survives compensation.
+            side_target = self.root / "txn-sidecar"
+            side_target.mkdir()
+            (side_target / "state.sqlite3-wal").write_bytes(b"prior-wal")
+            side_restore = restore_mod.restore_runtime_data(
+                backup_dir,
+                side_target,
+                restore_modes=False,
+                keep_rollback=True,
+            )
+            self.assertTrue((side_target / "state.sqlite3").is_file())
+            restore_mod.restore_previous(side_restore["rollback_dir"], side_target)
+            self.assertFalse((side_target / "state.sqlite3").exists())
+            self.assertEqual((side_target / "state.sqlite3-wal").read_bytes(), b"prior-wal")
+            restore_mod.discard_rollback(side_restore["rollback_dir"])
 
     def test_gc_dry_run_backup_gate_grace_and_holds(self):
         old = self.site / "evidence" / "old.json"

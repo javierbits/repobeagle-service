@@ -74,10 +74,20 @@ def _verify_inventory_bytes(
     databases = inventory.get("databases")
     if not isinstance(databases, dict):
         raise ValueError("missing database inventory")
+    recognized_databases = {
+        "state.sqlite3",
+        "vault/archive.sqlite3",
+        "vault/publisher.sqlite3",
+        "observer/observations.sqlite3",
+    }
+    declared_files = set()
     for name, meta in databases.items():
         rel = "observer/observations.sqlite3" if name == "observer" else name
+        if rel not in recognized_databases:
+            raise ValueError("unknown declared database: " + str(name))
         if rel not in expected_files:
             raise ValueError("missing required database: " + str(name))
+        declared_files.add(rel)
         if (
             not isinstance(meta, dict)
             or meta.get("integrity") != "ok"
@@ -94,6 +104,9 @@ def _verify_inventory_bytes(
                 or count < 0
             ):
                 raise ValueError("invalid database table count inventory")
+    undeclared = sorted(recognized_databases & set(expected_files) - declared_files)
+    if undeclared:
+        raise ValueError("database file missing from database inventory: " + undeclared[0])
     return inventory, data
 
 
@@ -222,9 +235,13 @@ def restore_previous(rollback_dir: str | Path, data_dir: str | Path) -> dict:
             candidates = (rel, rel + "-wal", rel + "-shm") if rel.endswith(".sqlite3") else (rel,)
             if rel in absent_set:
                 for candidate in candidates:
-                    path = data_dir / candidate
-                    if path.is_file():
-                        path.unlink()
+                    if candidate not in file_set:
+                        path = data_dir / candidate
+                        if path.is_file():
+                            path.unlink()
+                for candidate in candidates:
+                    if candidate in file_set:
+                        _atomic_copy(stage / candidate, data_dir / candidate)
                 continue
             if rel.endswith(".sqlite3"):
                 for suffix in ("-wal", "-shm"):
@@ -306,7 +323,7 @@ def restore_runtime_data(
                 if not isinstance((databases.get(rel) or {}).get("tables"), dict):
                     raise ValueError("missing table inventory for database: " + rel)
                 targets.append(rel)
-    if restore_modes and (backup_dir / "modes.json").is_file():
+    if restore_modes:
         targets.append("modes.json")
     if not targets:
         return {
@@ -321,7 +338,12 @@ def restore_runtime_data(
     try:
         os.chmod(stage, 0o700)
         os.chmod(rollback, 0o700)
+        deletion_targets = {
+            rel for rel in targets if rel == "modes.json" and not (backup_dir / rel).is_file()
+        }
         for rel in targets:
+            if rel in deletion_targets:
+                continue
             staged = stage / rel
             staged.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(backup_dir / rel, staged)
@@ -361,6 +383,10 @@ def restore_runtime_data(
         try:
             for rel in targets:
                 target = data_dir / rel
+                if rel in deletion_targets:
+                    if target.exists() or target.is_symlink():
+                        target.unlink()
+                    continue
                 for suffix in ("-wal", "-shm"):
                     sidecar = Path(str(target) + suffix)
                     if sidecar.exists():

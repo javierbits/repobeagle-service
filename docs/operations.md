@@ -52,9 +52,10 @@ bash ops/upgrade.sh rollback --release-id "$PREVIOUS_RELEASE_ID"
 
 `ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
 SHA-256 file manifest (`rb_service.deploy`), verifies it, refuses a spec
-mismatch between release and data directory, refuses unknown/missing files or
-a non-symlink legacy `app` directory, stops timers including the legacy pilot
-timer, takes the exclusive writer lock, runs a required signed backup, migrates
+mismatch between release and data directory, refuses unknown/missing files,
+symlinked or escaping release roots before staging/removal, or a non-symlink
+legacy `app` directory, stops timers including the legacy pilot timer, takes
+the exclusive writer lock, runs a required signed backup, migrates
 SQLite with the new release code, records a private deployment record under
 `upgrades/<id>.json` (previous release, backup path, inventory digest, schema
 before/after and modes presence), installs transactionally rendered unit files
@@ -63,7 +64,9 @@ for the selected data directory, copies missing curated lists and writes
 and restarts the safe timers. Automatic curated import uses the separate
 bootstrap integration (#48). Timer startup failures are visible; failures
 before or after the switch attempt compensating restoration of units, data,
-release pointer and previously active timers. If compensation cannot complete,
+release pointer and previously active timers. Compensation first requires
+positively confirmed service inactivity and the exclusive writer lock, and
+timer restoration failures propagate. If compensation cannot complete,
 writers remain stopped. The prior release directory and pre-migration SQLite
 backup stay for rollback. Do not copy modules in place over a running service.
 
@@ -71,9 +74,10 @@ Rollback requires the recorded previous release and verifies the target release,
 its rendered units, and the exact recorded backup inventory digest before
 stopping writers. When the schema changed (or `--restore-backup` is passed), it
 transactionally restores the verified SQLite databases and removes WAL/SHM
-sidecars; it restores `modes.json` from the backup, installs that release's
-rendered units with a rollback copy, then switches the release and starts
-timers with errors surfaced. Failed restoration or switching compensates from
+sidecars; it restores `modes.json` from the backup (or removes it within the
+same compensatable transaction when the backup predates it), installs that
+release's rendered units with a rollback copy, then switches the release and
+starts timers with errors surfaced. Failed restoration or switching compensates from
 the saved rollback directory and unit backup, or keeps writers stopped.
 Immutable raw/site/vault objects are preserved for audit. If no upgrade record
 exists, rollback refuses rather than guessing schema compatibility; restore

@@ -48,6 +48,7 @@ modes_before=0
 timer_state_file=""
 units_backup_file=""
 staging=""
+release_root=""
 
 has_systemctl() {
   command -v systemctl >/dev/null 2>&1
@@ -79,7 +80,7 @@ restore_previous_timers() {
       if [[ "$active" == "active" ]]; then
         systemctl --user start "$unit" >/dev/null 2>&1 || rc=1
       else
-        systemctl --user stop "$unit" >/dev/null 2>&1 || true
+        systemctl --user stop "$unit" >/dev/null 2>&1 || rc=1
       fi
     done < "$timer_state_file"
   fi
@@ -90,26 +91,53 @@ restore_previous_timers() {
 }
 
 quiesce_for_compensation() {
-  local active
+  local unit status
   if has_systemctl; then
     if ! systemctl --user stop "${timer_units[@]}" "${service_units[@]}"; then
       return 1
     fi
-    for _ in $(seq 1 30); do
-      active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
-      if ! printf '%s\n' "$active" | grep -qx 'active'; then
-        break
+    for unit in "${service_units[@]}"; do
+      status=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+      if [[ "$status" != "inactive" ]]; then
+        return 1
       fi
-      sleep 1
     done
-    active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
-    if printf '%s\n' "$active" | grep -qx 'active'; then
-      return 1
-    fi
   fi
   if ! flock -n 9; then
     return 1
   fi
+  return 0
+}
+
+resolve_release_root() {
+  local mode=${1:-} data_real releases releases_real
+  data_real=$(cd "$data_dir" && pwd -P) || return 1
+  releases="$data_dir/releases"
+  if [[ -L "$releases" ]]; then
+    echo "releases root must not be a symlink" >&2
+    return 1
+  fi
+  if [[ -e "$releases" && ! -d "$releases" ]]; then
+    echo "releases root is not a directory" >&2
+    return 1
+  fi
+  if [[ ! -d "$releases" ]]; then
+    if [[ "$mode" != "create" ]]; then
+      echo "releases root missing" >&2
+      return 1
+    fi
+    mkdir -p "$releases"
+    if [[ -L "$releases" || ! -d "$releases" ]]; then
+      echo "releases root is not a managed directory" >&2
+      return 1
+    fi
+  fi
+  releases_real=$(cd "$releases" && pwd -P) || return 1
+  if [[ "$releases_real" != "$data_real/releases" ]]; then
+    echo "releases root escapes data directory" >&2
+    return 1
+  fi
+  release_root=$releases_real
   return 0
 }
 
@@ -172,8 +200,8 @@ restore_runtime_from_backup() {
 cleanup() {
   rc=$?
   trap - EXIT
-  if [[ -n "$staging" && -d "$staging" ]]; then
-    rm -rf "$staging"
+  if [[ -n "$staging" && -n "$release_root" && "$staging" == "$release_root"/.* && -d "$staging" ]]; then
+    rm -rf -- "$staging"
   fi
   if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
     if [[ $switched -eq 1 ]]; then
@@ -185,13 +213,13 @@ cleanup() {
           if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
             python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
           fi
-          if [[ -n "$rollback_previous_release" && -d "$data_dir/releases/$rollback_previous_release" ]]; then
+          if [[ -n "$release_root" && -n "$rollback_previous_release" && -d "$release_root/$rollback_previous_release" ]]; then
             python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
           else
             safe_to_restart=0
           fi
         else
-          if [[ -z "$previous_release" || ! -d "$data_dir/releases/$previous_release" ]]; then
+          if [[ -z "$release_root" || -z "$previous_release" || ! -d "$release_root/$previous_release" ]]; then
             safe_to_restart=0
           else
             if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
@@ -276,14 +304,22 @@ case "$cmd" in
     fi
     release_id=${release_id:-$(date -u +%Y%m%dT%H%M%SZ)}
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
-    mkdir -p "$data_dir/releases"
-    [[ ! -e "$data_dir/releases/$release_id" ]] || { echo "release already exists: $release_id" >&2; exit 1; }
-    staging="$data_dir/releases/.$release_id.tmp"
-    rm -rf "$staging"
+    resolve_release_root create || exit 1
+    [[ ! -e "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
+      echo "release already exists: $release_id" >&2
+      exit 1
+    }
+    staging="$release_root/.$release_id.tmp"
+    [[ "$staging" == "$release_root"/.* ]] || { echo "unsafe staging path" >&2; exit 1; }
+    rm -rf -- "$staging"
     python3 -m rb_service.deploy stage "$repo_root" "$staging" --commit "$commit"
-    mv "$staging" "$data_dir/releases/$release_id"
+    [[ ! -e "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
+      echo "release already exists: $release_id" >&2
+      exit 1
+    }
+    mv "$staging" "$release_root/$release_id"
     staging=""
-    release="$data_dir/releases/$release_id"
+    release="$release_root/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
     python3 -m rb_service.deploy render-units "$release/ops" "$data_dir" >/dev/null
@@ -372,12 +408,16 @@ PY
     [[ -n "$release_id" ]] || { echo "rollback requires --release-id" >&2; exit 2; }
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     [[ -d "$data_dir" ]] || { echo "data directory missing" >&2; exit 2; }
-    [[ -d "$data_dir/releases/$release_id" ]] || { echo "unknown release: $release_id" >&2; exit 1; }
+    resolve_release_root || exit 1
+    [[ -d "$release_root/$release_id" && ! -L "$release_root/$release_id" ]] || {
+      echo "unknown release: $release_id" >&2
+      exit 1
+    }
     [[ -n "${RB_BACKUP_SIGNING_KEY:-}" ]] || {
       echo "rollback requires RB_BACKUP_SIGNING_KEY to verify the backup" >&2
       exit 1
     }
-    target_release="$data_dir/releases/$release_id"
+    target_release="$release_root/$release_id"
     python3 -m rb_service.deploy verify "$target_release" >/dev/null
     python3 -m rb_service.deploy check-spec "$target_release" "$data_dir/spec.json"
     python3 -m rb_service.deploy render-units "$target_release/ops" "$data_dir" >/dev/null
