@@ -11,7 +11,7 @@ if ! docker network inspect rb-restricted-pilot >/dev/null 2>&1; then
     docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
         --label repobeagle.private=pilot rb-restricted-pilot
 fi
-mkdir -p "$units" "$d/tools" "$d/app/ops" "$d/app/rb_service" "$d/raw"
+mkdir -p "$units" "$d/tools" "$d/app/ops" "$d/app/rb_service/providers" "$d/raw"
 exec 9>"$d/writer.lock"
 flock -n 9
 if [[ -f "$d/spec.json" ]]; then cmp ops/spec.json "$d/spec.json"; fi
@@ -25,6 +25,7 @@ install -m600 ops/spec.json "$d/"
      chmod 600 "$d/curated.commit"
  fi
  install -m600 rb_service/*.py "$d/app/rb_service/"
+install -m600 rb_service/providers/*.py "$d/app/rb_service/providers/"
 install -m600 ops/relay.py ops/scan.sh "$d/app/ops/"
 install -m600 ops/repobeagle-local.service ops/repobeagle-pilot.{service,timer} "$units/"
 systemctl --user daemon-reload

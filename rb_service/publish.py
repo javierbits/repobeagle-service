@@ -158,17 +158,40 @@ class Publisher:
         self.db.commit()
 
     def _ensure_prefixes(self):
-        rows = self.db.execute("SELECT repo FROM catalog").fetchall()
         with self.db:
-            for row in rows:
-                self._prefix_locked(row["repo"])
+            missing = self.db.execute(
+                "SELECT c.repo FROM catalog c LEFT JOIN prefixes p "
+                "ON p.repo=c.repo AND p.prefix=lower(substr(c.repo,1,2)) "
+                "WHERE p.repo IS NULL"
+            ).fetchall()
+            for row in missing:
+                repo = row["repo"]
+                inserted = self.db.execute(
+                    "INSERT OR IGNORE INTO prefixes(prefix,repo) VALUES(?,?)",
+                    (repo_prefix(repo), repo),
+                )
+                if inserted.rowcount:
+                    self.db.execute(
+                        "UPDATE catalog SET dirty=1 WHERE repo=?", (repo,)
+                    )
+            updates = []
+            for row in self.db.execute("SELECT repo,provider,host FROM catalog").fetchall():
+                ref = RepoRef.from_key(row["repo"])
+                if row["provider"] != ref.provider or row["host"] != ref.host:
+                    updates.append((ref.provider, ref.host, row["repo"]))
+            if updates:
+                self.db.executemany(
+                    "UPDATE catalog SET provider=?,host=? WHERE repo=?", updates
+                )
 
     def _prefix_locked(self, repo: str):
         ref = RepoRef.from_key(repo)
-        self.db.execute(
+        inserted = self.db.execute(
             "INSERT OR IGNORE INTO prefixes(prefix,repo) VALUES(?,?)",
             (repo_prefix(repo), repo),
         )
+        if inserted.rowcount:
+            self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
         self.db.execute(
             "UPDATE catalog SET provider=?,host=? WHERE repo=? AND "
             "(provider IS NULL OR host IS NULL OR provider!=? OR host!=?)",
@@ -286,6 +309,9 @@ class Publisher:
         rh, bh, ph = digest(raw), digest(sig), digest(stored)
         store(self.out / path, stored)
         store(self.out / (path[:-5] + ".sigstore.json"), sig)
+        existing_evidence = self.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (rh,)
+        ).fetchone()
         self.db.execute(
             "INSERT INTO catalog(repo,bucket,alias) VALUES(?,?,?) ON CONFLICT(repo) DO NOTHING",
             (repo, digest(repo.encode())[:2], alias),
@@ -322,6 +348,8 @@ class Publisher:
             ),
         )
         if cur.rowcount:
+            if existing_evidence is not None:
+                self.db.execute("DELETE FROM chunks WHERE repo=?", (repo,))
             self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
             self._write_assessment(
                 repo=repo,
@@ -751,7 +779,6 @@ class Publisher:
         repo = row["repo"]
         ref = RepoRef.from_key(repo)
         selected = self._evidence_row(row["chosen"])
-        as_of = self._as_of(now)
         as_of_epoch = float(now) if now is not None else time.time()
         withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
         withdrawn_reason = (
@@ -1035,22 +1062,41 @@ class Publisher:
             if incremental
             else self._empty_counts()
         )
-        for prefix in sorted(prefixes):
+        if incremental:
+            prefixes_to_rebuild = sorted(prefixes)
+        else:
+            prefixes_to_rebuild = sorted(
+                {row[0] for row in self.db.execute("SELECT DISTINCT prefix FROM prefixes")}
+            )
+            prefix_map = {}
+            shards = {}
+        position = 0
+        while position < len(prefixes_to_rebuild):
+            prefix = prefixes_to_rebuild[position]
             old_paths = list(prefix_map.get(prefix) or [])
             old_entries: list[dict[str, Any]] = []
             if incremental:
+                failed = False
                 for old in old_paths:
                     try:
                         old_doc = json.loads((self.out / old).read_bytes())
                         if not isinstance(old_doc, list):
-                            incremental = False
+                            failed = True
                             break
                         old_entries.extend(old_doc)
                     except (OSError, ValueError):
-                        incremental = False
+                        failed = True
                         break
-                if not incremental:
-                    break
+                if failed:
+                    incremental = False
+                    prefixes_to_rebuild = sorted(
+                        {row[0] for row in self.db.execute("SELECT DISTINCT prefix FROM prefixes")}
+                    )
+                    prefix_map = {}
+                    shards = {}
+                    counts = self._empty_counts()
+                    position = 0
+                    continue
                 self._adjust_counts(counts, old_entries, -1)
             for old in old_paths:
                 shards.pop(old, None)
@@ -1078,6 +1124,7 @@ class Publisher:
                 prefix_map.pop(prefix, None)
             if incremental:
                 self._adjust_counts(counts, entries, 1)
+            position += 1
         if not incremental:
             counts = self._search_counts(now=now)
         doc = {
@@ -1106,42 +1153,35 @@ class Publisher:
                 "SELECT count(*) FROM catalog WHERE head IS NULL AND unavailable=0 AND withdrawn=0"
             ).fetchone()[0]
         )
-        chosen = int(
-            self.db.execute(
-                "SELECT count(*) FROM catalog c JOIN evidence e ON e.id=c.chosen "
-                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0"
-            ).fetchone()[0]
-        )
         providers = {
             r["provider"] or "unknown": int(r["n"])
             for r in self.db.execute(
                 "SELECT provider,count(*) AS n FROM catalog GROUP BY provider"
             )
         }
-        risks = {
-            r["risk"] or "unknown": int(r["n"])
-            for r in self.db.execute(
-                "SELECT e.risk,count(*) AS n FROM catalog c JOIN evidence e ON e.id=c.chosen "
-                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 GROUP BY e.risk"
-            )
-        }
-        outcomes = {
-            r["outcome"] or "advisory": int(r["n"])
-            for r in self.db.execute(
-                "SELECT e.outcome,count(*) AS n FROM catalog c JOIN evidence e ON e.id=c.chosen "
-                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 GROUP BY e.outcome"
-            )
-        }
-        partial = int(
-            self.db.execute(
-                "SELECT count(*) FROM catalog c JOIN evidence e ON e.id=c.chosen "
-                "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0 AND e.complete=0"
-            ).fetchone()[0]
-        )
+        eval_epoch = float(now) if now is not None else time.time()
+        verified_rows = self.db.execute(
+            "SELECT e.risk,e.outcome,e.complete,e.expiry FROM catalog c "
+            "JOIN evidence e ON e.id=c.chosen "
+            "WHERE e.sha=c.head AND c.unavailable=0 AND c.withdrawn=0"
+        ).fetchall()
+        verified = partial = 0
+        risks: dict[str, int] = {}
+        outcomes: dict[str, int] = {}
+        for row in verified_rows:
+            if _expiry_expired(row["expiry"], eval_epoch):
+                continue
+            verified += 1
+            if not row["complete"]:
+                partial += 1
+            risk = row["risk"] or "unknown"
+            risks[risk] = risks.get(risk, 0) + 1
+            outcome = row["outcome"] or "advisory"
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
         return {
             "repos": total,
-            "verified_current": chosen,
-            "pending": max(0, total - unavailable - withdrawn - never - chosen),
+            "verified_current": verified,
+            "pending": max(0, total - unavailable - withdrawn - never - verified),
             "never_resolved": never,
             "unavailable": unavailable,
             "withdrawn": withdrawn,
@@ -1206,7 +1246,7 @@ class Publisher:
                 if expired and not expiry_row["expiry_marked"]:
                     self.db.execute(
                         "UPDATE catalog SET dirty=1,expiry_marked=1,"
-                        "generation=generation+1 WHERE repo=? AND dirty=0",
+                        "generation=generation+1 WHERE repo=?",
                         (expiry_row["repo"],),
                     )
                 elif not expired and expiry_row["expiry_marked"]:
@@ -1303,7 +1343,13 @@ class Publisher:
             affected_buckets.add(row["bucket"])
             affected_prefixes.add(repo_prefix(repo))
             processed.append((repo, int(row["generation"] or 0)))
-        if processed or full or not pointer.exists():
+        if (
+            processed
+            or full
+            or not pointer.exists()
+            or not v1_pointer.exists()
+            or not (self.out / "v1/search/index.json").exists()
+        ):
             self._rebuild_legacy_search(affected_buckets, refs, full, now=now)
             search_doc = self._rebuild_search_v1(affected_prefixes, now=now)
             self._write("index.html", INDEX.encode())
@@ -1466,15 +1512,31 @@ def page(
             location = str(item.get("file") or "")
             if item.get("line"):
                 location += f":{item['line']}"
+            evidence_text = item.get("message") or item.get("meaning")
             parts.append(
                 "<article class=\"finding\">"
                 f"<h3>{esc(item.get('severity') or 'unknown')} · {esc(item.get('title') or item.get('rule') or 'finding')}</h3>"
                 f"<p>Rule {esc(item.get('rule') or item.get('id') or 'unknown')}"
+                + (
+                    f" · tool <code>{esc(item.get('tool'))}</code>"
+                    if item.get("tool")
+                    else ""
+                )
                 + (f" · location <code>{esc(location)}</code>" if location else "")
                 + "</p>"
                 + (
-                    f"<p><strong>Evidence:</strong> {esc(item.get('message'))}</p>"
-                    if item.get("message")
+                    f"<p><strong>Evidence:</strong> {esc(evidence_text)}</p>"
+                    if evidence_text
+                    else ""
+                )
+                + (
+                    f"<p><strong>Snippet:</strong> <code>{esc(item.get('snippet'))}</code></p>"
+                    if item.get("snippet")
+                    else ""
+                )
+                + (
+                    f"<p><strong>Evidence tier:</strong> {esc(item.get('evidence'))}</p>"
+                    if item.get("evidence")
                     else ""
                 )
                 + (
