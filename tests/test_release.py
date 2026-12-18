@@ -1908,6 +1908,169 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unsafe coverage metadata"):
                 disclosure.disclosure_check(json.dumps(raw).encode())
 
+    def test_stale_marker_does_not_allow_republish_after_latest_withdrawal(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-stale-marker")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        key = f"withdrawal:{REPO}:{A}"
+        saved_first = json.loads(self.state.get_meta(key))
+        saved_first["prepared_at"] = "2026-12-17T09:59:00Z"
+        saved_first["settled_at"] = "2026-12-17T10:00:00Z"
+        self.state.set_meta(key, json.dumps(saved_first, sort_keys=True))
+        fresh = self.approve_entry()
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[fresh],
+            expected_previous_digest=origin.pointer_digest(), now=NOW,
+        )
+        original_revoke = self.state.revoke_approvals
+        with mock.patch.object(
+            self.state, "revoke_approvals", side_effect=RuntimeError("crash")
+        ):
+            with self.assertRaises(RuntimeError):
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=origin.pointer_digest(),
+                    now=NOW,
+                )
+        self.state.revoke_approvals = original_revoke
+        self.state.set_meta(key, json.dumps(saved_first, sort_keys=True))
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[fresh],
+                expected_previous_digest=origin.pointer_digest(), now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "withdrawn_requires_fresh_approval")
+
+    def test_losing_cas_after_stale_read_preserves_winner_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-cas-stale-read")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_cas = self.state.compare_and_set_meta
+        interleaved = {"done": False}
+        key = f"withdrawal:{REPO}:{A}"
+
+        def interleave(k, expected, value):
+            if k == key and not interleaved["done"]:
+                interleaved["done"] = True
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="winner", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer1,
+                    now=NOW + 10,
+                )
+            return real_cas(k, expected, value)
+
+        self.state.compare_and_set_meta = interleave
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="loser", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        self.state.compare_and_set_meta = real_cas
+        self.assertEqual(ctx.exception.code, "pointer_cas_failed")
+        marker = json.loads(self.state.get_meta(key))
+        self.assertEqual(marker["reason"], "winner")
+        self.assertIn("settled_at", marker)
+
+    def test_older_withdrawal_recovery_preserves_newer_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-older-recovery")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        origin.put = real_put
+        pointer2 = origin.pointer_digest()
+        original_revoke = self.state.revoke_approvals
+        with mock.patch.object(
+            self.state, "revoke_approvals", side_effect=RuntimeError("crash")
+        ):
+            with self.assertRaises(RuntimeError):
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer2, now=NOW,
+                )
+        self.state.revoke_approvals = original_revoke
+        key = f"withdrawal:{REPO}:{A}"
+        second_manifest = json.loads(self.state.get_meta(key))["manifest_digest"]
+        first_receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(first_receipt["generation"], 2)
+        marker = json.loads(self.state.get_meta(key))
+        self.assertEqual(marker["manifest_digest"], second_manifest)
+        self.assertNotIn("settled_at", marker)
+        second_receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer2, now=NOW,
+        )
+        self.assertEqual(second_receipt["generation"], 3)
+        marker = json.loads(self.state.get_meta(key))
+        self.assertEqual(marker["manifest_digest"], second_manifest)
+        self.assertIn("settled_at", marker)
+
+    def test_malformed_safety_coverage_and_unsafe_tool_names_rejected(self):
+        for field in ("required_checks", "missing_checks"):
+            raw = raw_report()
+            raw["decision"]["outcome"] = "ALLOW"
+            raw["meta"]["outcome"] = "ALLOW"
+            raw["meta"]["safety"] = {
+                "decisions": {
+                    "load": {
+                        "action": "load",
+                        "outcome": "ALLOW",
+                        field: None,
+                    }
+                }
+            }
+            with self.assertRaisesRegex(ValueError, "conflicting safety decision"):
+                disclosure.disclosure_check(json.dumps(raw).encode())
+        raw = raw_report()
+        raw["meta"]["tools"] = {
+            "/srv/private/key": {"ok": True},
+            "owner@example.org": {"ok": True},
+        }
+        with self.assertRaisesRegex(ValueError, "unsafe coverage metadata"):
+            disclosure.disclosure_check(json.dumps(raw).encode())
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

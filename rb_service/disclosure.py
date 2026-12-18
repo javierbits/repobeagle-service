@@ -360,6 +360,11 @@ def project_report(
         for item in meta_required:
             if isinstance(item, str) and coverage_token(item) is None:
                 raise ValueError("unsafe coverage metadata")
+    meta_tools = meta.get("tools")
+    if isinstance(meta_tools, dict):
+        for tool_name in meta_tools:
+            if not isinstance(tool_name, str) or coverage_token(tool_name) is None:
+                raise ValueError("unsafe coverage metadata")
     safety_required_present = False
     for decision_action, safety_decision in safety_decisions.items():
         if not isinstance(safety_decision, dict):
@@ -373,8 +378,8 @@ def project_report(
             raise ValueError("conflicting safety decision")
         if safety_decision.get("subject_digest") not in (None, expected_subject):
             raise ValueError("conflicting safety decision")
-        safety_missing = safety_decision.get("missing_checks")
-        if safety_missing is not None:
+        if "missing_checks" in safety_decision:
+            safety_missing = safety_decision.get("missing_checks")
             if not isinstance(safety_missing, list) or not all(
                 isinstance(item, str) for item in safety_missing
             ):
@@ -384,8 +389,8 @@ def project_report(
             if outcomes and next(iter(outcomes)) == "ALLOW" and safety_missing:
                 raise ValueError("conflicting safety decision")
             merged_missing.extend(safety_missing)
-        safety_required = safety_decision.get("required_checks")
-        if safety_required is not None:
+        if "required_checks" in safety_decision:
+            safety_required = safety_decision.get("required_checks")
             if not isinstance(safety_required, list) or not all(
                 isinstance(item, str) for item in safety_required
             ):

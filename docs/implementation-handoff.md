@@ -197,10 +197,17 @@ branches before this handback:
   winner's marker; withdrawal receipt recovery walks later generations and
   emits the missing receipt/event once; malformed decision coverage types are
   rejected; meta required-check identifiers are validated before projection.
+- **Sixteenth Codex review findings:** entry freshness binds the marker to the
+  latest withdrawal manifest digest in lineage; marker writes/restores use an
+  atomic compare-and-set so a losing CAS preserves concurrent winner state;
+  older withdrawal receipt recovery never overwrites a newer marker; null
+  safety coverage fields are rejected; tool identifiers are validated before
+  projection; ordinary release receipt recovery is documented as immediate
+  retry only, while withdrawal recovery is bounded to 128 ancestor manifests.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **234 tests passed on Python 3.11 and
+- Local full suite after final edits: **238 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

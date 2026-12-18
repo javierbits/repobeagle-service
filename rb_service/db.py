@@ -499,6 +499,27 @@ class State:
             self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
             self.conn.commit()
 
+    def compare_and_set_meta(
+        self, key: str, expected: str | None, value: str | None
+    ) -> bool:
+        """Atomically replace a meta value only if it still matches expected."""
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT value FROM meta WHERE key = ?", (key,)
+            ).fetchone()
+            current = row["value"] if row else None
+            if current != expected:
+                return False
+            if value is None:
+                self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            else:
+                self.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES(?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
+            return True
+
     # -- repositories / observations --------------------------------------
     def _ensure_repository_locked(
         self,
