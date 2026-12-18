@@ -163,11 +163,15 @@ def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
 
 
 def coverage_token(value: Any) -> str | None:
-    """Allow only simple check/tool identifiers in projected coverage."""
+    """Allow only simple, non-secret check/tool identifiers in projected coverage."""
     if not isinstance(value, str):
         return None
     text = value.strip()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", text):
+        return None
+    if EMAIL_PATTERN.search(text) or any(
+        pattern.search(text) for pattern in SECRET_PATTERNS
+    ):
         return None
     return text
 

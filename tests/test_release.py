@@ -2071,6 +2071,166 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsafe coverage metadata"):
             disclosure.disclosure_check(json.dumps(raw).encode())
 
+    def test_withdrawal_after_cas_does_not_overwrite_newer_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-withdraw-race")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        interleaved = {"done": False}
+
+        def interleave(data, expected):
+            result = real_atomic(data, expected)
+            if result and not interleaved["done"]:
+                interleaved["done"] = True
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=origin.pointer_digest(),
+                    now=NOW + 10,
+                )
+            return result
+
+        origin.atomic_pointer = interleave
+        first = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="first", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(first["generation"], 2)
+        pointer = json.loads(origin.pointer())
+        self.assertEqual(pointer["generation"], 3)
+        marker = json.loads(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        self.assertEqual(marker["manifest_digest"], pointer["manifest_digest"])
+        self.assertEqual(marker["reason"], "second")
+
+    def test_recovery_revokes_before_settling_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-revoke-order")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        original_revoke = self.state.revoke_approvals
+        with mock.patch.object(
+            self.state, "revoke_approvals", side_effect=RuntimeError("crash")
+        ):
+            with self.assertRaises(RuntimeError):
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+                )
+        key = f"withdrawal:{REPO}:{A}"
+        self.assertNotIn("settled_at", json.loads(self.state.get_meta(key)))
+        with mock.patch.object(
+            self.state, "revoke_approvals", side_effect=RuntimeError("crash")
+        ):
+            with self.assertRaises(RuntimeError):
+                publish_withdrawal(
+                    self.state, origin, self.signer, self.verifier,
+                    repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                    fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+                )
+        self.assertNotIn("settled_at", json.loads(self.state.get_meta(key)))
+        self.state.revoke_approvals = original_revoke
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        self.assertIn("settled_at", json.loads(self.state.get_meta(key)))
+        approvals = self.state.conn.execute(
+            "SELECT decision FROM approvals WHERE sha=? ORDER BY id", (A,)
+        ).fetchall()
+        self.assertEqual(approvals[-1]["decision"], "revoked")
+
+    def test_withdrawal_lineage_walk_beyond_128_manifests(self):
+        from rb_service.release import _find_latest_withdrawal_manifest
+
+        origin = LocalOrigin(self.root / "origin-lineage")
+        parent = "0" * 64
+        oldest_doc = {
+            "generation": 1,
+            "parent_digest": parent,
+            "withdrawals": [
+                {
+                    "repo": REPO,
+                    "sha": A,
+                    "reason": "old",
+                    "withdrawn_at": TS,
+                    "reference_digest": parent,
+                }
+            ],
+        }
+        manifest_bytes = json.dumps(oldest_doc, sort_keys=True).encode()
+        digest = hashlib.sha256(manifest_bytes).hexdigest()
+        oldest_digest = digest
+        path, _ = _manifest_paths(digest) if "_manifest_paths" in globals() else (
+            f"manifests/{digest}.json", ""
+        )
+        origin.put(path, manifest_bytes)
+        latest_doc = oldest_doc
+        for generation in range(2, 132):
+            doc = {"generation": generation, "parent_digest": digest}
+            manifest_bytes = json.dumps(doc, sort_keys=True).encode()
+            digest = hashlib.sha256(manifest_bytes).hexdigest()
+            path = f"manifests/{digest}.json"
+            origin.put(path, manifest_bytes)
+            latest_doc = doc
+        found = _find_latest_withdrawal_manifest(
+            origin, latest_doc, digest, REPO, A
+        )
+        self.assertEqual(found, oldest_digest)
+
+    def test_ordinary_receipt_recovery_survives_later_revocation(self):
+        entry_a = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-receipt-revoked-carry")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_a], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        origin.put = real_put
+        self.state.revoke_approvals(REPO, A, "test")
+        receipt = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_b],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        self.assertTrue(
+            origin.exists(f"releases/2/{receipt['manifest_digest']}.json")
+        )
+
+    def test_secret_shaped_tool_name_rejected(self):
+        raw = raw_report()
+        raw["meta"]["tools"] = {"hf_" + "a" * 25: {"ok": True}}
+        with self.assertRaisesRegex(ValueError, "unsafe coverage metadata"):
+            disclosure.disclosure_check(json.dumps(raw).encode())
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

@@ -203,11 +203,19 @@ branches before this handback:
   older withdrawal receipt recovery never overwrites a newer marker; null
   safety coverage fields are rejected; tool identifiers are validated before
   projection; ordinary release receipt recovery is documented as immediate
-  retry only, while withdrawal recovery is bounded to 128 ancestor manifests.
+  retry only, while withdrawal recovery walks the available ancestor lineage
+  with cycle protection.
+- **Seventeenth Codex review findings:** marker compare-and-set uses atomic
+  conditional SQL; successful withdrawal settlement checks marker ownership
+  before revoking/settling and uses conditional settlement; recovery revokes
+  before settling markers; withdrawal lineage walks are not capped at 128 and
+  require a real marker digest; tool names matching secret patterns are
+  rejected; ordinary release receipt recovery tolerates carried objects revoked
+  after publication.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **238 tests passed on Python 3.11 and
+- Local full suite after final edits: **243 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
