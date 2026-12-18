@@ -1231,6 +1231,13 @@ class State:
             current_generation = int(rep["head_generation"] or 0)
             if int(head_generation) != current_generation:
                 raise ValueError("head generation mismatch")
+            latest_attempt = self.conn.execute(
+                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND spec=? "
+                "AND action=? AND status='completed'",
+                (repo, sha, bindings["spec_hash"], bindings["action"]),
+            ).fetchone()[0]
+            if latest_attempt != int(attempt_id):
+                raise ValueError("attempt is superseded by a newer completed attempt")
             cur = self.conn.execute(
                 "INSERT INTO approvals(attempt_id,repo_id,sha,action,scope,coverage,"
                 "head_generation,spec_hash,raw_digest,disclosure_digest,release_policy,"
@@ -1384,6 +1391,24 @@ class State:
             if row is None or row["decision"] != "approved":
                 return None
             if int(row["head_generation"] or 0) != int(rep["head_generation"] or 0):
+                return None
+            attempt = self.conn.execute(
+                "SELECT * FROM scans WHERE id=? AND repo=? AND sha=? AND status='completed'",
+                (int(row["attempt_id"]), repo, sha),
+            ).fetchone()
+            if (
+                attempt is None
+                or attempt["report_digest"] != row["raw_digest"]
+                or attempt["action"] != row["action"]
+                or attempt["spec"] != row["spec_hash"]
+            ):
+                return None
+            latest_attempt = self.conn.execute(
+                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND spec=? "
+                "AND action=? AND status='completed'",
+                (repo, sha, row["spec_hash"], row["action"]),
+            ).fetchone()[0]
+            if latest_attempt != int(row["attempt_id"]):
                 return None
             return dict(row)
 

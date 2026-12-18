@@ -189,9 +189,28 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
 
     def metadata(value: Any) -> str | None:
         if isinstance(value, str):
-            return sanitize_text(value)
-        if isinstance(value, dict):
+            text = value.strip()
+            if text.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    return None
+                return metadata(parsed)
             out: dict[str, str] = {}
+            for pair in re.split(r"[;,]", text):
+                key, sep, item = pair.partition("=")
+                key = key.strip()
+                if sep and key in WEIGHT_METADATA_KEYS:
+                    clean = scalar(item.strip())
+                    if clean is not None:
+                        out[key] = clean
+            return (
+                ", ".join(f"{key}={value}" for key, value in sorted(out.items()))
+                if out
+                else None
+            )
+        if isinstance(value, dict):
+            out = {}
             for key in sorted(value):
                 if key not in WEIGHT_METADATA_KEYS:
                     continue
@@ -204,12 +223,9 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
                 else None
             )
         if isinstance(value, list):
-            clean = [
-                text
-                for item in value[:20]
-                if (text := scalar(item)) is not None
-            ]
-            return json.dumps(clean, separators=(",", ":")) if clean else None
+            # Arbitrary lists are not forwarded; only structured allowlisted
+            # metadata fields above are public.
+            return None
         return None
 
     def pick(*keys: str, allow_metadata: bool = False) -> str | None:

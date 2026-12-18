@@ -102,10 +102,20 @@ branches before this handback:
   observation/advances provenance and revokes prior approvals; transient
   resolver failures defer candidates for retry; weight metadata only forwards
   allowlisted scalar keys; deploy rejects deleted tracked release files.
+- **Fourth Codex review findings:** deploy collects `rb_service/providers/*.py`
+  and matches tracked paths component-wise; upgrade sets
+  `PYTHONDONTWRITEBYTECODE=1` so migration does not add pycache to a release;
+  private/inaccessible resolutions call `set_visibility` (revoking approvals);
+  delayed resolvers use an expected-generation fence; superseding attempts
+  invalidate prior approvals and cannot be newly approved; shadow validates
+  public-assessment `tool_states`/`public_allow_eligible`, checks safety on all
+  candidate reports including duplicates, flags expired evidence and coverage
+  regressions as discrepancies; weight metadata rejects JSON-string/list
+  smuggling and only parses allowlisted `key=value` or scalar fields.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **171 tests passed on Python 3.11 and
+- Local full suite after final edits: **178 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

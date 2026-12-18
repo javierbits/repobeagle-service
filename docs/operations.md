@@ -112,7 +112,9 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 - Role units and `run_role` hold a shared `writer.lock` around the role lock;
   backup and upgrade take the same file exclusively. Upgrade passes
   `--lock-held` to `ops.backup` while it owns the exclusive lock, avoiding
-  self-deadlock; direct backup still acquires the lock itself. Upgrades stage only from a
+  self-deadlock; direct backup still acquires the lock itself. Upgrade also
+  exports `PYTHONDONTWRITEBYTECODE=1` so migration cannot add `__pycache__`
+  files to an immutable release directory. Upgrades stage only from a
   verified git commit with a clean working tree for release files, validate
   release IDs, stop and wait for active service units, hold the exclusive
   writer lock, and migrate under a state-database writer fence.
