@@ -19,10 +19,10 @@ identity, restore/cutover on live state) remains open and is listed below.
 | 9 / PR F | Signed history, disclosure, production trust | #24, PR #33 | rehearsal done; production identity open | Archive cache bindings/quarantine/accounting (unknown verifier disables cache), disclosure allowlist enforced on new public evidence, exact approval bindings + persistent revocation, signed manifests/generations, CAS origin + validated pointer rollback, withdrawals; 10+ tests; identity decision documented |
 | 10 / PR G | Incremental website, report pages, read API | #25, PR #34 | done (component) | v1 read model/prefix shards/history index; no-op zero writes; single change writes bounded objects but still scales with affected prefix/legacy bucket; incremental search counts; status filters; empty query does not fetch all shards; 8+ tests; 1k/10k render benchmark; 100k not executed; repo 375px screenshot gap |
 | 11 / PR H | 24/7 operations, monitoring, backup, DR, cost | #26, PR #35 | done (component offline); live channel/deployment open | `/livez` `/readyz` components (checkpoint discovery, verified signed generation), scheduled health role writes heartbeat/metrics/alerts, verified git deploy provenance, release-id validation, writer-fenced migrations, backup/restore signature+required-DB policy, GC dry-run, cost model; 11+ tests; runbooks |
-| 12 / PR I | Shadow comparison and release gates | #27, PR #36 | comparison/gates implemented; real shadow refresh open | `shadow.py` + 3 tests; rehearsal matrix; go/no-go blockers; no production change |
+| 12 / PR I | Shadow comparison and release gates | #27, PR #36 | comparison/gates implemented; real shadow refresh open | `shadow.py` + 13 tests; rehearsal matrix; go/no-go blockers; no production change |
 | 13 | Optional clients, watches, lineage, open-source readiness | separate decisions | not started (intentionally) | Requires stable trust contract and owner decisions; #11 remains open |
-| 14 | Test matrix and handback | this doc + handoff | done (offline) | 272 tests passing on Python 3.11 and 3.12 locally; CI to rerun after push; edge-case fixtures per area; definition-of-done notes per PR |
-| Post-review hardening | Independent review findings H1–H13 / M1–M6 / minors | local commits | implemented; CI/PR refresh pending | Public projection on new evidence, exact approval bindings/revocation, discovery boundary/CAS, signed-generation verification, scheduled health, backup policy, migration fence, git deploy provenance, pointer rollback, observation completion, verifier cache identity, render/search honesty; tests added |
+| 14 | Test matrix and handback | this doc + handoff | done (offline) | Original 272-test snapshot on Python 3.11 and 3.12, see handoff §3 for CI; edge-case fixtures per area; definition-of-done notes per PR |
+| Post-review hardening | Independent review findings H1–H13 / M1–M6 / minors | PR #36 | implemented, check current head | Public projection on new evidence, exact approval bindings/revocation, discovery boundary/CAS, signed-generation verification, scheduled health, backup policy, migration fence, git deploy provenance, pointer rollback, observation completion, verifier cache identity, render/search honesty; tests added |
 | 15 | Copy-ready prompt | — | executed | Work implemented across PRs; see implementation handoff |
 
 ## Explicitly not done / open
@@ -30,10 +30,10 @@ identity, restore/cutover on live state) remains open and is listed below.
 - No PR merged, no production cutover, no DNS/TLS change, no repository
   visibility/license change, no paid infrastructure, no live alert channel.
 - No live shadow cycle against a scheduled legacy refresh.
-- Production signing identity/rotation/dual-read with CLI #206 not approved.
+- Production signing identity/rotation/dual-read not approved.
 - OSV/trust gaps in the pilot remain partial until offline advisory snapshot /
   provider-bound trust and CLI explicit tool states are delivered.
 - 100k render benchmark not executed; repository mobile (375px) headless
   screenshot timed out (HTML/CSS fixture checks only).
 - Backup encryption/off-host transfer and RPO/RTO/retention require approval.
-- CLI #203–#212 coordination items remain in the CLI repository.
+- CLI coordination items including #203, #206 and #207 remain in the CLI repository.

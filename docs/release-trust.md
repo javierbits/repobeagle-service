@@ -110,7 +110,14 @@
   and bundle objects exist and match their digests; arbitrary bytes are
   rejected.
 
-## Production identity coordination (CLI #206)
+## Production identity coordination
+
+[CLI #206](https://github.com/javierbits/repobeagle/issues/206) covers
+historical regression tests only. The CLI default in `repobeagle/fetch.py`
+matches scan, service or index workflows in the CLI repository on main or
+version tags. Neither that pattern nor the narrower archive pin covers a
+publisher in this repository. Dual-read requires separate implementation
+and release. Preserve the archive pin and original bundles.
 
 Two candidate signing identities:
 
@@ -134,10 +141,35 @@ Current status: local cosign key pairs are for rehearsal only and do not
 establish production trust. No production signing material is used and no
 domain or origin has been switched.
 
+## Recommended decision and sequence
+
+1. Keep the existing publisher until the owner approves a protected,
+   release-only OIDC workflow, exact repository/workflow/ref and issuer,
+   and independent environment approval. Prefer this if transparency-log
+   disclosure is acceptable. Otherwise defer publication pending an approved
+   isolated managed key, full public key digest, custody and cost plan.
+   The current local signer disables log upload and its verifier skips log
+   verification. Neither implements the production OIDC path.
+2. Have the trust owner authenticate and pin the Sigstore root source,
+   version and digest, define expiry, offline updates, overlap and emergency
+   revocation, and approve log inclusion and timestamp requirements. Legacy
+   bundles require the preinitialized cache to match the supplied root.
+   Reverify the archive on trust changes. Keep historical verification
+   separate from permission to publish new generations.
+3. Ship and test dual-read on supported clients first. Pin an authenticated
+   initial checkpoint and persist the last verified generation and digest.
+   Verify the exact parent bytes, authority, writer token, expiry and object
+   bindings. Rehearse rotation, revocation, wrong identity, tamper, replay,
+   withdrawal and offline failure with test identities. Require separate
+   operator authorization for any production signing exercise.
+
 ## Rollback
 
-Stop the publisher before changing anything. The previous signed generation
-and pointer remain on the origin; `LocalOrigin.rollback` restores a retained
-verified pointer envelope (validating referenced objects and digests). If trust
-is in doubt, publish a signed withdrawal/outage generation and invalidate
-mutable caches. Preserve queue and immutable evidence for diagnosis.
+Fence the writer. `LocalOrigin.rollback` checks envelope paths and digests,
+without authenticating signatures, freshness or monotonicity. Use it only
+for isolated rehearsal. A client with a newer checkpoint rejects an old
+pointer. Revalidate retained content against withdrawals and current
+approvals, then publish a fresh signed successor under trusted authority.
+If trust is lost, suspend publication, revoke the compromised identity and
+use an independently trusted outage channel until recovery is verified.
+Purge mutable caches and verify with fresh and previously synced clients.

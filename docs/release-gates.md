@@ -24,8 +24,8 @@ requested action and comparable spec/evidence scope.
   history is carried forward; a resolution counts only with both an owner and an
   explanation. Outcome/risk differences, spec differences, coverage deltas, incomplete
   favorable authorizations, unresolved disclosures, missing signatures,
-  missing/extra reports, unmatched revisions, broken links and signature
-  policy differences are recorded separately.
+  missing/extra reports, unmatched revisions, broken links,
+  bundle counts and ruleset differences are recorded separately.
 - Color/outcome totals are not used as proof of equivalence.
 - Every discrepancy has an `id`, `kind`, `provider`, `repository`, `sha`,
   `action`, `details`, `owner`, `resolution` and `status`. Resolutions can be
@@ -52,21 +52,64 @@ not been performed against production.
    signature/link failures.
 2. New verifier released and trust migration tested on supported clients,
    including historical reports.
-3. Zero unexplained evidence differences, zero stale/incomplete favorable
+3. Isolated shadow comparison over a complete scheduled legacy refresh.
+4. Zero unexplained evidence differences, zero stale/incomplete favorable
    authorizations, zero disallowed public fields.
-4. Isolation, budgets, owner-approved freshness targets, sustained throughput
+5. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
-5. Signed publication and atomic switch tested with failures at each step;
+6. Signed publication and atomic switch tested with failures at each step;
    independent rollback and restore drills passed.
-6. Operational owner, incident contact, private monitoring, alert tests,
+7. Operational owner, incident contact, private monitoring, alert tests,
    hosting limits, retention and budget agreed.
-7. Public domain and TLS checked, docs updated, previous generation retained,
+8. Public domain and TLS checked, docs updated, previous generation retained,
    actual approval and change window recorded.
 
 Any unmet **or unknown** gate is a blocker. Evidence keys are listed in
 `shadow.py`; the current state has open gates (production signing identity,
 shadow refresh cycle, approvals, domain/TLS confirmation, live monitoring
 channel, budget/retention/RPO/RTO).
+
+The comparison CLI reports discrepancies. Its exit status alone cannot
+authorize cutover. Bundle counts check file presence only. Set
+`signatures_verified` only after independently verifying the exact historical
+and candidate bytes and bundles under the approved policies. Keep evidence
+and approver records with the compared generation IDs. Require explicit JSON
+`true` for each evidence key, including `shadow_refresh_completed`,
+`backlog_recovered`, `incident_contact_agreed`, `alerts_tested` and
+`change_window_recorded`. Evaluate the saved JSON comparison and evidence
+from the repository root with this command.
+
+```sh
+python3 - comparison.json evidence.json <<'PYTHON'
+import json, sys
+from pathlib import Path
+from rb_service.shadow import go_no_go
+result = go_no_go(*(json.loads(Path(p).read_bytes()) for p in sys.argv[1:]))
+print(json.dumps(result, indent=2))
+raise SystemExit(0 if result["ready"] else 1)
+PYTHON
+```
+
+## Production origin decision
+
+Keep the existing origin pending owner approval of the provider, public
+hostname, TLS ownership and renewal, private write permissions, traffic
+limits, storage and egress caps, retention, purge deadlines and cost stops.
+Only `LocalOrigin` exists. Before routing any traffic, require the following.
+
+1. Implement and rehearse a private origin adapter with immutable create,
+   read-back digest verification, audit listing and a strongly consistent
+   conditional pointer write. Fence stale writers at the origin. Test races,
+   interrupted writes and ambiguous acknowledgments. Never expose the vault,
+   operator endpoints or unapproved objects.
+2. Cache only immutable, digest-addressed public bytes long term. Revalidate
+   pointers, mutable pages, withdrawal state and errors on every use. Disable
+   stale fallback for mutable state. Demonstrate purge and origin denial for
+   withdrawn URLs. Purging cannot recall downloaded copies.
+3. Measure cold and warm TLS reads, historical URLs, redirects, bundles,
+   cache headers, propagation and rollback against an isolated staging origin.
+   Verify the previous deployment remains recoverable and test an independent
+   encrypted restore against approved RPO/RTO before scheduling cutover.
 
 ## Rehearsal matrix
 
@@ -115,8 +158,9 @@ All listed drills are automated offline tests (no production credentials):
 1. Stop and fence the service publisher first.
 2. If trust is in doubt, revoke affected authority and show a dated outage
    notice.
-3. Restore the last verified origin or publish a new signed generation pointing
-   to safe retained objects (`LocalOrigin.rollback` / `publish_withdrawal`).
+3. Follow [release trust recovery](release-trust.md#rollback). Restore routing
+   only if it preserves verified state. Use a forward signed generation for
+   recovery or withdrawal. Never rewind a production pointer.
 4. Invalidate stale mutable caches, verify from independent clients, and retain
    queue and immutable evidence for diagnosis.
 5. Only after confirming the service cannot write may an operator reactivate
@@ -126,7 +170,7 @@ All listed drills are automated offline tests (no production credentials):
 ## Remaining decisions requiring owner approval
 
 - Merge the stacked PRs (#28–#36) or choose integration order.
-- Production signing identity and rotation/dual-read plan (CLI #206).
+- Production signing identity and rotation/dual-read plan (separate from CLI #206).
 - Shadow run window against a real legacy refresh; cutover window.
 - Hosting provider, CDN/cache policy, domain/TLS confirmation and budget.
 - Retention, legal hold, RPO/RTO, encryption and off-host backup destination.

@@ -456,6 +456,21 @@ class ReleaseTests(unittest.TestCase):
             previous_digest=hashlib.sha256(manifest).hexdigest(),
             now=NOW,
         )
+        # A supplied digest cannot substitute for hashing the actual parent.
+        with self.assertRaisesRegex(ReleaseError, "previous_digest_mismatch"):
+            verify_manifest(
+                next_manifest, next_bundle, self.verifier,
+                expected_authority=AUTHORITY, expected_fencing_token=TOKEN,
+                previous_manifest=manifest + b" ",
+                previous_digest=hashlib.sha256(manifest).hexdigest(),
+                now=NOW,
+            )
+        with self.assertRaisesRegex(ReleaseError, "expired"):
+            verify_manifest(
+                manifest, bundle, self.verifier,
+                expected_authority=AUTHORITY, expected_fencing_token=TOKEN,
+                now=release._epoch("2026-12-17T11:00:00Z"),
+            )
         freeze = build_manifest(
             generation=1,
             parent_digest=None,

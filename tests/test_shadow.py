@@ -171,10 +171,6 @@ class ShadowTests(unittest.TestCase):
         self.assertFalse(gates["ready"])
         self.assertIn("zero_unexplained_differences", gates["blockers"])
         self.assertIn("historical_accounted", gates["blockers"])
-        resolutions = {
-            d["id"]: {"owner": "operator", "resolution": "reviewed", "status": "resolved"}
-            for d in result["discrepancies"]
-        }
         # Even with discrepancies resolved, incomplete favorable/disclosure counts
         # are summary facts, so build a clean report for the pass path.
         clean = {
@@ -191,30 +187,16 @@ class ShadowTests(unittest.TestCase):
                 "expired_evidence": 0,
             }
         }
-        evidence = {
-            "historical_accounted": True,
-            "urls_preserved": True,
-            "verifier_released": True,
-            "trust_migration_tested": True,
-            "isolation_demonstrated": True,
-            "throughput_demonstrated": True,
-            "freshness_approved": True,
-            "signed_publication_tested": True,
-            "rollback_drills_passed": True,
-            "restore_drills_passed": True,
-            "operations_owner_agreed": True,
-            "monitoring_agreed": True,
-            "hosting_limits_agreed": True,
-            "retention_agreed": True,
-            "budget_agreed": True,
-            "domain_tls_checked": True,
-            "docs_updated": True,
-            "previous_generation_retained": True,
-            "approval_recorded": True,
-        }
+        evidence = self._all_evidence()
         ready = shadow.go_no_go(clean, evidence)
         self.assertTrue(ready["ready"], ready["blockers"])
         self.assertEqual(ready["blockers"], [])
+        for key in evidence:
+            with self.subTest(key=key):
+                missing = evidence.copy()
+                del missing[key]
+                self.assertFalse(shadow.go_no_go(clean, missing)["ready"])
+                self.assertFalse(shadow.go_no_go(clean, {**evidence, key: "true"})["ready"])
         partial = dict(evidence, verifier_released=False)
         blocked = shadow.go_no_go(clean, partial)
         self.assertFalse(blocked["ready"])
@@ -289,27 +271,7 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(result["summary"]["matched"], 0)
         self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
         self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
-        evidence = {
-            "historical_accounted": True,
-            "urls_preserved": True,
-            "verifier_released": True,
-            "trust_migration_tested": True,
-            "isolation_demonstrated": True,
-            "throughput_demonstrated": True,
-            "freshness_approved": True,
-            "signed_publication_tested": True,
-            "rollback_drills_passed": True,
-            "restore_drills_passed": True,
-            "operations_owner_agreed": True,
-            "monitoring_agreed": True,
-            "hosting_limits_agreed": True,
-            "retention_agreed": True,
-            "budget_agreed": True,
-            "domain_tls_checked": True,
-            "docs_updated": True,
-            "previous_generation_retained": True,
-            "approval_recorded": True,
-        }
+        evidence = self._all_evidence()
         status_only = {
             d["id"]: {"status": "resolved"} for d in result["discrepancies"]
         }
@@ -342,6 +304,12 @@ class ShadowTests(unittest.TestCase):
             "docs_updated": True,
             "previous_generation_retained": True,
             "approval_recorded": True,
+            "signatures_verified": True,
+            "shadow_refresh_completed": True,
+            "backlog_recovered": True,
+            "incident_contact_agreed": True,
+            "alerts_tested": True,
+            "change_window_recorded": True,
         }
 
     def test_public_assessment_inventory_bypass_is_rejected(self):
@@ -382,6 +350,15 @@ class ShadowTests(unittest.TestCase):
         self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
         self.assertGreaterEqual(result["summary"]["signature_failures"], 1)
         self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_nonfinite_expiry_blocks_shadow(self):
+        for value in (float("inf"), float("nan"), 10**400):
+            with self.subTest(value=value):
+                doc = report(outcome="ALLOW", risk="GREEN")
+                doc["meta"]["expiry"] = value
+                write_report(self.candidate, "evidence/invalid.json", doc)
+                result = shadow.compare_generations(self.baseline, self.candidate, now=TS)
+                self.assertGreater(result["summary"]["expired_evidence"], 0)
 
     def test_expiry_and_coverage_regressions_do_not_fail_open(self):
         baseline = self.root / "reg-base"
