@@ -115,17 +115,26 @@ class LocalOrigin:
                 rows.append({"path": rel, "size": len(data), "digest": digest(data)})
         return rows
 
-    def rollback(self, previous_manifest_bytes: bytes) -> str:
-        value = digest(previous_manifest_bytes)
-        manifest_path = f"manifests/{value}.json"
-        if self.exists(manifest_path):
-            stored = self.get(manifest_path)
-            if stored != previous_manifest_bytes:
-                raise ValueError("rollback manifest digest mismatch")
-        else:
-            self.put(manifest_path, previous_manifest_bytes)
+    def rollback(self, previous_pointer_bytes: bytes) -> str:
+        """Restore a verified retained pointer envelope atomically."""
+        import json
+
+        try:
+            doc = json.loads(previous_pointer_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("rollback requires a pointer envelope") from exc
+        if not isinstance(doc, dict) or doc.get("schema") != "release-pointer":
+            raise ValueError("rollback requires a pointer envelope")
+        manifest_path = _validate_path(doc.get("manifest_path", ""))
+        bundle_path = _validate_path(doc.get("bundle_path", ""))
+        if not self.exists(manifest_path) or not self.exists(bundle_path):
+            raise ValueError("rollback pointer references missing objects")
+        if digest(self.get(manifest_path)) != doc.get("manifest_digest"):
+            raise ValueError("rollback manifest digest mismatch")
+        if digest(self.get(bundle_path)) != doc.get("bundle_digest"):
+            raise ValueError("rollback bundle digest mismatch")
         current = self.pointer()
-        if current != previous_manifest_bytes:
-            # Operator rollback restores a verified retained generation.
-            self.atomic_pointer(previous_manifest_bytes, digest(current) if current else None)
-        return value
+        current_digest = digest(current) if current is not None else None
+        if not self.atomic_pointer(previous_pointer_bytes, current_digest):
+            raise ValueError("rollback pointer CAS failed")
+        return str(doc["manifest_digest"])

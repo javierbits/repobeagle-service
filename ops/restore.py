@@ -23,7 +23,7 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def _verify_inventory(backup_dir: Path) -> dict:
+def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> dict:
     inventory_path = backup_dir / "inventory.json"
     if not inventory_path.is_file():
         raise ValueError("missing inventory.json")
@@ -36,13 +36,18 @@ def _verify_inventory(backup_dir: Path) -> dict:
         expected = hmac.new(key.encode(), data, hashlib.sha256).hexdigest()
         if not hmac.compare_digest(signature.read_text().strip(), expected):
             raise ValueError("inventory signature mismatch")
+    elif require_signature:
+        raise ValueError("missing inventory signature")
     try:
         inventory = json.loads(data)
     except ValueError as exc:
         raise ValueError("invalid inventory") from exc
     if inventory.get("schema") != "service-backup":
         raise ValueError("unrecognized backup inventory")
-    expected_files = {f["path"]: f for f in inventory.get("files", [])}
+    files = inventory.get("files")
+    if not isinstance(files, list) or not files:
+        raise ValueError("empty backup inventory")
+    expected_files = {f["path"]: f for f in files}
     actual = set()
     for path in backup_dir.rglob("*"):
         if path.is_symlink():
@@ -96,12 +101,36 @@ def _check_db(path: Path, expected_counts: dict | None) -> dict:
     return counts
 
 
-def rehearse(backup_dir: str | Path, dest: str | Path) -> dict:
+def rehearse(
+    backup_dir: str | Path,
+    dest: str | Path,
+    *,
+    require_signature: bool = True,
+    required_databases: tuple[str, ...] | None = None,
+) -> dict:
     backup_dir = Path(backup_dir).resolve()
     dest = Path(dest)
     if dest.exists() and any(dest.iterdir()):
         raise ValueError("restore destination must be new or empty")
-    inventory = _verify_inventory(backup_dir)
+    inventory = _verify_inventory(backup_dir, require_signature=require_signature)
+    databases_inventory = inventory.get("databases")
+    if not isinstance(databases_inventory, dict):
+        raise ValueError("missing database inventory")
+    required = set(required_databases or ("state.sqlite3",))
+    if (
+        "vault/publisher.sqlite3" in databases_inventory
+        or (backup_dir / "site").is_dir()
+        or (backup_dir / "vault" / "publisher.sqlite3").is_file()
+    ):
+        required.add("vault/publisher.sqlite3")
+    if inventory.get("observer_included"):
+        required.add("observer")
+    for name in sorted(required):
+        if name not in databases_inventory:
+            raise ValueError("missing required database: " + name)
+        rel = "observer/observations.sqlite3" if name == "observer" else name
+        if not (backup_dir / rel).is_file():
+            raise ValueError("missing required database: " + name)
     dest.mkdir(parents=True, exist_ok=True)
     # Copy only regular files and directories validated above.
     for path in sorted(backup_dir.rglob("*")):
@@ -174,10 +203,18 @@ def rehearse(backup_dir: str | Path, dest: str | Path) -> dict:
         conn.row_factory = sqlite3.Row
         try:
             evidence_count = 0
+            evidence_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(evidence)")
+            }
             for row in conn.execute("SELECT * FROM evidence"):
                 evidence_count += 1
                 path = site / row["path"]
-                if not path.is_file() or _digest(path) != row["report"]:
+                expected_digest = (
+                    row["public_digest"]
+                    if "public_digest" in evidence_cols and row["public_digest"]
+                    else row["report"]
+                )
+                if not path.is_file() or _digest(path) != expected_digest:
                     raise ValueError("publisher evidence missing or corrupted: " + row["path"])
                 bundle = site / (row["path"][:-5] + ".sigstore.json")
                 if not bundle.is_file() or _digest(bundle) != row["bundle"]:

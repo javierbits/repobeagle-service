@@ -103,7 +103,7 @@ class DecisionTests(unittest.TestCase):
         cfg = AdmissionConfig(
             max_queue_jobs=4, max_queue_bytes=10_000, max_per_publisher=2,
             max_provider_share=0.5, reserve_priority=80, reserve_slots=2,
-            reserve_bytes=2_000,
+            reserve_bytes=2_000, curated_reserve_slots=0,
         )
         full = AdmissionView(pending_jobs=4, pending_bytes=5_000)
         deferred = decide(event(), full, cfg, now=NOW)
@@ -227,6 +227,8 @@ class AdmissionStateTests(unittest.TestCase):
             complete=True,
             tools_ok=True,
             report_path="results/a.json",
+            action="load",
+            outcome="ALLOW",
         )
         self.assertTrue(
             self.state.select_assessment(
@@ -289,14 +291,17 @@ class SimulationTests(unittest.TestCase):
         ]
         result = simulate(events, cfg, capacity_per_hour=12.0, start=NOW, end=NOW + 3600)
         self.assertGreater(result["deferred"]["publisher_burst_cap"], 0)
-        self.assertEqual(result["admitted"], 7)  # 2 hot + 5 curated
-        self.assertEqual(result["provider_stats"]["huggingface"]["admitted"], 7)
+        # Deferred events are reconsidered as capacity frees within the window.
+        self.assertEqual(result["admitted"], 12)
+        self.assertEqual(result["completed_in_window"], 12)
+        self.assertEqual(result["provider_stats"]["huggingface"]["admitted"], 12)
         self.assertLess(result["peak_backlog"], 20)
 
         # High-priority regressions use reserved slots while untracked work defers.
         cfg2 = AdmissionConfig(
             max_queue_jobs=2, reserve_slots=2, reserve_priority=80,
             max_per_publisher=10, max_provider_share=1.0,
+            curated_reserve_slots=0,
         )
         spike = [
             event(repo="spike/model", sha=f"{i:040x}", observed_at=admission._iso(NOW))
@@ -306,8 +311,10 @@ class SimulationTests(unittest.TestCase):
             event(repo="regression/model", sha=B, watched=True, observed_at=admission._iso(NOW))
         )
         result2 = simulate(spike, cfg2, capacity_per_hour=6.0, start=NOW, end=NOW + 3600)
-        self.assertGreater(result2["deferred"]["queue_job_cap"], 0)
-        self.assertEqual(result2["admitted"], 3)  # 2 untracked fill cap, watched uses reserve
+        self.assertGreater(result2["decisions"].get("defer", 0), 0)
+        self.assertEqual(result2["admitted"], 5)
+        self.assertEqual(result2["admitted_watched"], 1)
+        self.assertLessEqual(result2["peak_backlog"], 4)
 
     def test_unique_jobs_and_load_events(self):
         events = [

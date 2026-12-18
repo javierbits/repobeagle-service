@@ -149,8 +149,31 @@ class OriginTests(unittest.TestCase):
         self.assertEqual(origin.pointer(), b"gen2")
         listing = origin.audit_listing()
         self.assertEqual({r["path"] for r in listing}, {"objects/a.json", "manifest.json"})
-        origin.rollback(b"gen1")
-        self.assertEqual(origin.pointer(), b"gen1")
+        m1, b1 = b"manifest-one", b"bundle-one"
+        origin.put("manifests/m1.json", m1)
+        origin.put("manifests/m1.sigstore.json", b1)
+        p1 = json.dumps({
+            "schema": "release-pointer",
+            "manifest_path": "manifests/m1.json",
+            "manifest_digest": hashlib.sha256(m1).hexdigest(),
+            "bundle_path": "manifests/m1.sigstore.json",
+            "bundle_digest": hashlib.sha256(b1).hexdigest(),
+        }).encode()
+        m2, b2 = b"manifest-two", b"bundle-two"
+        origin.put("manifests/m2.json", m2)
+        origin.put("manifests/m2.sigstore.json", b2)
+        p2 = json.dumps({
+            "schema": "release-pointer",
+            "manifest_path": "manifests/m2.json",
+            "manifest_digest": hashlib.sha256(m2).hexdigest(),
+            "bundle_path": "manifests/m2.sigstore.json",
+            "bundle_digest": hashlib.sha256(b2).hexdigest(),
+        }).encode()
+        self.assertTrue(origin.atomic_pointer(p2, origin.pointer_digest()))
+        origin.rollback(p1)
+        self.assertEqual(origin.pointer(), p1)
+        with self.assertRaises(ValueError):
+            origin.rollback(b"gen1")
 
 
 @unittest.skipUnless(shutil.which("cosign"), "requires local cosign")
@@ -217,20 +240,21 @@ class ReleaseTests(unittest.TestCase):
             tools_ok=True,
             report_path="results/x.json",
         )
+        bindings = self.state.attempt_bindings(attempt)
         self.state.record_approval(
             attempt_id=attempt,
             repo=repo,
             sha=sha,
-            raw_digest=check["raw_digest"],
+            raw_digest=bindings["raw_digest"],
             disclosure_digest=check["public_digest"],
             reviewer="reviewer",
             policy_revision="policy-1",
             decision="approved",
-            action=action,
-            scope="repository",
-            coverage="complete",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
             head_generation=head_generation,
-            spec_hash="s" * 64,
+            spec_hash=bindings["spec_hash"],
             release_policy="release-1",
         )
         return {
@@ -239,9 +263,9 @@ class ReleaseTests(unittest.TestCase):
             "sha": sha,
             "action": action,
             "head_generation": head_generation,
-            "scope": "repository",
-            "coverage": "complete",
-            "spec_hash": "s" * 64,
+            "scope": bindings["scope"],
+            "coverage": bindings["coverage"],
+            "spec_hash": bindings["spec_hash"],
             "release_policy": "release-1",
             "raw_bytes": raw_bytes,
             "disclosure_digest": check["public_digest"],
@@ -603,6 +627,29 @@ class ReleaseTests(unittest.TestCase):
         assessment = self.state.current_assessment(REPO, "load", "builtin")
         self.assertEqual(assessment["state"], "withdrawn")
         self.assertIn("withdrawn", assessment["reason"])
+
+    def test_operator_rollback_restores_verified_previous_pointer(self):
+        entry = self.approve_entry()
+        first = self.publish([entry])
+        pointer1 = self.origin.pointer()
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        second = self.publish(
+            [entry2], expected_previous_digest=self.origin.pointer_digest()
+        )
+        self.assertEqual(second["generation"], 2)
+        self.origin.rollback(pointer1)
+        self.assertEqual(self.origin.pointer(), pointer1)
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(manifest["generation"], 1)
+        self.assertEqual(manifest["objects"][0]["digest"], first["objects"][0]["digest"])
 
     def test_missing_or_stale_approval_rejected(self):
         entry = self.approve_entry()

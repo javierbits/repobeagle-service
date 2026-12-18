@@ -43,7 +43,12 @@ staging output with `Cache-Control: no-store`.
 - A no-op pass returns 0 before writing any file. A single repository change
   rewrites its page/alias, latest view, history index/tail chunk, assessment
   if missing, only its affected prefix search shard(s), search index, manifests
-  and index HTML. It reads only that repository's current raw report.
+  and index HTML. It reads only that repository's current evidence object
+  (public derivative for new evidence, allowlist-projected historical raw
+  report otherwise).
+- Search summaries use the same status precedence as repository views
+  (`withdrawn`/`unavailable`/`never_resolved`/`pending`/`stale`/`verified_current`)
+  and counts update incrementally from affected prefix shards.
 - Search shards are split by first-two-character prefix and bounded to
   `SHARD_LIMIT` entries; oversized prefixes split into multiple sub-shards.
   Prefix map entries are updated only for affected prefixes; unchanged shard
@@ -83,15 +88,22 @@ report exists for the hot repository. Counts are for that synthetic setup.
 
 | Size | Full render | Files written (full) | No-op return | No-op time / writes / SQL | Single change | Single-change writes / raw reads / SQL | Peak RSS |
 | ---: | ---: | ---: | ---: | --- | ---: | --- | ---: |
-| 1,000 | 6.79 s | 5,300 (11.5 MB) | 0 | 0.0001 s / 0 / 2 | 0.029 s | 11 files (81 KB) / 1 / 43 | 479 MB |
-| 10,000 | 91.52 s | 50,324 (107.4 MB) | 0 | 0.405 s / 0 / 2 | 0.122 s | 11 files (109 KB) / 1 / 72 | 478 MB |
+| 1,000 | 7.63 s | 5,301 (11.6 MB) | 0 | 0.0002 s / 0 / 2 | 0.039 s | 11 files (82 KB) / 1 / 32 / 9 rows | 793 MB |
+| 10,000 | 145.51 s | 50,324 (108.5 MB) | 0 | 0.0005 s / 0 / 2 | 0.098 s | 11 files (110 KB) / 1 / 90 | 784 MB |
 
-The 100k fixture is supported by `ops/bench_render.py --sizes 100000` but was
-not executed in this session (projected linear full-render cost ~15 minutes and
-~1.1 GB of generated files); the 10k measurement demonstrates the incremental
-path stays bounded: a no-op pass writes zero files, and a single change writes
-11 files while reading only 1 raw report regardless of catalog size. The
-benchmark is not part of the unit test suite.
+Both rows were re-measured after incremental search counts and public-report
+projection (10k predates only the rows-examined counter). The 100k fixture is
+supported by `ops/bench_render.py --sizes 100000` but was not executed
+(projected linear full-render cost and ~1.1 GB of generated files). A no-op
+pass writes zero files and performs two SQL statements; a single change writes
+11 files and reads only 1 raw report. However, a change still loads every row
+of the affected legacy bucket and search prefix, and a blank/one-character
+query shows a prompt instead of fetching all shards. Worst-case prefix
+distributions (for example every repo under one two-character prefix) make that
+work grow with the affected prefix; there is no O(1) guarantee. Rows examined
+are recorded in `Publisher.last_stats` for incremental renders; browser memory
+and worst-case prefix benchmarks are not yet measured. The benchmark is not
+part of the unit test suite.
 
 ## Verification and limits
 

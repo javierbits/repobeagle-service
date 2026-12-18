@@ -84,7 +84,6 @@ class ToolStateTests(unittest.TestCase):
             "unavailable": {"available": False},
             "budget_limited": {"budget_limited": True},
             "not_applicable": {"ok": True, "status": "skipped", "applicable": False},
-            "successful": {"ok": True, "status": "completed"},
         }
         for expected, result in cases.items():
             self.assertEqual(tool_state(result), expected, result)

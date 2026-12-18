@@ -26,6 +26,24 @@ stop_timers() {
   if command -v systemctl >/dev/null 2>&1; then
     systemctl --user stop repobeagle-discovery.timer repobeagle-admission.timer \
       repobeagle-scan.timer repobeagle-staging.timer repobeagle-health.timer 2>/dev/null || true
+    for unit in repobeagle-discovery.service repobeagle-admission.service \
+      repobeagle-scan.service repobeagle-staging.service repobeagle-health.service; do
+      systemctl --user stop "$unit" 2>/dev/null || true
+    done
+    for _ in $(seq 1 30); do
+      active=$(systemctl --user is-active repobeagle-discovery.service repobeagle-admission.service \
+        repobeagle-scan.service repobeagle-staging.service repobeagle-health.service 2>/dev/null || true)
+      if ! printf '%s\n' "$active" | grep -q '^active$'; then
+        break
+      fi
+      sleep 1
+    done
+    active=$(systemctl --user is-active repobeagle-discovery.service repobeagle-admission.service \
+      repobeagle-scan.service repobeagle-staging.service repobeagle-health.service 2>/dev/null || true)
+    if printf '%s\n' "$active" | grep -q '^active$'; then
+      echo "service units are still active" >&2
+      exit 1
+    fi
   fi
 }
 start_timers() {
@@ -43,11 +61,15 @@ case "$cmd" in
     [[ -s "$data_dir/spec.json" ]] || { echo "missing data spec" >&2; exit 2; }
     [[ -f "$data_dir/state.sqlite3" ]] || { echo "missing state database" >&2; exit 2; }
     release_id=${release_id:-$(date -u +%Y%m%dT%H%M%SZ)}
+    [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     mkdir -p "$data_dir/releases"
+    [[ ! -e "$data_dir/releases/$release_id" ]] || { echo "release already exists: $release_id" >&2; exit 1; }
     staging="$data_dir/releases/.$release_id.tmp"
     rm -rf "$staging"
+    trap 'rm -rf "$staging"' ERR
     python3 -m rb_service.deploy stage "$repo_root" "$staging" --commit "$commit"
     mv "$staging" "$data_dir/releases/$release_id"
+    trap - ERR
     release="$data_dir/releases/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
@@ -66,6 +88,7 @@ case "$cmd" in
     ;;
   rollback)
     [[ -n "$release_id" ]] || { echo "rollback requires --release-id" >&2; exit 2; }
+    [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
     stop_timers
     exec 9>"$data_dir/writer.lock"
     flock -n 9 || { echo "writer lock is busy" >&2; exit 1; }

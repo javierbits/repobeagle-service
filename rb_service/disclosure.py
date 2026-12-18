@@ -157,6 +157,35 @@ def _sanitize_finding(finding: Any) -> dict[str, Any]:
     return out
 
 
+def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
+    meta = doc.get("meta") if isinstance(doc.get("meta"), dict) else {}
+    weight = meta.get("weight") if isinstance(meta.get("weight"), dict) else {}
+
+    def pick(*keys):
+        for source in (weight, meta):
+            for key in keys:
+                if key in source:
+                    value = source[key]
+                    if isinstance(value, (dict, list)):
+                        text = sanitize_text(json.dumps(value, sort_keys=True))
+                    else:
+                        text = sanitize_text(value)
+                    if text is not None:
+                        return text
+        return None
+
+    return {
+        "format": pick("format", "model_format", "file_format"),
+        "size": pick("size", "total_size"),
+        "bytes_inspected": pick("bytes_inspected", "inspected_bytes"),
+        "parsed_metadata": pick("parsed_metadata", "metadata"),
+        "shard_completeness": pick("shard_completeness", "shards", "shard_complete"),
+        "loader_risk": pick("loader_risk", "loader"),
+        "template_risk": pick("template_risk", "template"),
+        "unsupported": pick("unsupported", "unsupported_portions"),
+    }
+
+
 def project_report(
     raw: bytes | str | dict[str, Any], *, raw_bytes: bytes | None = None
 ) -> dict[str, Any]:
@@ -220,6 +249,7 @@ def project_report(
             "report_complete": coverage["report_complete"],
             "public_allow_eligible": coverage["public_allow_eligible"],
         },
+        "weight": weight_summary(doc),
         "limitations": LIMITATIONS,
     }
 

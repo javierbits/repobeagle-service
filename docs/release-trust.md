@@ -13,7 +13,9 @@
   `orphan_report`.
 - Verification cache keys bind **path, report digest, bundle digest, trust
   root digest, signer identity, issuer and verifier version**. Changing any
-  binding re-verifies. The pinned signer remains
+  binding re-verifies. If the verifier identity cannot be established
+  (`verifier_version()` returns `None`), cache reuse is disabled and every
+  report is verified. The pinned signer remains
   `https://github.com/javierbits/repobeagle/.github/workflows/index.yml@refs/heads/main`
   with issuer `https://token.actions.githubusercontent.com`.
 - Symlinks are rejected; traversal, case-conflicting report paths, ambiguous
@@ -35,14 +37,23 @@
   private key blocks, bearer tokens) without echoing secret values. Findings
   are de-duplicated by location and kind.
 - Public strings strip control characters, replace absolute home paths with
-  `<path>`, redact secret patterns and are length-bounded.
+  `<path>`, redact secret patterns and are length-bounded. The allowlist now
+  also carries the sanitized weight summary.
+- New evidence objects staged by `Publisher` under `evidence/` store only the
+  public derivative, not the raw report. Historical raw report bytes at legacy
+  `results/` URLs remain byte-for-byte preserved as required; pages/read-model
+  JSON project them through the allowlist and new evidence never writes
+  nonallowlisted fields.
 - `disclosure_check` returns the exact deterministic public bytes, their
   digest, the raw digest, issue locations and whether redaction occurred. The
   public derivative always records `provenance.derivative_of_raw_digest`.
 - `verify_disclosure(raw, public_bytes)` confirms exact projection match and
-  that the public bytes contain no sensitive issues. Approval binds both the
-  raw digest and public digest; a changed byte set requires its own signed
-  derivative. `Publisher.approve` refuses raw reports with sensitive fields.
+  that the public bytes contain no sensitive issues. Approval binds the exact
+  attempt, repository identity, SHA, action, scope, coverage, raw digest,
+  disclosure digest, specification, head generation and release policy; absent
+  or mismatched bindings are rejected. Visibility withdrawal, head changes and
+  withdrawals persist revocation rows. `Publisher.approve` signs public bytes
+  and refuses raw reports with sensitive fields.
 
 ## Signed release generations (`release.py`)
 
@@ -73,6 +84,9 @@
 - `origin.LocalOrigin` provides the provider-neutral operations needed later
   for object storage/CDN: immutable put with read-back verification, get,
   metadata, audit listing, atomic generation pointer CAS and operator rollback.
+  `rollback` accepts only a validated `release-pointer` envelope whose manifest
+  and bundle objects exist and match their digests; arbitrary bytes are
+  rejected.
 
 ## Production identity coordination (CLI #206)
 
@@ -102,6 +116,6 @@ domain or origin has been switched.
 
 Stop the publisher before changing anything. The previous signed generation
 and pointer remain on the origin; `LocalOrigin.rollback` restores a retained
-verified manifest. If trust is in doubt, publish a signed withdrawal/outage
-generation and invalidate mutable caches. Preserve queue and immutable
-evidence for diagnosis.
+verified pointer envelope (validating referenced objects and digests). If trust
+is in doubt, publish a signed withdrawal/outage generation and invalidate
+mutable caches. Preserve queue and immutable evidence for diagnosis.

@@ -83,6 +83,16 @@ def backup(
             lock_handle.close()
             raise RuntimeError("writer is busy") from exc
     try:
+        if not (data_dir / "state.sqlite3").is_file():
+            raise ValueError("missing required database: state.sqlite3")
+        if (data_dir / "vault").is_dir() and not (
+            data_dir / "vault" / "publisher.sqlite3"
+        ).is_file():
+            raise ValueError("missing required database: vault/publisher.sqlite3")
+        if observer_dir is not None and not (
+            observer_dir / "observations.sqlite3"
+        ).is_file():
+            raise ValueError("missing observer database")
         need = usage(data_dir) if data_dir.is_dir() else 0
         free = shutil.disk_usage(dest).free
         if free < need + max(0, int(reserve_gib)) * GIB:

@@ -12,7 +12,7 @@ the baseline deployment.
 | §2 | Live baseline verification, PR stack/issue inspection, read-only Faraday preflight | #1/#17 | Done read-only |
 | §4 | Deterministic read-only observation sizing report (JSON/Markdown) | PR #28 / #19 | Done |
 | §5 | Provider adapters, immutable manifests, sorted-merge comparison, bounded metadata-only dry run | PR #29 / #20 | Done |
-| §6 | Numbered migrations (v0/v1→v3), durable identities, revisions, head events, outbox, approvals, spec v1/v2 | PR #30 / #21 | Done |
+| §6 | Numbered migrations (v0/v1→v4), durable identities, revisions, head events, outbox, approvals, spec v1/v2 | PR #30 / #21 | Done |
 | §7 | Role split, mode flags (outward off by default), curated provenance, durable discovery, admission decisions + week simulation, webhook/manual | PR #31 / #22 | Done (admission dry-run default) |
 | §8 | Bounded worker I/O/isolation, lease generations, late-result audit, coverage taxonomy, retry classes, offline advisory/trust spec fields | PR #32 / #23 | Done offline; live OSV/trust gaps documented |
 | §9 | Archive verification cache/quarantine/accounting, public disclosure projection, signed generation manifests, atomic origin/pointer, withdrawals | PR #33 / #24 | Rehearsal done; production identity open |
@@ -54,11 +54,48 @@ current schema version; publisher creates DB parent; backup reserve override
 for low-space CI runners). The local private handoff copy
 `docs/server-implementation-handoff.md` remains untracked and was not committed.
 
+## 2.1 Post-review hardening pass (18 December 2026)
+
+Independent review findings were addressed in local commits on the stacked
+branches before this handback:
+
+- **Public boundary:** new `Publisher` evidence objects store the allowlisted
+  public derivative (including sanitized weight summary) rather than raw
+  report bytes; historical `results/` bytes stay preserved and pages/read-model
+  project them. New-evidence tests assert a harmless nonallowlisted field
+  cannot appear anywhere under the output tree.
+- **Provenance:** approvals require and bind exact attempt, repository, SHA,
+  action, scope, coverage, raw/disclosure digests, specification, generation
+  and release policy; visibility/head changes and withdrawals persist
+  revocations; selection checks action, spec, head generation, visibility and
+  complete ALLOW; release matching is exact; rollback requires a validated
+  pointer envelope; archive cache reuse is disabled when verifier identity is
+  unknown.
+- **Discovery/admission:** checkpoint updates are conditional SQL with a
+  persisted descending-order boundary; recent candidates require authoritative
+  head resolution or fail closed; curated candidates come from authoritative
+  reconciliation; repair obeys physical caps; curated reserve and deferred
+  reconsideration are modeled in simulation and role admission.
+- **Health/operations:** signed-generation readiness verifies manifest/bundle
+  signature, authority and expiry (unverified never reports valid); discovery
+  health reads checkpoints/curated reconciliation; scheduled health role writes
+  heartbeat, metrics and alerts; observer completes only with successful
+  coverage near planned end; migrations take a writer fence and use one
+  transaction; deploy verifies git commit/clean tree and validates release IDs;
+  backup restore requires signature/required databases/empty-backup rejection;
+  upgrade waits for active units.
+- **Read model honesty:** search summaries use view status precedence and
+  incremental counts; blank queries do not fetch all shards; docs remove the
+  unsupported O(1) claim and disclose prefix/bucket worst-case work and
+  unmeasured browser memory.
+
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **149 tests passed on Python 3.11 and
+- Local full suite after final edits: **163 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
-  `python3.12 -m unittest discover -s tests`). Baseline was 25 tests.
+  `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
+  also passed. CI is refreshed when the hardening commits are pushed. Baseline
+  was 25 tests.
 - Shell syntax: `for f in ops/*.sh; do bash -n "$f"; done` passed.
 - CI on PRs #28–#36: both `offline (3.11)` and `offline (3.12)` **passed** on
   every PR after the propagated fixes.
@@ -75,7 +112,11 @@ for low-space CI runners). The local private handoff copy
   upload/failed pointer/changed head; read-model precedence/no-op/single-change/
   prefix split/HTML escaping/CSP/link crawl; health components/observer
   completion/alerts/metrics/deploy/backup/restore/GC/cost; shadow
-  reconciliation/gates/failed signing.
+  reconciliation/gates/failed signing; hardening tests for public projection,
+  exact approval bindings/revocation, selection guards, discovery ordering
+  boundary, observation completion, verifier cache identity, backup policy,
+  git provenance, scheduled health role, migration writer lock, incremental
+  search counts/status and authoritative admission.
 
 ## 4. Performance and resource measurements
 
@@ -87,15 +128,21 @@ See `docs/measurements.md`. Summary:
 - Live metadata-only manifest dry run: 4 public repos, 160,960 bytes fetched,
   9.25 s / 8.13 s, 0 jobs enqueued; 424 files listed for the GitHub repo
   without downloading listed bytes.
-- Admission simulation (synthetic 126k-event week at 750/h): 6/h capacity
-  admits 1,517 (149 curated), peak backlog 510, p50 wait 185,707 s; 24/h
-  admits 4,232 (412 curated), p50 313 s, p95 96,376 s; hot publisher capped;
-  no catch-up at this arrival rate.
-- Render benchmark: 1k repos full 6.79 s / 5,300 files; 10k full 91.52 s /
-  50,324 files (107 MB); no-op writes 0 files; single change writes 11 files
-  and reads 1 raw report in 0.029 s (1k) / 0.122 s (10k); peak RSS ~479 MB.
-  100k fixture is supported by `ops/bench_render.py` but was not executed
-  (projected ~15 min and ~1.1 GB output).
+- Admission simulation (synthetic 126k-event week at 750/h, re-measured after
+  deferred reconsideration/coalescing/curated-slot modeling): 6/h admits
+  1,517 (154 curated), peak backlog 510, p50 wait 185,821 s, 39.4 s wall;
+  24/h admits 4,232 (402 curated), peak 209, p50 314 s, p95 97,796 s, 44.4 s
+  wall; hot publisher capped; no catch-up at this arrival rate. Provider
+  request budgets/cooldowns are approximated, not full API simulation.
+- Render benchmark (re-measured after incremental counts/public projection):
+  1k repos full 7.63 s / 5,301 files (11.6 MB), 3,000 rows examined; 10k full
+  145.51 s / 50,324 files (108.5 MB); no-op writes 0 files and 2 SQL
+  statements; single change writes 11 files and reads 1 raw report in 0.039 s
+  (1k, 32 SQL, 9 rows examined, 793 MB peak RSS) / 0.098 s (10k, 90 SQL,
+  784 MB peak RSS). A change still loads the affected legacy bucket and search
+  prefix (worst-case prefix distributions grow with catalog size; no O(1)
+  claim). 100k fixture is supported by `ops/bench_render.py` but was not
+  executed (projected linear full render and ~1.1 GB output).
 
 ## 5. What is actually deployed and running
 
@@ -126,14 +173,16 @@ See `docs/measurements.md`. Summary:
 - Public origin is `LocalOrigin` only; production object-store/CDN adapter,
   cache headers and TLS/domain verification are not implemented/confirmed.
 - Backup encryption, off-host destination, RPO/RTO, retention/legal-hold and
-  deletion policies are not approved; backup inventory signing is optional
-  HMAC only.
+  deletion policies are not approved; backup inventory signing is HMAC-only
+  (restore now requires a signature by default; unsigned rehearsal requires
+  an explicit opt-out).
 - Alerts delivery is disabled by default; no live channel/incident contact.
 - Broad auto-enqueue remains off; admission is dry-run by default. Canary
   expansion and freshness target need approval.
-- Render benchmark 100k not run; repository page 375px headless Chromium
-  screenshot hung (index 375px and desktop, repo desktop screenshots were
-  inspected; narrow repo layout covered by fixture/CSS checks only).
+- Render benchmark 100k not run; worst-case prefix/bucket rebuild and browser
+  memory are not measured; repository page 375px headless Chromium screenshot
+  hung (index 375px and desktop, repo desktop screenshots were inspected;
+  narrow repo layout covered by fixture/CSS checks only).
 - GitHub LFS pointers remain git-object references (not resolved to SHA-256);
   ModelScope visibility assumes observed `Visibility == 5` enum; unsupported
   values are held unknown. These are documented manifest limitations.
@@ -163,8 +212,9 @@ See `docs/measurements.md`. Summary:
 
 ## 8. Exact next steps
 
-1. Review PRs #28–#36; run the offline suite in a disposable checkout with
-   cosign 3.1.3 on Python 3.11/3.12; merge only after review.
+1. Review PRs #28–#36 and the hardening commits; run the offline suite in a
+   disposable checkout with cosign 3.1.3 on Python 3.11/3.12; merge only after
+   review.
 2. Rehearse migration on a **copy** of the Faraday state DB using
    `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
    rollback before any deployment.

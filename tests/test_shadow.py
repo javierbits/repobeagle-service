@@ -238,18 +238,21 @@ class ShadowTests(unittest.TestCase):
             tools_ok=True,
             report_path="results/x.json",
         )
+        bindings = state.attempt_bindings(attempt)
         state.record_approval(
             attempt_id=attempt,
             repo=REPO,
             sha=A,
-            raw_digest=check["raw_digest"],
+            raw_digest=bindings["raw_digest"],
             disclosure_digest=check["public_digest"],
             reviewer="reviewer",
             policy_revision="p1",
             decision="approved",
-            action="download",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
             head_generation=1,
-            spec_hash="s" * 64,
+            spec_hash=bindings["spec_hash"],
             release_policy="release-1",
         )
         entry = {
@@ -258,7 +261,9 @@ class ShadowTests(unittest.TestCase):
             "sha": A,
             "action": "download",
             "head_generation": 1,
-            "spec_hash": "s" * 64,
+            "scope": bindings["scope"],
+            "coverage": bindings["coverage"],
+            "spec_hash": bindings["spec_hash"],
             "release_policy": "release-1",
             "raw_bytes": raw,
             "disclosure_digest": check["public_digest"],
