@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import os
 import tempfile
@@ -91,26 +92,49 @@ class LocalOrigin:
         data = self.pointer()
         return digest(data) if data is not None else None
 
+    def _pointer_lock(self):
+        lock_path = self.root.resolve() / ".pointer.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return fd
+
     def atomic_pointer(self, data: bytes, expected_previous_digest: str | None) -> bool:
-        current = self.pointer()
-        current_digest = digest(current) if current is not None else None
-        if current_digest != expected_previous_digest:
-            return False
-        full = self._path(POINTER_PATH)
-        full.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=full.parent, delete=False) as tmp:
-            tmp.write(data)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            tmp_path = tmp.name
-        os.replace(tmp_path, full)
-        return True
+        lock_fd = self._pointer_lock()
+        try:
+            current = self.pointer()
+            current_digest = digest(current) if current is not None else None
+            if current_digest != expected_previous_digest:
+                return False
+            full = self._path(POINTER_PATH)
+            full.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=full.parent, delete=False) as tmp:
+                tmp.write(data)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                tmp_path = tmp.name
+            try:
+                os.replace(tmp_path, full)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            return True
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     def audit_listing(self) -> list[dict[str, Any]]:
         rows = []
         for path in sorted(self.root.rglob("*")):
             if path.is_file() and not path.is_symlink():
                 rel = path.relative_to(self.root).as_posix()
+                if rel == ".pointer.lock":
+                    continue
                 data = path.read_bytes()
                 rows.append({"path": rel, "size": len(data), "digest": digest(data)})
         return rows

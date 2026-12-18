@@ -99,7 +99,8 @@
   the outbox event.
 - `origin.LocalOrigin` provides the provider-neutral operations needed later
   for object storage/CDN: immutable put with read-back verification, get,
-  metadata, audit listing, atomic generation pointer CAS and operator rollback.
+  metadata, audit listing, file-lock-serialized generation pointer CAS and
+  operator rollback.
   `rollback` accepts only a validated `release-pointer` envelope whose manifest
   and bundle objects exist and match their digests; arbitrary bytes are
   rejected.

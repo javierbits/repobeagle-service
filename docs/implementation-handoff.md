@@ -220,10 +220,16 @@ branches before this handback:
   recovery verifies unchanged carried objects against the previous manifest;
   recovery captures the pointer digest from the loaded pointer bytes; GitHub
   fine-grained PAT-shaped tool names are rejected.
+- **Nineteenth Codex review findings:** `LocalOrigin` pointer CAS is serialized
+  with an exclusive file lock; pre-CAS pointer exceptions restore the prepared
+  marker; carried-object validation fails closed on incomplete withdrawal
+  lineage and skips lineage walks when no withdrawal record exists; ordinary
+  receipt recovery compares approval bindings (`head_generation`, `spec_hash`,
+  `release_policy`) and fails closed when the parent manifest is unavailable.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **247 tests passed on Python 3.11 and
+- Local full suite after final edits: **252 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
