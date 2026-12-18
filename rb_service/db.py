@@ -1480,6 +1480,71 @@ class State:
             )
         return len(rows)
 
+    def complete_withdrawal(
+        self,
+        repo: str,
+        sha: str,
+        reason: str,
+        marker_key: str,
+        expected_marker_raw: str | None,
+        settled_marker_raw: str | None,
+    ) -> bool:
+        """Atomically revoke approvals, invalidate assessments and settle marker."""
+        rid = self.resolve_repository_id(repo)
+        now = utcnow()
+        with self._lock:
+            try:
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN IMMEDIATE")
+                row = self.conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (marker_key,)
+                ).fetchone()
+                current = row["value"] if row else None
+                if current != expected_marker_raw:
+                    self.conn.rollback()
+                    return False
+                if rid:
+                    count = self._revoke_approvals_locked(
+                        rid,
+                        f"withdrawn:{reason}",
+                        now,
+                        sha=sha,
+                        reviewer="withdrawal",
+                    )
+                    if count:
+                        self._outbox_locked(
+                            f"approval-revoked:{rid}:{sha}:{now}",
+                            "approval_revoked",
+                            {
+                                "repo_id": rid,
+                                "repo": repo,
+                                "sha": sha,
+                                "reason": f"withdrawn:{reason}",
+                            },
+                            now,
+                        )
+                    self.conn.execute(
+                        "UPDATE current_assessments SET state='withdrawn', reason=?, "
+                        "updated_at=? WHERE repo_id=? AND chosen_evidence_id IN ("
+                        "SELECT id FROM scans WHERE repo=? AND sha=?)",
+                        (f"withdrawn:{reason}", now, rid, repo, sha),
+                    )
+                if settled_marker_raw is None:
+                    self.conn.execute(
+                        "DELETE FROM meta WHERE key = ?", (marker_key,)
+                    )
+                else:
+                    self.conn.execute(
+                        "INSERT INTO meta(key, value) VALUES(?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (marker_key, settled_marker_raw),
+                    )
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
+
     def revoke_approvals(
         self, repo: str, sha: str, reason: str, *, reviewer: str = "withdrawal"
     ) -> int:

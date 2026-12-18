@@ -212,10 +212,18 @@ branches before this handback:
   require a real marker digest; tool names matching secret patterns are
   rejected; ordinary release receipt recovery tolerates carried objects revoked
   after publication.
+- **Eighteenth Codex review findings:** withdrawal preparation takes a marker
+  lock; completion atomically revokes approvals, invalidates SHA-scoped
+  assessments and settles the marker inside a write-locked transaction so
+  competing or stale writers cannot skip or over-revoke; carried objects must
+  match the latest withdrawal manifest digest in lineage; ordinary receipt
+  recovery verifies unchanged carried objects against the previous manifest;
+  recovery captures the pointer digest from the loaded pointer bytes; GitHub
+  fine-grained PAT-shaped tool names are rejected.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **243 tests passed on Python 3.11 and
+- Local full suite after final edits: **247 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
