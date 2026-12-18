@@ -1,0 +1,631 @@
+"""Shadow comparison between legacy and candidate generations and release gates."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+from . import disclosure
+from .pilot import asset
+from .sources import HOSTS, identity, legacy, source
+from .worker import tool_gaps
+
+ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "inspect-isolated")
+
+
+def _canonical(doc: Any) -> bytes:
+    return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _repo_from_meta(meta: dict[str, Any]) -> str | None:
+    target = meta.get("target")
+    if isinstance(target, str):
+        try:
+            return source(target)
+        except ValueError:
+            pass
+    scanned = meta.get("scanned_repo")
+    index = meta.get("index") if isinstance(meta.get("index"), dict) else {}
+    mode = str(index.get("mode") or "")
+    if isinstance(scanned, str) and "/" in scanned:
+        owner, _, name = scanned.partition("/")
+        if mode == "github":
+            return f"{owner}@github.com/{name}"
+        if mode in ("modelscope", "modelscope.ai"):
+            return f"{owner}@modelscope.ai/{name}"
+        if mode == "modelscope.cn":
+            return f"{owner}@modelscope.cn/{name}"
+        return scanned
+    return None
+
+
+def _action(doc: dict[str, Any], meta: dict[str, Any]) -> str:
+    decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+    for value in (
+        doc.get("action"),
+        decision.get("action"),
+        meta.get("action"),
+        (meta.get("safety") or {}).get("request", {}).get("action")
+        if isinstance(meta.get("safety"), dict)
+        else None,
+    ):
+        if isinstance(value, str) and value:
+            return value
+    return "advisory"
+
+
+def load_reports(site_dir: str | Path) -> list[dict[str, Any]]:
+    """Load report documents from a legacy or candidate static site directory."""
+    site = Path(site_dir)
+    paths: list[Path] = []
+    for sub in ("results", "evidence", "raw"):
+        root = site / sub
+        if root.is_dir():
+            for path in sorted(root.rglob("*.json")):
+                if path.name.endswith(".sigstore.json"):
+                    continue
+                paths.append(path)
+    reports = []
+    for path in paths:
+        try:
+            raw = path.read_bytes()
+            doc = json.loads(raw)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+            continue
+        meta = doc["meta"]
+        repo = _repo_from_meta(meta)
+        sha = meta.get("commit") or meta.get("scanned_sha")
+        if not repo or not isinstance(sha, str) or not re.fullmatch(
+            r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha
+        ):
+            continue
+        try:
+            host, owner, name = identity(repo)
+        except ValueError:
+            continue
+        provider = HOSTS[host]
+        decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+        safety = meta.get("safety") if isinstance(meta.get("safety"), dict) else {}
+        enforcement = (
+            decision.get("enforcement")
+            or safety.get("enforcement")
+            or "advisory"
+        )
+        tools = meta.get("tools") if isinstance(meta.get("tools"), dict) else {}
+        gaps = tool_gaps(meta) if tools else []
+        missing_checks = list(decision.get("missing_checks") or [])
+        complete = meta.get("complete") is True and not gaps
+        issues = disclosure.sensitive_field_scan(raw)
+        bundle = path.with_name(path.name[:-5] + ".sigstore.json")
+        reports.append(
+            {
+                "provider": provider,
+                "host": host,
+                "owner": owner,
+                "name": name,
+                "repository": repo,
+                "legacy_repo": legacy(repo),
+                "sha": sha,
+                "action": _action(doc, meta),
+                "risk": doc.get("verdict") or doc.get("risk"),
+                "outcome": decision.get("outcome") or meta.get("outcome"),
+                "enforcement": enforcement,
+                "advisory": enforcement != "enforced",
+                "complete": complete,
+                "tools_ok": not gaps,
+                "tool_gaps": gaps,
+                "missing_checks": missing_checks,
+                "spec": {
+                    "ruleset": meta.get("ruleset"),
+                    "ruleset_version": meta.get("ruleset_version"),
+                    "profile": meta.get("profile"),
+                    "scanner_version": doc.get("version")
+                    or meta.get("scanner_version")
+                    or meta.get("version"),
+                    "schema_version": doc.get("schema_version"),
+                },
+                "scanned_at": meta.get("scanned_at"),
+                "report_digest": _digest(raw),
+                "path": path.relative_to(site).as_posix(),
+                "signature_present": bundle.is_file(),
+                "pii_redacted": meta.get("pii_redacted") is True,
+                "disclosure_issues": len(issues),
+                "expiry": meta.get("expiry"),
+            }
+        )
+    return reports
+
+
+def _key(report: dict[str, Any]) -> tuple[str, str, str, str]:
+    return (
+        report["provider"],
+        report["repository"],
+        report["sha"],
+        report["action"],
+    )
+
+
+def _index(reports: list[dict[str, Any]]) -> tuple[dict[tuple[str, str, str, str], dict[str, Any]], int]:
+    out: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    duplicates = 0
+    for report in reports:
+        key = _key(report)
+        existing = out.get(key)
+        if existing is not None:
+            duplicates += 1
+            if (report.get("scanned_at") or "") >= (existing.get("scanned_at") or ""):
+                out[key] = report
+        else:
+            out[key] = report
+    return out, duplicates
+
+
+def _crawl_links(site: Path) -> dict[str, Any]:
+    checked = 0
+    broken = []
+    for page in sorted(site.rglob("*.html")):
+        try:
+            text = page.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for href in re.findall(r'href="([^"]+)"', text):
+            if href.startswith(("#", "http:", "https:", "mailto:", "javascript:", "data:")):
+                continue
+            checked += 1
+            if asset(site, href) is None:
+                broken.append({"page": page.relative_to(site).as_posix(), "href": href})
+    return {"checked": checked, "broken": broken}
+
+
+def compare_generations(
+    baseline_dir: str | Path,
+    candidate_dir: str | Path,
+    *,
+    resolutions: dict[str, dict[str, Any]] | None = None,
+    operational: dict[str, Any] | None = None,
+    now: str | None = None,
+) -> dict[str, Any]:
+    baseline_site = Path(baseline_dir)
+    candidate_site = Path(candidate_dir)
+    baseline_reports = load_reports(baseline_site)
+    candidate_reports = load_reports(candidate_site)
+    baseline, baseline_dupes = _index(baseline_reports)
+    candidate, candidate_dupes = _index(candidate_reports)
+    resolutions = resolutions or {}
+    discrepancies: list[dict[str, Any]] = []
+
+    def add(kind: str, key: tuple[str, str, str, str] | None, **details: Any) -> None:
+        ident = _digest(_canonical({"kind": kind, "key": key, "details": details}))[:12]
+        resolution = resolutions.get(ident) or resolutions.get(
+            "|".join(key) if key else ident
+        ) or {}
+        discrepancies.append(
+            {
+                "id": ident,
+                "kind": kind,
+                "provider": key[0] if key else None,
+                "repository": key[1] if key else None,
+                "sha": key[2] if key else None,
+                "action": key[3] if key else None,
+                "details": details,
+                "owner": resolution.get("owner"),
+                "resolution": resolution.get("resolution"),
+                "status": resolution.get("status", "open"),
+            }
+        )
+
+    # Primary join is provider/repo/exact SHA/action.  Legacy advisory reports
+    # may lack a requested consumer action; match them uniquely by exact SHA to
+    # a candidate action and record the advisory-vs-enforced difference.
+    pairs: list[tuple[tuple[str, str, str, str], dict[str, Any], dict[str, Any]]] = []
+    used_candidate: set[tuple[str, str, str, str]] = set()
+    used_baseline: set[tuple[str, str, str, str]] = set()
+    for key in sorted(set(baseline) & set(candidate)):
+        pairs.append((key, baseline[key], candidate[key]))
+        used_baseline.add(key)
+        used_candidate.add(key)
+    candidate_by_sha: dict[tuple[str, str, str], list[tuple[tuple[str, str, str, str], dict[str, Any]]]] = {}
+    for ckey, report in candidate.items():
+        if ckey in used_candidate:
+            continue
+        candidate_by_sha.setdefault((ckey[0], ckey[1], ckey[2]), []).append((ckey, report))
+    for bkey in sorted(set(baseline) - used_baseline):
+        old = baseline[bkey]
+        if not old["advisory"]:
+            continue
+        options = candidate_by_sha.get((bkey[0], bkey[1], bkey[2]), [])
+        options = [(k, r) for k, r in options if k not in used_candidate]
+        if len(options) == 1:
+            ckey, new = options[0]
+            pairs.append((ckey, old, new))
+            used_candidate.add(ckey)
+            used_baseline.add(bkey)
+    matched = 0
+    compared_specs = Counter()
+    coverage_deltas = []
+    advisory_vs_enforced = 0
+    stale_or_incomplete_favorable = []
+    unresolved_disclosures = []
+    signature_failures = []
+    outcome_changes = []
+    for key, old, new in pairs:
+        matched += 1
+        old_spec, new_spec = old["spec"], new["spec"]
+        comparable = old_spec == new_spec
+        compared_specs["comparable" if comparable else "different_spec"] += 1
+        if old["advisory"] != new["advisory"]:
+            advisory_vs_enforced += 1
+        if old["tool_gaps"] != new["tool_gaps"] or old["complete"] != new["complete"]:
+            coverage_deltas.append(
+                {
+                    "provider": key[0],
+                    "repository": key[1],
+                    "sha": key[2],
+                    "action": key[3],
+                    "baseline_gaps": old["tool_gaps"],
+                    "candidate_gaps": new["tool_gaps"],
+                    "baseline_complete": old["complete"],
+                    "candidate_complete": new["complete"],
+                }
+            )
+        outcome_differs = (
+            (old["outcome"] is not None and new["outcome"] is not None and old["outcome"] != new["outcome"])
+            or old["risk"] != new["risk"]
+        )
+        if outcome_differs:
+            outcome_changes.append(
+                {
+                    "provider": key[0],
+                    "repository": key[1],
+                    "sha": key[2],
+                    "action": key[3],
+                    "baseline": {"risk": old["risk"], "outcome": old["outcome"]},
+                    "candidate": {"risk": new["risk"], "outcome": new["outcome"]},
+                }
+            )
+            add(
+                "outcome_difference",
+                key,
+                baseline={"risk": old["risk"], "outcome": old["outcome"], "spec": old_spec},
+                candidate={"risk": new["risk"], "outcome": new["outcome"], "spec": new_spec},
+                comparable_spec=comparable,
+            )
+        elif not comparable:
+            add("spec_difference", key, baseline_spec=old_spec, candidate_spec=new_spec)
+        if new["outcome"] == "ALLOW" and (
+            not new["complete"] or new["tool_gaps"] or new["missing_checks"]
+        ):
+            stale_or_incomplete_favorable.append(
+                {
+                    "repository": key[1],
+                    "sha": key[2],
+                    "action": key[3],
+                    "tool_gaps": new["tool_gaps"],
+                    "missing_checks": new["missing_checks"],
+                }
+            )
+            add("incomplete_favorable_authorization", key)
+        if not new["pii_redacted"] or new["disclosure_issues"]:
+            unresolved_disclosures.append(
+                {
+                    "repository": key[1],
+                    "sha": key[2],
+                    "path": new["path"],
+                    "issues": new["disclosure_issues"],
+                    "pii_redacted": new["pii_redacted"],
+                }
+            )
+            add("unresolved_disclosure", key, path=new["path"])
+        if old["signature_present"] and not new["signature_present"]:
+            signature_failures.append(
+                {"repository": key[1], "sha": key[2], "path": new["path"]}
+            )
+            add("missing_signature", key, path=new["path"])
+
+    missing_in_candidate = sorted(set(baseline) - used_baseline)
+    extra_in_candidate = sorted(set(candidate) - used_candidate)
+    for key in missing_in_candidate:
+        add("missing_in_candidate", key, baseline_path=baseline[key]["path"])
+    for key in extra_in_candidate:
+        add("extra_in_candidate", key, candidate_path=candidate[key]["path"])
+    baseline_shas: dict[str, set[str]] = {}
+    candidate_shas: dict[str, set[str]] = {}
+    for r in baseline_reports:
+        baseline_shas.setdefault(r["repository"], set()).add(r["sha"])
+    for r in candidate_reports:
+        candidate_shas.setdefault(r["repository"], set()).add(r["sha"])
+    unmatched_revisions = []
+    for repo in sorted(set(baseline_shas) | set(candidate_shas)):
+        old_shas = baseline_shas.get(repo, set())
+        new_shas = candidate_shas.get(repo, set())
+        if old_shas != new_shas:
+            unmatched_revisions.append(
+                {
+                    "repository": repo,
+                    "baseline_only": sorted(old_shas - new_shas),
+                    "candidate_only": sorted(new_shas - old_shas),
+                }
+            )
+    baseline_links = _crawl_links(baseline_site)
+    candidate_links = _crawl_links(candidate_site)
+    for broken in candidate_links["broken"]:
+        add("broken_link", None, **broken)
+    baseline_policy = sorted(
+        {r["spec"]["ruleset"] for r in baseline_reports if r["spec"]["ruleset"]}
+    )
+    candidate_policy = sorted(
+        {r["spec"]["ruleset"] for r in candidate_reports if r["spec"]["ruleset"]}
+    )
+    open_discrepancies = [d for d in discrepancies if d["status"] != "resolved"]
+    candidate_allow = sum(1 for r in candidate.values() if r["outcome"] == "ALLOW")
+    baseline_allow = sum(1 for r in baseline.values() if r["outcome"] == "ALLOW")
+    report = {
+        "schema": "shadow-reconciliation",
+        "schema_version": 1,
+        "now": now,
+        "baseline": {
+            "site": str(baseline_site),
+            "reports": len(baseline_reports),
+            "unique": len(baseline),
+            "duplicates": baseline_dupes,
+            "files": sum(1 for p in baseline_site.rglob("*") if p.is_file()),
+            "bytes": sum(p.stat().st_size for p in baseline_site.rglob("*") if p.is_file()),
+            "links": baseline_links,
+            "rulesets": baseline_policy,
+        },
+        "candidate": {
+            "site": str(candidate_site),
+            "reports": len(candidate_reports),
+            "unique": len(candidate),
+            "duplicates": candidate_dupes,
+            "files": sum(1 for p in candidate_site.rglob("*") if p.is_file()),
+            "bytes": sum(p.stat().st_size for p in candidate_site.rglob("*") if p.is_file()),
+            "links": candidate_links,
+            "rulesets": candidate_policy,
+        },
+        "summary": {
+            "matched": matched,
+            "baseline_only": len(missing_in_candidate),
+            "candidate_only": len(extra_in_candidate),
+            "comparable_specs": compared_specs.get("comparable", 0),
+            "different_specs": compared_specs.get("different_spec", 0),
+            "advisory_vs_enforced": advisory_vs_enforced,
+            "coverage_deltas": len(coverage_deltas),
+            "outcome_changes": len(outcome_changes),
+            "baseline_allow": baseline_allow,
+            "candidate_allow": candidate_allow,
+            "incomplete_favorable": len(stale_or_incomplete_favorable),
+            "unresolved_disclosures": len(unresolved_disclosures),
+            "signature_failures": len(signature_failures),
+            "broken_links": len(candidate_links["broken"]),
+            "discrepancies": len(discrepancies),
+            "open_discrepancies": len(open_discrepancies),
+        },
+        "discrepancies": discrepancies,
+        "unmatched_revisions": unmatched_revisions,
+        "coverage_deltas": coverage_deltas,
+        "outcome_changes": outcome_changes,
+        "incomplete_favorable": stale_or_incomplete_favorable,
+        "unresolved_disclosures": unresolved_disclosures,
+        "signature_failures": signature_failures,
+        "operational": operational or {
+            "baseline": {},
+            "candidate": {},
+            "notes": "p95 latency, queue age, storage and cost were not supplied",
+        },
+        "signature_policy": {
+            "baseline_rulesets": baseline_policy,
+            "candidate_rulesets": candidate_policy,
+            "candidate_signed_reports": sum(
+                1 for r in candidate.values() if r["signature_present"]
+            ),
+            "candidate_unsigned_reports": sum(
+                1 for r in candidate.values() if not r["signature_present"]
+            ),
+        },
+    }
+    return report
+
+
+def to_markdown(report: dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        "# Shadow comparison",
+        "",
+        "| Metric | Baseline | Candidate |",
+        "| --- | ---: | ---: |",
+        f"| Reports | {report['baseline']['reports']} | {report['candidate']['reports']} |",
+        f"| Unique keys | {report['baseline']['unique']} | {report['candidate']['unique']} |",
+        f"| Files | {report['baseline']['files']} | {report['candidate']['files']} |",
+        f"| Bytes | {report['baseline']['bytes']} | {report['candidate']['bytes']} |",
+        f"| ALLOW outcomes | {s['baseline_allow']} | {s['candidate_allow']} |",
+        f"| Broken links | {len(report['baseline']['links']['broken'])} | {s['broken_links']} |",
+        "",
+        "Color/outcome totals are not proof of equivalence. Matched reports by "
+        "provider, repository, exact commit, action and spec are compared below.",
+        "",
+        f"- Matched keys: {s['matched']} · baseline-only: {s['baseline_only']} · candidate-only: {s['candidate_only']}",
+        f"- Comparable specs: {s['comparable_specs']} · different specs: {s['different_specs']}",
+        f"- Advisory vs enforced: {s['advisory_vs_enforced']}",
+        f"- Coverage deltas: {s['coverage_deltas']} · outcome changes: {s['outcome_changes']}",
+        f"- Incomplete favorable authorizations: {s['incomplete_favorable']}",
+        f"- Unresolved disclosures: {s['unresolved_disclosures']} · signature failures: {s['signature_failures']}",
+        f"- Discrepancies: {s['discrepancies']} (open: {s['open_discrepancies']})",
+        "",
+        "## Discrepancies",
+        "",
+    ]
+    if report["discrepancies"]:
+        lines.append("| ID | Kind | Repository | SHA | Action | Owner | Resolution | Status |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        for d in report["discrepancies"]:
+            lines.append(
+                f"| {d['id']} | {d['kind']} | {d['repository'] or ''} | "
+                f"{(d['sha'] or '')[:12]} | {d['action'] or ''} | "
+                f"{d['owner'] or 'unassigned'} | {d['resolution'] or 'requires review'} | {d['status']} |"
+            )
+    else:
+        lines.append("No discrepancies found.")
+    lines.extend(["", "## Unmatched revisions", ""])
+    if report["unmatched_revisions"]:
+        for item in report["unmatched_revisions"]:
+            lines.append(
+                f"- {item['repository']}: baseline-only {item['baseline_only']} · candidate-only {item['candidate_only']}"
+            )
+    else:
+        lines.append("None.")
+    lines.extend(["", "## Operational inputs", "", f"`{json.dumps(report['operational'], sort_keys=True)}`"])
+    return "\n".join(lines) + "\n"
+
+
+def go_no_go(
+    report: dict[str, Any], evidence: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Evaluate the go/no-go checklist; any unmet or unknown gate is a blocker."""
+    evidence = evidence or {}
+    summary = report.get("summary", {})
+    items: list[dict[str, Any]] = []
+
+    def item(gate_id: str, label: str, passed: bool | None, detail: str = ""):
+        items.append(
+            {
+                "id": gate_id,
+                "label": label,
+                "passed": passed,
+                "blocker": passed is not True,
+                "detail": detail,
+            }
+        )
+
+    def gate(*keys: str) -> bool | None:
+        values = [evidence.get(key) for key in keys]
+        if any(value is None for value in values):
+            return None
+        return all(value is True for value in values)
+
+    historical = gate("historical_accounted", "urls_preserved")
+    item(
+        "historical_accounted",
+        "Historical snapshot accounted for, URLs preserved, zero unresolved public signature/link failures",
+        (
+            historical
+            and summary.get("broken_links", 0) == 0
+            and summary.get("signature_failures", 0) == 0
+        )
+        if historical is not None
+        else None,
+        f"broken_links={summary.get('broken_links')} signature_failures={summary.get('signature_failures')}",
+    )
+    item(
+        "verifier_released",
+        "New verifier released and trust migration tested on supported clients, including historical reports",
+        gate("verifier_released", "trust_migration_tested"),
+        "requires verifier_released and trust_migration_tested",
+    )
+    item(
+        "zero_unexplained_differences",
+        "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields",
+        (
+            summary.get("open_discrepancies", 0) == 0
+            and summary.get("incomplete_favorable", 0) == 0
+            and summary.get("unresolved_disclosures", 0) == 0
+        ),
+        f"open={summary.get('open_discrepancies')} incomplete_favorable={summary.get('incomplete_favorable')} disclosures={summary.get('unresolved_disclosures')}",
+    )
+    item(
+        "isolation_and_budget",
+        "Isolation, budgets, owner-approved freshness targets, sustained throughput and backlog recovery demonstrated under measured load",
+        gate("isolation_demonstrated", "throughput_demonstrated", "freshness_approved"),
+        "requires isolation, throughput and freshness evidence",
+    )
+    item(
+        "publication_and_rollback",
+        "Signed publication and atomic switch tested with failures at each step; independent rollback and restore drills passed",
+        gate("signed_publication_tested", "rollback_drills_passed", "restore_drills_passed"),
+        "requires publication, rollback and restore drill evidence",
+    )
+    item(
+        "operations_owner",
+        "Operational owner, incident contact, private monitoring, alert tests, hosting limits, retention and budget agreed",
+        gate(
+            "operations_owner_agreed",
+            "monitoring_agreed",
+            "hosting_limits_agreed",
+            "retention_agreed",
+            "budget_agreed",
+        ),
+        "requires owner/monitoring/hosting/retention/budget agreement",
+    )
+    item(
+        "domain_and_approval",
+        "Public domain and TLS checked, docs updated, previous generation retained, actual approval and change window recorded",
+        gate(
+            "domain_tls_checked",
+            "docs_updated",
+            "previous_generation_retained",
+            "approval_recorded",
+        ),
+        "requires domain/TLS, docs, retained generation and approval evidence",
+    )
+    blockers = [i["id"] for i in items if i["blocker"]]
+    return {
+        "schema": "go-no-go",
+        "schema_version": 1,
+        "ready": not blockers,
+        "blockers": blockers,
+        "checklist": items,
+    }
+
+
+REHEARSAL_MATRIX = [
+    ("expired_signature", "tests.test_release.ReleaseTests.test_manifest_verification_tamper_identity_expiry_rollback_and_recovery"),
+    ("stale_pointer", "tests.test_release.ReleaseTests.test_changed_head_during_approval_blocks_pointer"),
+    ("interrupted_upload", "tests.test_release.ReleaseTests.test_interrupted_upload_and_failed_pointer_leave_previous_intact"),
+    ("provider_outage", "tests.test_discovery.DiscoveryTests.test_rate_limit_preserves_checkpoint_and_resumes"),
+    ("source_withdrawal", "tests.test_release.ReleaseTests.test_withdrawal_publishes_signed_record_and_removes_current_object"),
+    ("failed_signing", "tests.test_shadow.ShadowTests.test_failed_signing_leaves_pointer_intact"),
+    ("disk_pressure", "tests.test_operations.HealthTests.test_components_fresh_stale_queue_and_no_work"),
+    ("backup_recovery", "tests.test_operations.BackupRestoreGcCostTests.test_backup_restore_rehearsal_corruption_and_lock"),
+]
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--resolutions", type=Path)
+    parser.add_argument("--operational", type=Path)
+    parser.add_argument("--format", choices=["json", "markdown"], default="json")
+    args = parser.parse_args(argv)
+    resolutions = (
+        json.loads(args.resolutions.read_bytes()) if args.resolutions else None
+    )
+    operational = (
+        json.loads(args.operational.read_bytes()) if args.operational else None
+    )
+    report = compare_generations(
+        args.baseline,
+        args.candidate,
+        resolutions=resolutions,
+        operational=operational,
+    )
+    if args.format == "markdown":
+        print(to_markdown(report), end="")
+    else:
+        print(json.dumps(report, sort_keys=True, indent=2))
+    return 0 if report["summary"]["open_discrepancies"] == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

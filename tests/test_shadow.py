@@ -1,0 +1,297 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from rb_service import disclosure, release, shadow
+from rb_service.db import State
+from rb_service.origin import LocalOrigin
+from rb_service.publish import Publisher
+from rb_service.release import ReleaseError, publish_release
+from rb_service.sources import legacy, target
+
+REPO = "owner/model"
+A = "a" * 40
+B = "b" * 40
+TS = "2026-12-17T10:00:00Z"
+NOW = 1797501900.0
+
+
+def report(
+    repo=REPO,
+    sha=A,
+    *,
+    risk="YELLOW",
+    outcome="REVIEW",
+    complete=True,
+    tools=None,
+    enforced=True,
+    findings=None,
+    version="9.9.9",
+):
+    decision = (
+        {
+            "schema": "decision",
+            "schema_version": 1,
+            "risk": risk,
+            "action": "download",
+            "enforcement": "enforced",
+            "outcome": outcome,
+            "missing_checks": [],
+        }
+        if enforced
+        else {}
+    )
+    doc = {
+        "schema": "report",
+        "schema_version": 2,
+        "version": version,
+        "verdict": risk,
+        "risk": risk,
+        "findings": findings or [],
+        "counts": {"medium": 1},
+        "meta": {
+            "target": target(repo),
+            "commit": sha,
+            "scanned_at": TS,
+            "complete": complete,
+            "ruleset": "r1",
+            "ruleset_version": "1.0.0",
+            "profile": "balanced",
+            "pii_redacted": True,
+            "tools": tools if tools is not None else {"agent": {"ok": True}},
+        },
+    }
+    if enforced:
+        doc.update(action="download", decision=decision, meta={**doc["meta"], "action": "download", "outcome": outcome})
+    return doc
+
+
+def write_report(site: Path, rel: str, doc: dict, *, bundle=True):
+    path = site / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(json.dumps(doc).encode())
+    if bundle:
+        bundle_path = site / (rel[:-5] + ".sigstore.json")
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(b"bundle")
+
+
+class ShadowTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.baseline = self.root / "baseline"
+        self.candidate = self.root / "candidate"
+        self.baseline.mkdir()
+        self.candidate.mkdir()
+        (self.baseline / "index.html").write_text(
+            '<a href="results/owner/model@' + A + '.json">r</a>'
+        )
+        # Matched, comparable, advisory vs enforced only.
+        write_report(self.baseline, f"results/owner/model@{A}.json", report(enforced=False))
+        write_report(self.candidate, f"evidence/owner/model/{A}/base.json", report(enforced=True))
+        # Outcome difference.
+        write_report(self.baseline, f"results/owner/out@{B}.json", report(repo="owner/out", sha=B, risk="GREEN", outcome=None, enforced=False))
+        write_report(self.candidate, f"evidence/owner/out/{B}/out.json", report(repo="owner/out", sha=B, risk="RED", outcome="BLOCK"))
+        # Coverage delta only.
+        write_report(self.baseline, f"results/owner/cov@{A}.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}}))
+        write_report(self.candidate, f"evidence/owner/cov/{A}/cov.json", report(repo="owner/cov", sha=A, tools={"agent": {"ok": True}, "osv": {"ok": False}}))
+        # Incomplete favorable authorization.
+        write_report(self.baseline, f"results/owner/allow@{A}.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW"))
+        write_report(self.candidate, f"evidence/owner/allow/{A}/allow.json", report(repo="owner/allow", sha=A, risk="GREEN", outcome="ALLOW", complete=False))
+        # Unresolved disclosure (seeded secret).
+        secret = "token ghp_" + "a" * 24
+        write_report(self.baseline, f"results/owner/secret@{A}.json", report(repo="owner/secret", sha=A))
+        write_report(
+            self.candidate,
+            f"evidence/owner/secret/{A}/secret.json",
+            report(repo="owner/secret", sha=A, findings=[{"rule": "r", "severity": "high", "message": secret}]),
+        )
+        # Missing signature.
+        write_report(self.baseline, f"results/owner/sig@{A}.json", report(repo="owner/sig", sha=A), bundle=True)
+        write_report(self.candidate, f"evidence/owner/sig/{A}/sig.json", report(repo="owner/sig", sha=A), bundle=False)
+        # Missing in candidate.
+        write_report(self.baseline, f"results/owner/missing@{A}.json", report(repo="owner/missing", sha=A))
+        # Extra in candidate.
+        write_report(self.candidate, f"evidence/owner/extra/{A}/extra.json", report(repo="owner/extra", sha=A))
+        # Unmatched revisions for one repo.
+        write_report(self.baseline, f"results/owner/moved@{A}.json", report(repo="owner/moved", sha=A))
+        write_report(self.candidate, f"evidence/owner/moved/{B}/moved.json", report(repo="owner/moved", sha=B))
+        # Broken link in candidate page.
+        broken = self.candidate / "repo" / "broken.html"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text('<a href="/missing-file.json">broken</a>')
+
+    def test_compare_discrepancies_resolutions_and_markdown(self):
+        result = shadow.compare_generations(self.baseline, self.candidate)
+        self.assertEqual(result["schema"], "shadow-reconciliation")
+        self.assertGreater(result["summary"]["matched"], 5)
+        self.assertGreater(result["summary"]["advisory_vs_enforced"], 0)
+        self.assertGreater(result["summary"]["coverage_deltas"], 0)
+        self.assertEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertEqual(result["summary"]["unresolved_disclosures"], 1)
+        self.assertEqual(result["summary"]["signature_failures"], 1)
+        self.assertEqual(result["summary"]["broken_links"], 1)
+        kinds = {d["kind"] for d in result["discrepancies"]}
+        for kind in (
+            "outcome_difference",
+            "incomplete_favorable_authorization",
+            "unresolved_disclosure",
+            "missing_signature",
+            "missing_in_candidate",
+            "extra_in_candidate",
+            "broken_link",
+        ):
+            self.assertIn(kind, kinds)
+        for d in result["discrepancies"]:
+            self.assertIn("owner", d)
+            self.assertIn("resolution", d)
+            self.assertEqual(d["status"], "open")
+        self.assertTrue(any(u["repository"] == "owner/moved" for u in result["unmatched_revisions"]))
+        # Resolve all discrepancies by id; open count drops to zero.
+        resolutions = {
+            d["id"]: {"owner": "operator", "resolution": "reviewed", "status": "resolved"}
+            for d in result["discrepancies"]
+        }
+        resolved = shadow.compare_generations(
+            self.baseline, self.candidate, resolutions=resolutions
+        )
+        self.assertEqual(resolved["summary"]["open_discrepancies"], 0)
+        markdown = shadow.to_markdown(result)
+        self.assertIn("# Shadow comparison", markdown)
+        self.assertIn("Color/outcome totals are not proof of equivalence", markdown)
+        self.assertIn("unassigned", markdown)
+
+    def test_go_no_go_gates(self):
+        result = shadow.compare_generations(self.baseline, self.candidate)
+        gates = shadow.go_no_go(result)
+        self.assertFalse(gates["ready"])
+        self.assertIn("zero_unexplained_differences", gates["blockers"])
+        self.assertIn("historical_accounted", gates["blockers"])
+        resolutions = {
+            d["id"]: {"owner": "operator", "resolution": "reviewed", "status": "resolved"}
+            for d in result["discrepancies"]
+        }
+        # Even with discrepancies resolved, incomplete favorable/disclosure counts
+        # are summary facts, so build a clean report for the pass path.
+        clean = {
+            "summary": {
+                "broken_links": 0,
+                "signature_failures": 0,
+                "open_discrepancies": 0,
+                "incomplete_favorable": 0,
+                "unresolved_disclosures": 0,
+            }
+        }
+        evidence = {
+            "historical_accounted": True,
+            "urls_preserved": True,
+            "verifier_released": True,
+            "trust_migration_tested": True,
+            "isolation_demonstrated": True,
+            "throughput_demonstrated": True,
+            "freshness_approved": True,
+            "signed_publication_tested": True,
+            "rollback_drills_passed": True,
+            "restore_drills_passed": True,
+            "operations_owner_agreed": True,
+            "monitoring_agreed": True,
+            "hosting_limits_agreed": True,
+            "retention_agreed": True,
+            "budget_agreed": True,
+            "domain_tls_checked": True,
+            "docs_updated": True,
+            "previous_generation_retained": True,
+            "approval_recorded": True,
+        }
+        ready = shadow.go_no_go(clean, evidence)
+        self.assertTrue(ready["ready"], ready["blockers"])
+        self.assertEqual(ready["blockers"], [])
+        partial = dict(evidence, verifier_released=False)
+        blocked = shadow.go_no_go(clean, partial)
+        self.assertFalse(blocked["ready"])
+        self.assertIn("verifier_released", blocked["blockers"])
+        # Unknown evidence is a blocker, not a pass.
+        unknown = shadow.go_no_go(clean, {})
+        self.assertFalse(unknown["ready"])
+        self.assertTrue(all(item["passed"] is None for item in unknown["checklist"] if item["id"] != "zero_unexplained_differences"))
+        self.assertTrue(all(entry[1].startswith("tests.") for entry in shadow.REHEARSAL_MATRIX))
+
+    def test_failed_signing_leaves_pointer_intact(self):
+        state = State(self.root / "state.sqlite3")
+        self.addCleanup(state.close)
+        origin = LocalOrigin(self.root / "origin")
+        raw = json.dumps(report()).encode()
+        check = disclosure.disclosure_check(raw)
+        state.record_observation(REPO, A, observed_at=TS)
+        attempt = state.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at=TS,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "scanned_sha": A, "report_digest": check["raw_digest"], "action": "download", "outcome": "REVIEW"},
+            verdict="YELLOW",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/x.json",
+        )
+        state.record_approval(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=check["raw_digest"],
+            disclosure_digest=check["public_digest"],
+            reviewer="reviewer",
+            policy_revision="p1",
+            decision="approved",
+            action="download",
+            head_generation=1,
+            spec_hash="s" * 64,
+            release_policy="release-1",
+        )
+        entry = {
+            "attempt_id": attempt,
+            "repo": REPO,
+            "sha": A,
+            "action": "download",
+            "head_generation": 1,
+            "spec_hash": "s" * 64,
+            "release_policy": "release-1",
+            "raw_bytes": raw,
+            "disclosure_digest": check["public_digest"],
+            "raw_digest": check["raw_digest"],
+        }
+
+        class FakeSigner:
+            def sign(self, data):
+                return b"bundle"
+
+            def verify(self, data, bundle):
+                return bundle == b"bundle"
+
+        class FailingSigner(FakeSigner):
+            def sign(self, data):
+                raise ReleaseError("signing_failed")
+
+        first = publish_release(
+            state, origin, FakeSigner(), FakeSigner(),
+            authority="auth", fencing_token="t1", entries=[entry],
+            now=NOW, expected_previous_digest=None,
+        )
+        pointer_before = origin.pointer()
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                state, origin, FailingSigner(), FakeSigner(),
+                authority="auth", fencing_token="t1", entries=[entry],
+                now=NOW + 10, expected_previous_digest=origin.pointer_digest(),
+            )
+        self.assertEqual(ctx.exception.code, "signing_failed")
+        self.assertEqual(origin.pointer(), pointer_before)
+        self.assertEqual(json.loads(origin.pointer())["generation"], first["generation"])
+
+
+if __name__ == "__main__":
+    unittest.main()
