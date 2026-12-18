@@ -21,7 +21,7 @@ for file in ops/tools/index*.txt; do
 done
 install -m600 rb_service/*.py "$d/app/rb_service/"
 install -m600 ops/relay.py ops/scan.sh "$d/app/ops/"
-install -m600 ops/repobeagle-* "$units/"
+install -m600 ops/repobeagle-local.service ops/repobeagle-pilot.{service,timer} "$units/"
 systemctl --user daemon-reload
 systemctl --user enable repobeagle-local.service repobeagle-pilot.timer
 systemctl --user restart repobeagle-local.service
