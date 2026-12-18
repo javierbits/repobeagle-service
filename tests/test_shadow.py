@@ -179,6 +179,9 @@ class ShadowTests(unittest.TestCase):
         # are summary facts, so build a clean report for the pass path.
         clean = {
             "summary": {
+                "baseline_reports": 1,
+                "candidate_reports": 1,
+                "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
                 "open_discrepancies": 0,
@@ -219,6 +222,22 @@ class ShadowTests(unittest.TestCase):
         self.assertFalse(unknown["ready"])
         self.assertTrue(all(item["passed"] is None for item in unknown["checklist"] if item["id"] != "zero_unexplained_differences"))
         self.assertTrue(all(entry[1].startswith("tests.") for entry in shadow.REHEARSAL_MATRIX))
+        # Missing summary/inputs cannot satisfy gates.
+        blocked_empty = shadow.go_no_go({}, evidence)
+        self.assertFalse(blocked_empty["ready"])
+        self.assertIn("zero_unexplained_differences", blocked_empty["blockers"])
+        self.assertIn("historical_accounted", blocked_empty["blockers"])
+        # Missing site directories and malformed reports are surfaced.
+        missing_dir = self.root / "missing-site"
+        with self.assertRaisesRegex(ValueError, "missing site directory"):
+            shadow.compare_generations(self.baseline, missing_dir)
+        malformed = self.root / "malformed"
+        (malformed / "results").mkdir(parents=True)
+        (malformed / "results" / "bad.json").write_text("{not json")
+        result = shadow.compare_generations(self.baseline, malformed)
+        self.assertGreaterEqual(result["summary"]["parse_errors"], 1)
+        self.assertIn("invalid_report", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, evidence)["ready"])
 
     def test_failed_signing_leaves_pointer_intact(self):
         state = State(self.root / "state.sqlite3")

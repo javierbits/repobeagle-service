@@ -88,10 +88,16 @@ branches before this handback:
   incremental counts; blank queries do not fetch all shards; docs remove the
   unsupported O(1) claim and disclose prefix/bucket worst-case work and
   unmeasured browser memory.
+- **Second Codex review findings:** admission role always carries the configured
+  non-legacy spec into queue rows (claimable by workers); deferred candidates
+  remain eligible for reconsideration after a hold clears; shadow comparison
+  rejects missing directories/malformed reports and go/no-go requires all
+  summary counters and non-empty inputs; role units and `run_role` hold a shared
+  `writer.lock` so backup/upgrade exclusive locks fence active writers.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **163 tests passed on Python 3.11 and
+- Local full suite after final edits: **166 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
