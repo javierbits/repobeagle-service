@@ -357,6 +357,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("cannot detect poisoned tensors", html_text)
         self.assertIn("Content-Security-Policy", html_text)
         self.assertIn('name="viewport"', html_text)
+        self.assertIn("header a,header strong{white-space:nowrap}", html_text)
         self.assertIn("Verification:", html_text)
         # No dangerous URL schemes in href attributes.
         for href in re.findall(r'href="([^"]*)"', html_text):

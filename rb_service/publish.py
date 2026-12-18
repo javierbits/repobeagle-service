@@ -1588,7 +1588,7 @@ def page(
 STYLE = """<style>
 body{max-width:70rem;margin:auto;padding:1.5rem 5%;font:16px/1.6 system-ui;color:var(--fg,#172c3c);background:var(--surface,#f7faf9);overflow-wrap:anywhere}
 a{color:var(--accent,#075e61)}h1{font-size:clamp(1.45rem,4vw,2.1rem);letter-spacing:-.03em}
-header{display:flex;gap:.75rem;align-items:baseline;margin-bottom:1rem}header strong{white-space:nowrap}
+header{display:flex;flex-wrap:wrap;gap:.25rem .75rem;align-items:baseline;margin-bottom:1rem}header a,header strong{white-space:nowrap}
 .skip{position:absolute;left:-999px}.skip:focus{left:1rem;top:1rem;background:#fff;padding:.5rem}
 input,select,button{padding:.6rem;font:inherit;border:1px solid #94abae;border-radius:.35rem;max-width:100%}
 button{color:#fff;background:#095653;cursor:pointer}button:disabled{background:#668184;cursor:default}
