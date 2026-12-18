@@ -3,6 +3,7 @@
 [![RepoBeagle self-scan at 8fa94f7, YELLOW](assets/repobeagle.svg)](#self-scan)
 [![Service CI](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml)
 [![Python 3.11 and 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](#requirements)
+[![License](https://img.shields.io/badge/License-Apache--2.0-F5C2E7)](LICENSE)
 [![Public index](https://img.shields.io/badge/RepoBeagle-public%20index-14D4C5)](https://repobeagle.javierbits.com/)
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/javierbits)
 
@@ -107,3 +108,7 @@ Use this directory for local preview only. Production promotion requires separat
 ## Self-scan
 
 The RepoBeagle badge shows a **snapshot** of [`8fa94f7`](https://github.com/javierbits/repobeagle-service/commit/8fa94f73f515bc604aaa8ecbc2c447d7bdd952a8). RepoBeagle v1.205.1 reported **YELLOW** with 0 critical, 0 high, 6 medium and 27 low findings. The balanced scan ran on a local export with OSV and GitHub trust lookups disabled. The CI badge tracks tests on `main` separately.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Hosted service access, third-party scan data, and report reuse may be subject to separate terms.
