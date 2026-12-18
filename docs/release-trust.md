@@ -92,8 +92,11 @@
   immutable object and manifest writes verify/reuse existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the
   revoked repo/SHA from current objects, records the withdrawal with a
-  reference to the prior manifest digest, updates the pointer, invalidates the
-  assessment and records an outbox event.
+  reference to the prior manifest digest, updates the pointer, and then
+  atomically revokes approvals, invalidates the SHA's assessment and settles
+  the withdrawal marker in one SQLite transaction; a prepared marker blocks
+  competing withdrawals for the same repo/SHA. The receipt is written before
+  the outbox event.
 - `origin.LocalOrigin` provides the provider-neutral operations needed later
   for object storage/CDN: immutable put with read-back verification, get,
   metadata, audit listing, atomic generation pointer CAS and operator rollback.
