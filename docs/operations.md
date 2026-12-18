@@ -13,12 +13,17 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job |
 | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled` |
-| Health | `repobeagle-health.service/.timer` | 2 min after completion | Read-only aggregated check |
+| Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
 Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
 a per-role `flock`, minimal `env -i`, `UMask=0077`, `NoNewPrivileges`,
 `MemoryMax`, `CPUQuota`, `TasksMax` and `TimeoutStartSec`. No approval keys are
-passed to timers.
+passed to timers. The stock health unit clears inherited environment
+variables. It supplies none of `RB_REQUIRE_SIGNED=1`, `RB_RELEASE_PUBLIC_KEY`,
+`RB_RELEASE_AUTHORITY` or `RB_OBSERVER_DB`. Before relying on it for
+production readiness, explicitly wire the approved public verifier settings
+and observer path through the clean environment and test rejection of
+missing and wrong signatures. Never supply a signing key to health checks.
 
 Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
 **Every outward action defaults off** (`observe_only: true`,
@@ -30,11 +35,19 @@ explicitly after reviewing the mode file.
 
 ## Versioned upgrade and rollback
 
+Before upgrade, confirm the backup process has a separate, privately
+provisioned `RB_BACKUP_SIGNING_KEY` and rehearse restore with the matching
+key. The script can proceed with a checksum-only backup if the key is
+absent. The restore CLI rejects that inventory. Preserve a verified backup
+independently and record the current commit, installed units and mode file.
+The example units use the default data directory even if the script receives
+a custom path.
+
 ```bash
 # From a reviewed checkout, with a private existing backup destination:
 bash ops/upgrade.sh upgrade --backup-dir /private/backups
 # Roll back the active symlink to a verified previous release:
-bash ops/upgrade.sh rollback --release-id <id>
+bash ops/upgrade.sh rollback --release-id "$PREVIOUS_RELEASE_ID"
 ```
 
 `ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
@@ -46,6 +59,12 @@ atomically replaces the `current` symlink, installs units and restarts the
 safe timers. The prior release directory and pre-migration SQLite backup stay
 for rollback. A failed stage leaves `current` unchanged. Do not copy modules
 in place over a running service.
+
+Rollback switches code and attempts to restart timers. It does not revert
+SQLite migrations, installed unit files or modes. Check backward
+compatibility before invoking it. If incompatible, keep writers stopped
+and rehearse recovery of matching data and configuration privately first.
+Verify timer status explicitly because the script tolerates enable failures.
 
 ## Health, readiness and alerts
 
