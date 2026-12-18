@@ -264,7 +264,7 @@ def verify_manifest(
     if expires <= issued:
         raise ReleaseError("invalid_freshness")
     now = now if now is not None else datetime.now(UTC).timestamp()
-    if now > expires:
+    if now >= expires:
         raise ReleaseError("expired")
     if issued > now + 300:
         raise ReleaseError("issued_in_future")
@@ -311,10 +311,14 @@ def verify_manifest(
             previous = json.loads(previous_manifest.decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise ReleaseError("invalid_previous_manifest") from exc
-        previous_generation = previous.get("generation")
-        if not isinstance(previous_generation, int):
+        if not isinstance(previous, dict):
             raise ReleaseError("invalid_previous_manifest")
-        prev_digest = previous_digest or sha256_hex(previous_manifest)
+        previous_generation = previous.get("generation")
+        if type(previous_generation) is not int or previous_generation < 1:
+            raise ReleaseError("invalid_previous_manifest")
+        prev_digest = sha256_hex(previous_manifest)
+        if previous_digest is not None and previous_digest != prev_digest:
+            raise ReleaseError("previous_digest_mismatch")
         if generation <= previous_generation:
             raise ReleaseError("rollback_or_freeze_rejected")
         if generation != previous_generation + 1 or parent_digest != prev_digest:

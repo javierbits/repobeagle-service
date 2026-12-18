@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import time
 from collections import Counter
@@ -69,7 +70,11 @@ def _epoch(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            epoch = float(value)
+        except OverflowError:
+            return None
+        return epoch if math.isfinite(epoch) else None
     text = str(value).strip()
     try:
         dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
@@ -817,7 +822,7 @@ def go_no_go(
             return None
         return all(value is True for value in values)
 
-    historical = gate("historical_accounted", "urls_preserved")
+    historical = gate("historical_accounted", "urls_preserved", "signatures_verified")
     historical_counts = zero_counters("broken_links", "signature_failures")
     item(
         "historical_accounted",
@@ -825,13 +830,18 @@ def go_no_go(
         None
         if historical is None or historical_counts is None
         else bool(historical and historical_counts),
-        f"broken_links={summary.get('broken_links')} signature_failures={summary.get('signature_failures')}",
+        f"signatures_verified={evidence.get('signatures_verified')} broken_links={summary.get('broken_links')} signature_failures={summary.get('signature_failures')}",
     )
     item(
         "verifier_released",
         "New verifier released and trust migration tested on supported clients, including historical reports",
         gate("verifier_released", "trust_migration_tested"),
         "requires verifier_released and trust_migration_tested",
+    )
+    item(
+        "shadow_refresh_completed",
+        "Isolated shadow comparison covers a complete scheduled legacy refresh",
+        gate("shadow_refresh_completed"),
     )
     difference_counts = zero_counters(
         "open_discrepancies",
@@ -855,8 +865,8 @@ def go_no_go(
     item(
         "isolation_and_budget",
         "Isolation, budgets, owner-approved freshness targets, sustained throughput and backlog recovery demonstrated under measured load",
-        gate("isolation_demonstrated", "throughput_demonstrated", "freshness_approved"),
-        "requires isolation, throughput and freshness evidence",
+        gate("isolation_demonstrated", "throughput_demonstrated", "backlog_recovered", "freshness_approved"),
+        "requires isolation, throughput, backlog recovery and freshness evidence",
     )
     item(
         "publication_and_rollback",
@@ -870,11 +880,13 @@ def go_no_go(
         gate(
             "operations_owner_agreed",
             "monitoring_agreed",
+            "incident_contact_agreed",
+            "alerts_tested",
             "hosting_limits_agreed",
             "retention_agreed",
             "budget_agreed",
         ),
-        "requires owner/monitoring/hosting/retention/budget agreement",
+        "requires owner/contact/monitoring/hosting/retention/budget agreement and alert tests",
     )
     item(
         "domain_and_approval",
@@ -884,8 +896,9 @@ def go_no_go(
             "docs_updated",
             "previous_generation_retained",
             "approval_recorded",
+            "change_window_recorded",
         ),
-        "requires domain/TLS, docs, retained generation and approval evidence",
+        "requires domain/TLS, docs, retained generation and approval with change window",
     )
     blockers = [i["id"] for i in items if i["blocker"]]
     return {

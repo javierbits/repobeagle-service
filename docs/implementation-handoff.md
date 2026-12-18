@@ -277,17 +277,22 @@ branches before this handback:
 
 ## 3. Test results and CI status
 
+The following counts describe the original handoff. On 18 December, both
+offline jobs passed on the heads of #28–#35. On #36, head `bbfde6c` had
+zero checks and zero runs because the base CI repairs conflicted in
+`ops/backup.py`. The workflow listens to pull requests and pushes to main
+only. Syncing #35 into the topic branch at `e6067e6` preserved the exact
+tree, cleared the conflict and passed both jobs in [run 50250814766](https://github.com/javierbits/repobeagle-service/actions/runs/50250814766).
+Check each subsequent head with `gh pr checks 36` before integration.
+
+### Original offline snapshot
+
 - Local full suite after final edits: **272 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
-  also passed. CI is refreshed when the hardening commits are pushed. Baseline
+  also passed. Baseline
   was 25 tests.
 - Shell syntax: `for f in ops/*.sh; do bash -n "$f"; done` passed.
-- CI status: the workflow runs on `pull_request` and `push` to `main`. Earlier
-  stacked PRs had green offline checks, but GitHub reported zero check runs
-  and zero commit statuses for the latest hardening commit on PR #36 at the
-  time of this handoff; do not treat the latest commit as CI-verified until a
-  workflow run completes.
 - CI runs are offline fixture-only; internet-dependent provider checks remain
   canary-style (live metadata dry run was executed manually, not in CI).
 - Test highlights: observation report fixtures; provider origin/budget/cache
@@ -347,8 +352,8 @@ See `docs/measurements.md`. Summary:
 - The only Faraday write was a temporary `/tmp/rbobs` module copy used to run
   the read-only observation report, removed immediately after. No app, unit,
   DB, spec, timer or observer file was changed.
-- **Local/GitHub:** nine stacked branches pushed and nine PRs open; the latest
-  hardening commit has no reported CI check runs yet. Nothing merged; no
+- **Local/GitHub:** nine stacked branches pushed and nine PRs open; see §3 for
+  the subsequent CI diagnosis. Nothing merged; no
   deployment performed.
 
 ## 6. Remaining limitations and security risks
@@ -357,7 +362,7 @@ See `docs/measurements.md`. Summary:
   reason/version; all three pilot attempts are partial (`complete=0`,
   `tools_ok=0`). Resolution needs offline dated OSV snapshot / provider-bound
   trust and CLI explicit tool states; do not waive or relabel to turn green.
-- No production signing identity, trust root, rotation/dual-read (CLI #206) or
+- No production signing identity, trust root, rotation/dual-read or
   transparency-log policy approved. Local cosign keys are rehearsal only.
 - No real shadow run across a scheduled legacy refresh; no cutover approval.
 - Public origin is `LocalOrigin` only; production object-store/CDN adapter,
@@ -380,7 +385,7 @@ See `docs/measurements.md`. Summary:
   (timer/manual start extra pass); the report surfaces the difference rather
   than hiding it.
 - Optional §13 work (clients/watches/lineage/open-source readiness) is not
-  started; CLI coordination issues #203–#212 remain in the CLI repository.
+  started; CLI coordination issues including #203, #206 and #207 remain in the CLI repository.
 - A few operator scripts (`ops/backup.py`, `ops/restore.py`, `ops/gc.py`,
   `ops/bench_*.py`) are invoked as Python modules with the checkout on
   `PYTHONPATH`; runbook commands reflect that.
@@ -389,7 +394,8 @@ See `docs/measurements.md`. Summary:
 
 1. Review/merge the stacked PRs #28–#36 (order and integration).
 2. Production signing identity: release-only OIDC workflow vs dedicated managed
-   key; rotation/revocation/dual-read with CLI #206.
+   key; rotation/revocation and a separate CLI dual-read release.
+   CLI #206 covers historical verification tests only.
 3. Shadow run window against a complete legacy refresh; cutover window and
    public domain/TLS confirmation (`repobeagle.com` vs current host).
 4. Hosting/CDN provider, budget, quotas and cost stops.
