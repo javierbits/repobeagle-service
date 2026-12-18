@@ -264,10 +264,14 @@ branches before this handback:
   by earlier origin/state filters and abort publication on verification
   failure; submitted `attempt_id` must be an exact integer in both fresh and
   recovery paths, and `valid_approval` rejects non-integer attempt IDs.
+- **Twenty-seventh Codex review findings:** final state verification aborts
+  when a submitted object becomes invalid during late reads; submitted
+  `head_generation` must normalize to a non-negative integer (integer strings
+  accepted, fractional values rejected) in fresh and recovery paths.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **268 tests passed on Python 3.11 and
+- Local full suite after final edits: **270 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

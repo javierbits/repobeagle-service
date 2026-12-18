@@ -426,6 +426,18 @@ def _load_pointer(origin: Any, verifier: Any, *, authority: str) -> tuple[dict[s
     return pointer, manifest_bytes, bundle_bytes, pointer_digest
 
 
+def _normalize_generation(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        text = value.strip()
+        if text.isdigit():
+            return int(text)
+    return None
+
+
 def _approval_matches(
     state: State,
     entry: dict[str, Any],
@@ -443,6 +455,9 @@ def _approval_matches(
     attempt_id = entry.get("attempt_id")
     if not isinstance(attempt_id, int) or isinstance(attempt_id, bool):
         raise ReleaseError("missing_approval_binding")
+    head_generation = _normalize_generation(entry.get("head_generation"))
+    if head_generation is None:
+        raise ReleaseError("missing_approval_binding")
     approval = state.valid_approval(
         repo,
         sha,
@@ -452,7 +467,7 @@ def _approval_matches(
         action=entry["action"],
         spec_hash=entry["spec_hash"],
         release_policy=entry["release_policy"],
-        head_generation=int(entry["head_generation"]),
+        head_generation=head_generation,
         scope=entry["scope"],
         coverage=entry["coverage"],
     )
@@ -460,10 +475,11 @@ def _approval_matches(
         raise ReleaseError("missing_or_stale_approval")
     if approval.get("decision") != "approved":
         raise ReleaseError("approval_not_approved")
-    for field in (*required, "head_generation"):
-        expected = int(entry[field]) if field == "head_generation" else entry[field]
-        if approval.get(field) != expected:
+    for field in required:
+        if approval.get(field) != entry[field]:
             raise ReleaseError("approval_binding_mismatch")
+    if approval.get("head_generation") != head_generation:
+        raise ReleaseError("approval_binding_mismatch")
     if approval.get("raw_digest") != raw_digest:
         raise ReleaseError("approval_raw_digest_mismatch")
     if approval.get("disclosure_digest") != public_digest:
@@ -1040,15 +1056,15 @@ def publish_release(
                     ):
                         matches = False
                         break
-                    try:
-                        entry_generation = (
-                            int(entry["head_generation"])
-                            if entry.get("head_generation") is not None
-                            else None
+                    if entry.get("head_generation") is None:
+                        entry_generation = None
+                    else:
+                        entry_generation = _normalize_generation(
+                            entry.get("head_generation")
                         )
-                    except (TypeError, ValueError):
-                        matches = False
-                        break
+                        if entry_generation is None:
+                            matches = False
+                            break
                     entry_attempt = entry.get("attempt_id")
                     if entry_attempt is not None and (
                         not isinstance(entry_attempt, int)
@@ -1485,9 +1501,8 @@ def publish_release(
                 origin_checked.append(obj)
             elif id(obj) in submitted_ids:
                 raise ReleaseError("destination_object_mismatch")
-        state_checked = [
-            obj
-            for obj in origin_checked
+        state_checked = []
+        for obj in origin_checked:
             if _carried_object_valid(
                 state,
                 obj,
@@ -1495,8 +1510,10 @@ def publish_release(
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
-            )
-        ]
+            ):
+                state_checked.append(obj)
+            elif id(obj) in submitted_ids:
+                raise ReleaseError("missing_or_stale_approval")
         if state_checked != object_list:
             new_removed_final = set(removed_repos) | _private_repo_keys(state)
             new_refs_final = set(removed_refs)
