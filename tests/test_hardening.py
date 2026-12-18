@@ -743,6 +743,9 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             "file=file:///srv/key",
             "path:/secret.bin",
             "[/private/key]",
+            "[~/private/key]",
+            "<//server/key>",
+            "failed,/srv/key",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {"format": value}
@@ -755,6 +758,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             self.assertNotIn(b"file:///srv", check["public_bytes"])
             self.assertNotIn(b"/secret.bin", check["public_bytes"])
             self.assertNotIn(b"/private/key", check["public_bytes"])
+            self.assertNotIn(b"//server", check["public_bytes"])
+            self.assertNotIn(b"failed,/srv", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
             "format": "gguf",
@@ -1130,6 +1135,21 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
         )
         self.assertEqual(view["status"], "pending")
+        # Legacy selection is also cleared when sync processes another repo.
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,state_generation=NULL,state_visibility=NULL,"
+                "dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        state.record_observation(REPO2, B, observed_at=TS2)
+        self.assertGreater(self.pub.sync(state), 0)
+        self.assertIsNone(
+            self.pub.db.execute(
+                "SELECT chosen FROM catalog WHERE repo=?", (REPO,)
+            ).fetchone()["chosen"]
+        )
         # Also when the next sync has no change-stream rows at all.
         with self.pub.db:
             self.pub.db.execute(

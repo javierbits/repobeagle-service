@@ -196,7 +196,12 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
         text = sanitize_text(value)
         if text is None:
             return None
-        if EMAIL_PATTERN.search(text) or PATHISH_PATTERN.search(text):
+        if (
+            EMAIL_PATTERN.search(text)
+            or "\\" in text
+            or "~" in text
+            or ("/" in text and not re.fullmatch(r"\d+/\d+", text))
+        ):
             return None
         return text
 
@@ -289,9 +294,13 @@ def project_report(
     if not isinstance(commit, str):
         raise ValueError("missing report commit")
     revision(commit)
-    scanned_sha = meta.get("scanned_sha")
-    if scanned_sha is not None and scanned_sha != commit:
-        raise ValueError("conflicting report revision")
+    for revision_field in ("scanned_sha", "ref", "resolved_revision"):
+        value = meta.get(revision_field)
+        if value is not None and value != commit:
+            raise ValueError("conflicting report revision")
+    artifact = meta.get("artifact_digest")
+    if artifact is not None and artifact != "git-sha1:" + commit:
+        raise ValueError("conflicting report artifact")
     decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
     actions = {
         value
@@ -320,6 +329,19 @@ def project_report(
     )
     if actions and safety_request.get("action") not in (None, next(iter(actions))):
         raise ValueError("conflicting report action")
+    safety_decisions = (
+        safety.get("decisions") if isinstance(safety.get("decisions"), dict) else {}
+    )
+    for decision_action, safety_decision in safety_decisions.items():
+        if not isinstance(safety_decision, dict):
+            continue
+        if safety_decision.get("action") not in (None, decision_action):
+            raise ValueError("conflicting safety decision")
+        if outcomes and safety_decision.get("outcome") not in (
+            None,
+            next(iter(outcomes)),
+        ):
+            raise ValueError("conflicting safety decision")
     coverage = coverage_summary(meta, decision)
     findings = doc.get("findings")
     public_findings = []
