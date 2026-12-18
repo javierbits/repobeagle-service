@@ -16,6 +16,8 @@ from .sources import revision, target
 
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 GRACE_SECONDS = 5.0
+RELAY_PORT = 3128
+ACTIONS = ("load", "open", "execute", "download", "install", "extract")
 
 
 def _kill_process_group(pid: int) -> None:
@@ -128,31 +130,42 @@ def _validate_spec(spec: dict) -> tuple[str, str, str, str, int]:
     )
     if not match:
         raise ValueError("spec requires an internal egress proxy without credentials")
-    return image, network, str(spec["profile"]), match.group(1), int(match.group(2))
+    port = int(match.group(2))
+    if port != RELAY_PORT:
+        raise ValueError(f"spec proxy must use supported relay port {RELAY_PORT}")
+    return image, network, str(spec["profile"]), match.group(1), port
 
 
 def validate_spec(spec: dict) -> dict:
     """Validate a complete isolated worker specification before claiming work."""
     if not isinstance(spec, dict):
         raise ValueError("worker specification must be an object")
-    for field in ("image", "network", "profile", "proxy"):
+    for field in (
+        "image",
+        "network",
+        "profile",
+        "proxy",
+        "platform",
+        "ruleset",
+        "policy",
+        "selection",
+    ):
         if not isinstance(spec.get(field), str) or not spec[field].strip():
             raise ValueError(f"worker specification missing {field}")
     _image, _network, _profile, _host, _port = _validate_spec(spec)
-    platform = spec.get("platform")
-    if not isinstance(platform, str) or not platform.strip():
-        raise ValueError("worker specification requires platform")
-    ruleset = spec.get("ruleset")
-    if not isinstance(ruleset, str) or not ruleset.strip():
-        raise ValueError("worker specification requires ruleset")
     args = spec.get("args")
     if (
         not isinstance(args, list)
         or len(args) != 3
         or args[:2] != ["--consumer", "--action"]
-        or args[2] not in ("load", "open", "execute", "download", "install", "extract")
+        or args[2] not in ACTIONS
     ):
         raise ValueError("expected an explicit consumer action")
+    if "action" in spec and spec.get("action") != args[2]:
+        raise ValueError("spec action must match consumer action")
+    from .specs import v2_canonical_document
+
+    v2_canonical_document(spec)
     return spec
 
 
@@ -197,13 +210,14 @@ def start_relay(spec: dict) -> dict:
     name = f"rb-pilot-relay-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     script = _relay_script()
     container_id = None
+    run_attempted = False
     try:
+        run_attempted = True
         started = subprocess.run(
             [
                 "docker",
                 "run",
                 "--pull=never",
-                "--rm",
                 "-d",
                 "--name",
                 name,
@@ -298,51 +312,74 @@ def start_relay(spec: dict) -> dict:
         ):
             raise ValueError("relay did not become ready")
         return {"name": name, "id": container_id, "bind": bind, "host": host}
-    except Exception:
-        try:
-            if container_id:
-                stop_relay({"name": name, "id": container_id})
-            else:
-                subprocess.run(
-                    ["docker", "rm", "-f", name],
-                    check=False,
-                    capture_output=True,
-                    timeout=10,
-                )
-        except Exception:
-            pass
+    except Exception as exc:
+        cleanup_error = None
+        if container_id or run_attempted:
+            try:
+                relay_ref = {"name": name}
+                if container_id:
+                    relay_ref["id"] = container_id
+                stop_relay(relay_ref)
+            except Exception as cleanup_exc:
+                cleanup_error = cleanup_exc
+        if cleanup_error is not None:
+            raise RuntimeError(
+                f"relay startup failed: {exc}; cleanup failed: {cleanup_error}"
+            ) from exc
         raise
+
+
+def _relay_absent(ref: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Id}}", ref],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception:
+        return False
+    if result.returncode == 0:
+        return not result.stdout.strip()
+    stderr = (result.stderr or b"").decode("utf-8", "replace").lower()
+    return "no such" in stderr or "not found" in stderr
 
 
 def stop_relay(relay: dict) -> None:
     container_id = relay.get("id")
     name = relay.get("name")
+    ref = name or container_id
     stop_error = None
     if container_id:
         try:
-            subprocess.run(
+            stopped = subprocess.run(
                 ["docker", "stop", "--time", "2", container_id],
                 check=False,
                 capture_output=True,
                 timeout=10,
             )
+            if stopped.returncode != 0:
+                stop_error = RuntimeError(
+                    f"docker stop failed for relay {container_id} (exit {stopped.returncode})"
+                )
         except Exception as exc:
             stop_error = exc
     remove_error = None
-    if name:
+    if ref:
         try:
             removed = subprocess.run(
-                ["docker", "rm", "-f", name],
+                ["docker", "rm", "-f", ref],
                 check=False,
                 capture_output=True,
                 timeout=10,
             )
-            if removed.returncode != 0:
+            if removed.returncode != 0 and not _relay_absent(ref):
                 remove_error = RuntimeError(
-                    f"docker rm failed for relay {name} (exit {removed.returncode})"
+                    f"docker rm failed for relay {ref} (exit {removed.returncode})"
                 )
         except Exception as exc:
-            remove_error = exc
+            if not _relay_absent(ref):
+                remove_error = exc
     if remove_error is not None:
         if stop_error is not None:
             raise RuntimeError(

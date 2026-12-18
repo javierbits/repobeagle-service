@@ -197,29 +197,51 @@ class CuratedTests(unittest.TestCase):
         self.assertEqual(self.state.repository("owner@github.com/b")["visibility"], "public")
 
     def test_provider_lookup_classification(self):
+        def response(payload):
+            return json.dumps(payload).encode(), {}
+
         with mock.patch(
-            "rb_service.curated.hub.get_model",
-            side_effect=hub.HubError("404 for https://huggingface.co/api/models/a/b"),
+            "rb_service.hub._get",
+            side_effect=hub.HubNotFound("404 for https://huggingface.co/api/models/a/b"),
         ):
             with self.assertRaises(curated.ProviderUnavailable) as missing:
                 curated._resolve("a/b")
             self.assertEqual(missing.exception.visibility, "unavailable")
-        with mock.patch(
-            "rb_service.curated.hub.get_model",
-            side_effect=json.JSONDecodeError("bad", "", 0),
-        ):
+        with mock.patch("rb_service.hub._get", return_value=(b"not json", {})):
             with self.assertRaises(curated.MalformedProviderResponse):
                 curated._resolve("a/b")
-        with mock.patch("rb_service.curated.hub.get_model", return_value={"gated": True}):
+        with mock.patch("rb_service.hub._get", return_value=response({})):
+            with self.assertRaises(curated.MalformedProviderResponse):
+                curated._resolve("a/b")
+        with mock.patch("rb_service.hub._get", return_value=response({"gated": True})):
             with self.assertRaises(curated.ProviderUnavailable) as gated:
                 curated._resolve("a/b")
             self.assertEqual(gated.exception.visibility, "gated")
+        with mock.patch("rb_service.hub._get", return_value=response({"private": True})):
+            with self.assertRaises(curated.ProviderUnavailable) as private:
+                curated._resolve("a/b")
+            self.assertEqual(private.exception.visibility, "private")
+        with mock.patch("rb_service.hub._get", return_value=response({"sha": 123})):
+            with self.assertRaises(curated.MalformedProviderResponse):
+                curated._resolve("a/b")
+        with mock.patch("rb_service.hub._get", return_value=response({"sha": A})):
+            self.assertEqual(curated._resolve("a/b"), A)
         with mock.patch(
-            "rb_service.curated.hub.get_model",
+            "rb_service.hub._get",
             side_effect=hub.HubError("HTTP 503 for https://huggingface.co"),
         ):
             with self.assertRaises(curated.TransientProviderError):
                 curated._resolve("a/b")
+        # A typed not-found from a custom lookup is authoritative, not transient.
+        write_lists(self.folder, repos=["owner/a"])
+        curated.import_curated(self.state, self.folder, source_commit="abc1234", now=NOW)
+        result = curated.reconcile_curated(
+            self.state,
+            lookup=lambda repo: (_ for _ in ()).throw(hub.HubNotFound("404 for x")),
+            limit=1,
+            now=NOW,
+        )
+        self.assertEqual(result["unavailable"], 1)
 
     def test_real_cli_tools_lists_parse(self):
         tools = Path(__file__).resolve().parent.parent / "ops" / "tools"

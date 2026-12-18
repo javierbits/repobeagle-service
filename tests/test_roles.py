@@ -129,10 +129,22 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(skipped, {"skipped": "scan_disabled"})
         self.assertEqual(called, [])
         enabled = modes.effective_modes({"observe_only": False, "scan_enabled": True})
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "ruleset": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "args": ["--consumer", "--action", "load"],
+        }
         ran = roles.role_worker(
             self.state,
             modes=enabled,
             out_dir=self.root / "raw",
+            spec=spec,
             process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
         )
         self.assertEqual(ran, {"scanned": 1})
@@ -236,6 +248,13 @@ class RoleTests(unittest.TestCase):
                 modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
                 out_dir=self.root / "raw",
                 spec={},
+            )
+        with self.assertRaisesRegex(ValueError, "isolated scan specification"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                process_fn=lambda *a, **k: {"scanned": 1},
             )
 
     def test_discovery_role_emits_candidates_and_health_reads(self):

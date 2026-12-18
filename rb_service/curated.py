@@ -133,21 +133,28 @@ def _resolve(repo: str) -> str:
     if host == "huggingface.co":
         try:
             info = hub.get_model(repo)
+        except hub.HubNotFound as exc:
+            raise ProviderUnavailable("unavailable") from exc
+        except hub.HubResponseError as exc:
+            raise MalformedProviderResponse("invalid Hub response") from exc
         except hub.HubError as exc:
-            if str(exc).startswith("404 for "):
-                raise ProviderUnavailable("unavailable") from exc
             raise TransientProviderError(str(exc)) from exc
         except ValueError as exc:
             raise MalformedProviderResponse("invalid Hub response") from exc
+        if not isinstance(info, dict):
+            raise MalformedProviderResponse("invalid Hub response")
         if info.get("gated"):
             raise ProviderUnavailable("gated")
         if info.get("private"):
             raise ProviderUnavailable("private")
         if info.get("disabled"):
             raise ProviderUnavailable("disabled")
+        sha = info.get("sha")
+        if not isinstance(sha, str):
+            raise MalformedProviderResponse("invalid Hub revision")
         try:
-            return revision(info["sha"])
-        except (KeyError, ValueError) as exc:
+            return revision(sha)
+        except ValueError as exc:
             raise MalformedProviderResponse("invalid Hub revision") from exc
     from .scheduler import resolve as scheduler_resolve
 
@@ -205,13 +212,15 @@ def reconcile_curated(
         except (TransientProviderError, subprocess.SubprocessError, TimeoutError, OSError):
             counts["transient"] += 1
             transient = True
-        except hub.HubError as exc:
-            if str(exc).startswith("404 for "):
-                counts["unavailable"] += 1
-                state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
-            else:
-                counts["transient"] += 1
-                transient = True
+        except hub.HubNotFound:
+            counts["unavailable"] += 1
+            state.set_visibility(repo, "unavailable", source="curated", observed_at=now)
+        except hub.HubResponseError:
+            counts["malformed"] += 1
+            transient = True
+        except hub.HubError:
+            counts["transient"] += 1
+            transient = True
         except ValueError as exc:
             message = str(exc)
             if message in ("unavailable", "private", "gated", "disabled"):

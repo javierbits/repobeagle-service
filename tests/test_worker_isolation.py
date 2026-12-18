@@ -513,8 +513,32 @@ class IsolationTests(unittest.TestCase):
         self.assertTrue(relay["name"].startswith("rb-pilot-relay-"))
         self.assertIn("--network-alias", calls[2])
         self.assertIn("rb-pilot-relay", calls[2])
+        self.assertNotIn("--rm", calls[2])
         self.assertTrue(any(cmd[:2] == ["docker", "stop"] for cmd in calls))
         self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+
+    def test_worker_spec_requires_supported_port_and_consistent_action(self):
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "ruleset": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "args": ["--consumer", "--action", "download"],
+        }
+        self.assertEqual(isolation.validate_spec(spec), spec)
+        with self.assertRaisesRegex(ValueError, "supported relay port"):
+            isolation.validate_spec(dict(spec, proxy="http://rb-pilot-relay:99999"))
+        with self.assertRaisesRegex(ValueError, "action must match"):
+            isolation.validate_spec(dict(spec, action="execute"))
+        self.assertEqual(
+            isolation.validate_spec(dict(spec, action="download")), dict(spec, action="download")
+        )
+        with self.assertRaisesRegex(ValueError, "missing policy"):
+            isolation.validate_spec({k: v for k, v in spec.items() if k != "policy"})
 
     def test_gateway_mode_and_relay_failures_fail_closed(self):
         spec = {
@@ -596,6 +620,63 @@ class IsolationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "relay cleanup failed"):
                 isolation.stop_relay({"name": "relay-name", "id": "container-id"})
         self.assertTrue(any(cmd[:2] == ["docker", "rm"] for cmd in calls))
+        calls.clear()
+
+        def already_removed(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "stop"]:
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+            if cmd[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"No such container")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"No such object")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("subprocess.run", side_effect=already_removed):
+            isolation.stop_relay({"name": "relay-name", "id": "container-id"})
+        self.assertTrue(any(cmd[:2] == ["docker", "inspect"] for cmd in calls))
+        calls.clear()
+
+        def timeout_and_remove_failure(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "stop"]:
+                raise subprocess.TimeoutExpired(cmd, 10)
+            if cmd[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, b"still-present\n", b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        with mock.patch("subprocess.run", side_effect=timeout_and_remove_failure):
+            with self.assertRaisesRegex(RuntimeError, "stop=.*remove="):
+                isolation.stop_relay({"name": "relay-name", "id": "container-id"})
+        calls.clear()
+
+        def startup_cleanup_failure(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ["docker", "image"]:
+                return subprocess.CompletedProcess(cmd, 0, b"linux/arm64")
+            if cmd[:2] == ["docker", "network"] and cmd[2] == "inspect":
+                return subprocess.CompletedProcess(cmd, 0, b"true isolated")
+            if cmd[:2] == ["docker", "run"]:
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(cmd, 1, b"", b"failed")
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0, b"still-present\n", b"")
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "args": ["--consumer", "--action", "load"],
+        }
+        with mock.patch("subprocess.run", side_effect=startup_cleanup_failure):
+            with self.assertRaisesRegex(RuntimeError, "relay startup failed.*cleanup failed"):
+                isolation.start_relay(spec)
 
     def test_scan_cleanup_runs_when_scanner_raises(self):
         td = tempfile.TemporaryDirectory()
