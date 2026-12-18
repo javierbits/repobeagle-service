@@ -58,7 +58,8 @@ not been performed against production.
    authorizations, zero disallowed public fields.
 5. Matched shadow evidence covers all three curated sources (GitHub, Hugging
    Face and ModelScope); `summary.matched_provider_counts` must have a positive
-   count for each required provider.
+   count for each required provider, sum to `summary.matched`, and not exceed
+   either baseline or candidate report totals.
 6. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
 7. Signed publication and atomic switch tested with failures at each step;
