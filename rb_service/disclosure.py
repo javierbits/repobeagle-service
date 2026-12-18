@@ -41,6 +41,7 @@ SECRET_PATTERNS = [
 ]
 ABSOLUTE_PATH = re.compile(r"(?:/home/|/Users/|/root/)[^\s\"']*")
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:/+@-]{1,200}")
 ALLOWED_FINDING_FIELDS = (
     "rule",
     "id",
@@ -187,6 +188,15 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
             return None
         return sanitize_text(value)
 
+    def safe_metadata_scalar(value: Any) -> str | None:
+        if isinstance(value, bool):
+            return sanitize_text(value)
+        if isinstance(value, (int, float)):
+            return sanitize_text(value)
+        if isinstance(value, str) and SAFE_METADATA_VALUE.fullmatch(value.strip()):
+            return sanitize_text(value.strip())
+        return None
+
     def metadata(value: Any) -> str | None:
         if isinstance(value, str):
             text = value.strip()
@@ -197,13 +207,15 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
                     return None
                 return metadata(parsed)
             out: dict[str, str] = {}
-            for pair in re.split(r"[;,]", text):
-                key, sep, item = pair.partition("=")
-                key = key.strip()
-                if sep and key in WEIGHT_METADATA_KEYS:
-                    clean = scalar(item.strip())
-                    if clean is not None:
-                        out[key] = clean
+            for part in re.split(r"[\s,;]+", text):
+                if not part:
+                    continue
+                key, sep, item = part.partition("=")
+                if not sep or key not in WEIGHT_METADATA_KEYS:
+                    continue
+                clean = safe_metadata_scalar(item)
+                if clean is not None:
+                    out[key] = clean
             return (
                 ", ".join(f"{key}={value}" for key, value in sorted(out.items()))
                 if out
@@ -214,18 +226,14 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
             for key in sorted(value):
                 if key not in WEIGHT_METADATA_KEYS:
                     continue
-                text = scalar(value[key])
-                if text is not None:
-                    out[str(key)] = text
+                clean = safe_metadata_scalar(value[key])
+                if clean is not None:
+                    out[str(key)] = clean
             return (
                 json.dumps(out, sort_keys=True, separators=(",", ":"))
                 if out
                 else None
             )
-        if isinstance(value, list):
-            # Arbitrary lists are not forwarded; only structured allowlisted
-            # metadata fields above are public.
-            return None
         return None
 
     def pick(*keys: str, allow_metadata: bool = False) -> str | None:
@@ -310,9 +318,21 @@ def project_report(
             "tool_states": coverage["tool_states"],
             "missing_tools": coverage["missing_tools"],
             "missing_checks": coverage["missing_checks"],
+            "required_checks": coverage["required_checks"],
             "required_missing": coverage["required_missing"],
             "report_complete": coverage["report_complete"],
             "public_allow_eligible": coverage["public_allow_eligible"],
+        },
+        "spec": {
+            "ruleset": sanitize_text(meta.get("ruleset")),
+            "ruleset_version": sanitize_text(meta.get("ruleset_version")),
+            "profile": sanitize_text(meta.get("profile")),
+            "scanner_version": sanitize_text(
+                doc.get("version")
+                or meta.get("scanner_version")
+                or meta.get("version")
+            ),
+            "schema_version": sanitize_text(doc.get("schema_version")),
         },
         "weight": weight_summary(doc),
         "limitations": LIMITATIONS,

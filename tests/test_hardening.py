@@ -213,6 +213,16 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
         self.assertIsNone(
             self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
         )
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO,
+                action="load",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="legacy",
+                head_generation=1,
+            )
+        )
         with self.assertRaisesRegex(ValueError, "superseded"):
             self.state.record_approval(
                 attempt_id=attempt,
@@ -230,6 +240,19 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
                 spec_hash=b["spec_hash"],
                 release_policy="release-1",
             )
+
+    def test_new_active_spec_and_block_invalidate_old_approval(self):
+        attempt = make_scan(self.state, action="load", complete=True, outcome="ALLOW")
+        b = self.state.attempt_bindings(attempt)
+        self.approve(attempt)
+        self.assertIsNotNone(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
+        self.state.spec = "new-spec"
+        make_scan(self.state, action="load", complete=True, outcome="BLOCK")
+        self.assertIsNone(
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
 
 
 class DiscoveryBoundaryTests(unittest.TestCase):
@@ -618,6 +641,9 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         for value in (
             '{"private_note":"INTERNAL_CANARY"}',
             ["INTERNAL_CANARY"],
+            "architecture=qwen private_note=INTERNAL_CANARY",
+            'architecture=["INTERNAL_CANARY"]',
+            '{"architecture":"{\\"private_note\\":\\"INTERNAL_CANARY\\"}"}',
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {
@@ -634,6 +660,30 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         check = disclosure.disclosure_check(json.dumps(doc).encode())
         self.assertIn(b"architecture=qwen", check["public_bytes"])
         self.assertNotIn(b"INTERNAL_CANARY", check["public_bytes"])
+
+    def test_publisher_sync_projects_private_visibility_and_clears_it(self):
+        state = State(self.root / "state.sqlite3")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        synced = self.pub.sync(state)
+        self.assertEqual(synced, 1)
+        row = self.pub.db.execute(
+            "SELECT withdrawn,unavailable FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual((row["withdrawn"], row["unavailable"]), (0, 0))
+        state.set_visibility(REPO, "private", observed_at=TS2)
+        self.pub.sync(state)
+        row = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual(row["withdrawn"], 1)
+        self.assertEqual(row["withdrawn_reason"], "visibility:private")
+        state.set_visibility(REPO, "public", observed_at=TS2)
+        self.pub.sync(state)
+        row = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (0, None))
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())
@@ -914,6 +964,56 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(repo["head_generation"], 2)
         deferred = self.state.list_discovery_candidates(state="deferred")
         self.assertEqual(len(deferred), 1)
+
+
+    def test_delayed_resolver_conflict_without_existing_repository(self):
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+
+        def delayed(repo):
+            self.state.record_observation(REPO, B, observed_at=TS)
+            return {"sha": A, "visibility": "public"}
+
+        result = roles.role_admission(
+            self.state, action="load", resolver=delayed, modes=modes, now=NOW
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(self.state.repository(REPO)["latest_observed_sha"], B)
+
+    def test_delayed_resolver_cannot_undo_visibility_change(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+
+        def delayed(repo):
+            self.state.set_visibility(REPO, "private", observed_at=TS2)
+            return {"sha": A, "visibility": "public"}
+
+        result = roles.role_admission(
+            self.state, action="load", resolver=delayed, modes=modes, now=NOW
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(self.state.repository(REPO)["visibility"], "private")
+
+    def test_delayed_private_error_cannot_withdraw_newer_public_head(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+
+        def delayed(repo):
+            self.state.record_observation(REPO, B, observed_at=TS2)
+            return {"error": "private"}
+
+        result = roles.role_admission(
+            self.state, action="load", resolver=delayed, modes=modes, now=NOW
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        repo = self.state.repository(REPO)
+        self.assertEqual(repo["latest_observed_sha"], B)
+        self.assertEqual(repo["visibility"], "public")
 
 
 class WriterFenceTests(unittest.TestCase):

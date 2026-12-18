@@ -15,7 +15,7 @@ from typing import Any
 from . import disclosure
 from .pilot import asset
 from .sources import HOSTS, identity, legacy, source
-from .worker import SUCCESS_STATES, TOOL_STATES, tool_gaps
+from .worker import SUCCESS_STATES, TOOL_STATES, coverage_summary
 
 ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "inspect-isolated")
 
@@ -80,6 +80,25 @@ def _epoch(value: Any) -> float | None:
     return dt.timestamp()
 
 
+def _spec_summary(
+    ruleset: Any = None,
+    ruleset_version: Any = None,
+    profile: Any = None,
+    scanner_version: Any = None,
+    schema_version: Any = None,
+) -> dict[str, Any]:
+    def text(value: Any) -> str | None:
+        return str(value) if value is not None else None
+
+    return {
+        "ruleset": text(ruleset),
+        "ruleset_version": text(ruleset_version),
+        "profile": text(profile),
+        "scanner_version": text(scanner_version),
+        "schema_version": text(schema_version),
+    }
+
+
 def load_reports_checked(
     site_dir: str | Path,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -133,13 +152,19 @@ def load_reports_checked(
             provider = HOSTS[host]
             missing_tools_raw = coverage.get("missing_tools")
             missing_checks_raw = coverage.get("missing_checks")
+            required_checks_raw = coverage.get("required_checks")
             required_missing_raw = coverage.get("required_missing")
             tool_states = coverage.get("tool_states")
             public_allow = coverage.get("public_allow_eligible")
             if (
                 not all(
                     isinstance(value, list)
-                    for value in (missing_tools_raw, missing_checks_raw, required_missing_raw)
+                    for value in (
+                        missing_tools_raw,
+                        missing_checks_raw,
+                        required_checks_raw,
+                        required_missing_raw,
+                    )
                 )
                 or not isinstance(tool_states, dict)
                 or not isinstance(public_allow, bool)
@@ -164,6 +189,11 @@ def load_reports_checked(
                 {
                     str(v)
                     for v in (missing_checks_raw + required_missing_raw)
+                }
+                | {
+                    str(req)
+                    for req in required_checks_raw
+                    if tool_states.get(str(req)) not in SUCCESS_STATES
                 }
             )
             complete = (
@@ -200,15 +230,25 @@ def load_reports_checked(
                     "tools_ok": not missing_tools,
                     "tool_gaps": missing_tools,
                     "missing_checks": missing_checks,
-                    "spec": {
-                        "ruleset": None,
-                        "ruleset_version": None,
-                        "profile": None,
-                        "scanner_version": None,
-                        "schema_version": doc.get("schema_version"),
-                    },
+                    "spec": _spec_summary(
+                        **{
+                            key: (
+                                doc.get("spec", {}).get(key)
+                                if isinstance(doc.get("spec"), dict)
+                                else None
+                            )
+                            for key in (
+                                "ruleset",
+                                "ruleset_version",
+                                "profile",
+                                "scanner_version",
+                                "schema_version",
+                            )
+                        }
+                    ),
                     "scanned_at": observed.get("at"),
                     "report_digest": _digest(raw),
+                    "raw_digest": provenance.get("derivative_of_raw_digest"),
                     "path": rel,
                     "signature_present": bundle.is_file(),
                     "pii_redacted": provenance.get("redacted") is True,
@@ -242,8 +282,11 @@ def load_reports_checked(
             or safety.get("enforcement")
             or "advisory"
         )
-        gaps = tool_gaps(meta)
-        missing_checks = list(decision.get("missing_checks") or [])
+        coverage = coverage_summary(meta, decision)
+        gaps = coverage["missing_tools"]
+        missing_checks = sorted(
+            set(coverage["missing_checks"]) | set(coverage["required_missing"])
+        )
         complete = meta.get("complete") is True and not gaps
         issues = disclosure.sensitive_field_scan(raw)
         bundle = path.with_name(path.name[:-5] + ".sigstore.json")
@@ -265,17 +308,18 @@ def load_reports_checked(
                 "tools_ok": not gaps,
                 "tool_gaps": gaps,
                 "missing_checks": missing_checks,
-                "spec": {
-                    "ruleset": meta.get("ruleset"),
-                    "ruleset_version": meta.get("ruleset_version"),
-                    "profile": meta.get("profile"),
-                    "scanner_version": doc.get("version")
+                "spec": _spec_summary(
+                    meta.get("ruleset"),
+                    meta.get("ruleset_version"),
+                    meta.get("profile"),
+                    doc.get("version")
                     or meta.get("scanner_version")
                     or meta.get("version"),
-                    "schema_version": doc.get("schema_version"),
-                },
+                    doc.get("schema_version"),
+                ),
                 "scanned_at": meta.get("scanned_at"),
                 "report_digest": _digest(raw),
+                "raw_digest": _digest(raw),
                 "path": rel,
                 "signature_present": bundle.is_file(),
                 "pii_redacted": meta.get("pii_redacted") is True,
@@ -283,6 +327,36 @@ def load_reports_checked(
                 "expiry": meta.get("expiry"),
             }
         )
+    assessments: dict[str, Any] = {}
+    assessments_by_digest: dict[str, Any] = {}
+    assessment_dir = site / "v1" / "assessments"
+    if assessment_dir.is_dir():
+        for apath in sorted(assessment_dir.glob("*.json")):
+            rel = apath.relative_to(site).as_posix()
+            try:
+                adoc = json.loads(apath.read_bytes())
+            except (OSError, ValueError):
+                errors.append({"path": rel, "reason": "invalid_assessment"})
+                continue
+            if not isinstance(adoc, dict):
+                errors.append({"path": rel, "reason": "invalid_assessment"})
+                continue
+            evidence = adoc.get("evidence") if isinstance(adoc.get("evidence"), dict) else {}
+            path = evidence.get("path")
+            digest_value = evidence.get("report_digest")
+            expiry = adoc.get("expiry")
+            if isinstance(path, str):
+                assessments[path] = expiry
+            if isinstance(digest_value, str):
+                assessments_by_digest[digest_value] = expiry
+    for report in reports:
+        if report.get("expiry") is None:
+            if report["path"] in assessments:
+                report["expiry"] = assessments[report["path"]]
+            else:
+                raw_digest = report.get("raw_digest")
+                if isinstance(raw_digest, str) and raw_digest in assessments_by_digest:
+                    report["expiry"] = assessments_by_digest[raw_digest]
     return reports, errors
 
 
@@ -427,7 +501,11 @@ def compare_generations(
         compared_specs["comparable" if comparable else "different_spec"] += 1
         if old["advisory"] != new["advisory"]:
             advisory_vs_enforced += 1
-        if old["tool_gaps"] != new["tool_gaps"] or old["complete"] != new["complete"]:
+        if (
+            old["tool_gaps"] != new["tool_gaps"]
+            or old["complete"] != new["complete"]
+            or old["missing_checks"] != new["missing_checks"]
+        ):
             coverage_deltas.append(
                 {
                     "provider": key[0],
@@ -436,6 +514,8 @@ def compare_generations(
                     "action": key[3],
                     "baseline_gaps": old["tool_gaps"],
                     "candidate_gaps": new["tool_gaps"],
+                    "baseline_missing_checks": old["missing_checks"],
+                    "candidate_missing_checks": new["missing_checks"],
                     "baseline_complete": old["complete"],
                     "candidate_complete": new["complete"],
                 }
@@ -445,6 +525,8 @@ def compare_generations(
                 key,
                 baseline_gaps=old["tool_gaps"],
                 candidate_gaps=new["tool_gaps"],
+                baseline_missing_checks=old["missing_checks"],
+                candidate_missing_checks=new["missing_checks"],
                 baseline_complete=old["complete"],
                 candidate_complete=new["complete"],
             )
@@ -513,7 +595,7 @@ def compare_generations(
                 {"repository": key[1], "sha": key[2], "path": report["path"]}
             )
             add("missing_signature", key, path=report["path"])
-        if report.get("expiry"):
+        if report.get("expiry") is not None:
             expiry_epoch = _epoch(report["expiry"])
             if expiry_epoch is None or expiry_epoch <= now_epoch:
                 expired_evidence.append(

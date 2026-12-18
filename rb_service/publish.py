@@ -364,6 +364,26 @@ class Publisher:
                 (reason, repo),
             )
 
+    def set_visibility(self, repo: str, visibility: str) -> None:
+        """Project state visibility into the public catalog without touching manual withdrawals."""
+        identity(repo)
+        with self.db:
+            if visibility != "public":
+                reason = f"visibility:{visibility}"
+                self.db.execute(
+                    """UPDATE catalog SET withdrawn=1,withdrawn_reason=?,chosen=NULL,dirty=1,
+                    generation=generation+1 WHERE repo=? AND
+                    (withdrawn!=1 OR withdrawn_reason IS NOT ? OR chosen IS NOT NULL)""",
+                    (reason, repo, reason),
+                )
+            else:
+                self.db.execute(
+                    """UPDATE catalog SET withdrawn=0,withdrawn_reason=NULL,dirty=1,
+                    generation=generation+1 WHERE repo=? AND withdrawn=1
+                    AND withdrawn_reason LIKE 'visibility:%'""",
+                    (repo,),
+                )
+
     def sync(self, state):
         """Show pending when either the scan spec or the latest attempt changes."""
         with self.db:
@@ -394,14 +414,21 @@ class Publisher:
         if not reset and upper == offset:
             return 0
         if reset:
-            sources = "repos r"
+            sources = (
+                "repos r LEFT JOIN repositories rep "
+                "ON rep.canonical_key=r.repo"
+            )
             args = ()
         else:
-            sources = "(SELECT repo FROM changes WHERE id>? AND id<=?) delta JOIN repos r ON r.repo=delta.repo"
+            sources = (
+                "(SELECT repo FROM changes WHERE id>? AND id<=?) delta "
+                "JOIN repos r ON r.repo=delta.repo LEFT JOIN repositories rep "
+                "ON rep.canonical_key=r.repo"
+            )
             args = (offset, upper)
         total = 0
         for row in state.conn.execute(
-            f"""SELECT r.repo,r.last_seen_sha,
+            f"""SELECT r.repo,r.last_seen_sha,COALESCE(rep.visibility,'public') AS visibility,
             (SELECT s.report_digest FROM scans s WHERE s.repo=r.repo AND s.sha=r.last_seen_sha AND s.spec=?
              AND COALESCE(s.status,'completed') NOT IN ('lease_lost','rejected')
              ORDER BY s.id DESC LIMIT 1) AS latest,
@@ -415,6 +442,7 @@ class Publisher:
                 row["last_seen_sha"],
                 bool(row["unavailable"]),
             )
+            self.set_visibility(row["repo"], row["visibility"] or "public")
             with self.db:
                 self.db.execute(
                     """UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1
@@ -443,7 +471,12 @@ class Publisher:
         current = self.db.execute(
             "SELECT * FROM catalog WHERE repo=?", (repo,)
         ).fetchone()
-        if not current or current["unavailable"] or current["head"] != sha:
+        if (
+            not current
+            or current["unavailable"]
+            or current["withdrawn"]
+            or current["head"] != sha
+        ):
             raise ValueError("outdated or unavailable revision")
         if self.db.execute(
             "SELECT 1 FROM releases WHERE repo=? AND attempt=?", (repo, attempt)

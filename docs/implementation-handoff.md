@@ -112,10 +112,20 @@ branches before this handback:
   candidate reports including duplicates, flags expired evidence and coverage
   regressions as discrepancies; weight metadata rejects JSON-string/list
   smuggling and only parses allowlisted `key=value` or scalar fields.
+- **Fifth Codex review findings:** resolver fences cover new repositories and
+  concurrent visibility changes (expected generation/visibility on both
+  `record_observation` and `set_visibility`); `Publisher.sync` projects private
+  visibility into withdrawn catalog state and approval refuses withdrawn rows;
+  `select_assessment`/`valid_approval` reject superseded attempts across specs
+  and changed active specs; worker `required_checks` omission is marked
+  `required_missing` and public coverage includes `required_checks`/`spec`;
+  shadow maps publisher assessment expiry (including numeric 0), compares
+  missing checks as coverage deltas, detects public spec differences and
+  strictly filters weight metadata values.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **178 tests passed on Python 3.11 and
+- Local full suite after final edits: **186 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

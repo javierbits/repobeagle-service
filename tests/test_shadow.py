@@ -421,6 +421,89 @@ class ShadowTests(unittest.TestCase):
         self.assertGreaterEqual(cov["summary"]["open_discrepancies"], 1)
         self.assertFalse(shadow.go_no_go(cov, self._all_evidence())["ready"])
 
+    def test_public_spec_differences_and_required_tool_omission(self):
+        base_site = self.root / "pub-spec-base"
+        cand_site = self.root / "pub-spec-cand"
+        base_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}, "osv": {"ok": True}})
+        base_doc["meta"]["ruleset"] = "r1"
+        base_doc["meta"]["required_checks"] = ["osv"]
+        cand_doc = report(outcome="ALLOW", risk="GREEN", tools={"agent": {"ok": True}})
+        cand_doc["meta"]["ruleset"] = "r2"
+        cand_doc["meta"]["required_checks"] = ["osv"]
+        for site, doc, name in (
+            (base_site, disclosure.project_report(base_doc), "base"),
+            (cand_site, disclosure.project_report(cand_doc), "cand"),
+        ):
+            path = site / "evidence" / "owner" / "model" / A / f"{name}.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(json.dumps(doc).encode())
+            (path.with_name(f"{name}.sigstore.json")).write_bytes(b"bundle")
+        result = shadow.compare_generations(base_site, cand_site)
+        self.assertGreaterEqual(result["summary"]["different_specs"], 1)
+        self.assertIn("spec_difference", {d["kind"] for d in result["discrepancies"]})
+        self.assertGreaterEqual(result["summary"]["incomplete_favorable"], 1)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
+    def test_publisher_expiry_and_numeric_zero_are_flagged(self):
+        from rb_service.publish import Publisher
+        from rb_service.db import State
+        from rb_service.sources import identity
+        base_db = self.root / "base-pub.sqlite3"
+        cand_db = self.root / "cand-pub.sqlite3"
+        base_site = self.root / "base-pub"
+        cand_site = self.root / "cand-pub"
+        raw = json.dumps(report(outcome="ALLOW", risk="GREEN")).encode()
+        for db, site, expiry in (
+            (base_db, base_site, "2030-01-01T00:00:00Z"),
+            (cand_db, cand_site, "2020-01-01T00:00:00Z"),
+        ):
+            pub = Publisher(db, site)
+            try:
+                pub.observe(REPO, A)
+                path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+                pub._add(REPO, A, raw, b"sig", path, expiry=expiry)
+                rid = pub.db.execute(
+                    "SELECT id FROM evidence WHERE report=?",
+                    (hashlib.sha256(raw).hexdigest(),),
+                ).fetchone()[0]
+                with pub.db:
+                    pub.db.execute(
+                        "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                        (rid, REPO),
+                    )
+                pub.render()
+            finally:
+                pub.db.close()
+        result = shadow.compare_generations(base_site, cand_site, now=TS)
+        self.assertGreaterEqual(result["summary"]["expired_evidence"], 1)
+        self.assertIn("expired_evidence", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        # Numeric zero expiry is expired, not absent.
+        zero_base = self.root / "zero-base-exp"
+        zero_cand = self.root / "zero-cand-exp"
+        doc = report(outcome="ALLOW", risk="GREEN")
+        doc["meta"]["expiry"] = 0
+        write_report(zero_base, f"results/owner/model@{A}.json", report(outcome="ALLOW", risk="GREEN"))
+        write_report(zero_cand, f"evidence/owner/model/{A}/zero.json", doc)
+        zero = shadow.compare_generations(zero_base, zero_cand, now=TS)
+        self.assertGreaterEqual(zero["summary"]["expired_evidence"], 1)
+
+    def test_missing_checks_coverage_regression_is_a_discrepancy(self):
+        base_site = self.root / "mc-base"
+        cand_site = self.root / "mc-cand"
+        write_report(
+            base_site,
+            f"results/owner/model@{A}.json",
+            report(outcome="REVIEW", risk="YELLOW"),
+        )
+        cand = report(outcome="REVIEW", risk="YELLOW")
+        cand["decision"]["missing_checks"] = ["osv"]
+        write_report(cand_site, f"evidence/owner/model/{A}/mc.json", cand)
+        result = shadow.compare_generations(base_site, cand_site)
+        self.assertGreaterEqual(result["summary"]["coverage_deltas"], 1)
+        self.assertIn("coverage_difference", {d["kind"] for d in result["discrepancies"]})
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+
     def test_failed_signing_leaves_pointer_intact(self):
         state = State(self.root / "state.sqlite3")
         self.addCleanup(state.close)

@@ -123,6 +123,11 @@ def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = Non
             for item in (missing_checks + gaps)
             if (not required and item) or item in required
         }
+        | {
+            str(req)
+            for req in required
+            if states.get(str(req)) not in SUCCESS_STATES
+        }
     )
     counts = {state: 0 for state in TOOL_STATES}
     for state in states.values():

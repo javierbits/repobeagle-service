@@ -101,9 +101,15 @@ def role_admission(
     }
     for event in events:
         before = None
+        expected = 0
+        expected_visibility = None
         if resolver is not None:
             if not dry_run:
                 before = state.repository(event["repo"])
+                expected = (
+                    int(before["head_generation"] or 0) if before is not None else 0
+                )
+                expected_visibility = before["visibility"] if before is not None else None
             try:
                 info = resolver(event["repo"])
             except Exception:
@@ -122,14 +128,20 @@ def role_admission(
                         else "unavailable"
                     )
                     if not dry_run:
-                        state.set_visibility(
+                        applied = state.set_visibility(
                             event["repo"],
                             visibility,
                             source="admission",
                             observed_at=now_iso,
+                            expected_generation=expected,
+                            expected_visibility=expected_visibility,
                         )
-                    event["visibility"] = visibility
-                    event["authoritative"] = True
+                        if not applied:
+                            event["resolution_conflict"] = True
+                            event["authoritative"] = True
+                    if not event.get("resolution_conflict"):
+                        event["visibility"] = visibility
+                        event["authoritative"] = True
                 else:
                     # Transient lookup failure: retry later, do not consume.
                     event["lookup_failed"] = True
@@ -143,15 +155,10 @@ def role_admission(
                 else:
                     visibility = str(info.get("visibility") or "public")
                     if not dry_run:
-                        expected = (
-                            int(before["head_generation"] or 0)
-                            if before is not None
-                            else None
-                        )
                         # Authoritative resolution advances provenance and
                         # revokes prior-head approvals before admission. The
-                        # expected generation fences a slow resolver against a
-                        # newer observation recorded while it was in flight.
+                        # expected generation/visibility fences a slow resolver
+                        # against concurrent head or visibility changes.
                         observed = state.record_observation(
                             event["repo"],
                             sha,
@@ -159,6 +166,7 @@ def role_admission(
                             observed_at=now_iso,
                             visibility=visibility,
                             expected_generation=expected,
+                            expected_visibility=expected_visibility,
                         )
                         if not observed.get("applied", True):
                             event["resolution_conflict"] = True
