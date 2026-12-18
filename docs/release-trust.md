@@ -64,8 +64,10 @@
 - `build_manifest` creates a deterministic canonical manifest with schema,
   generation, parent digest, issued/expires times, freshness policy, snapshot
   ID, UI version, authority, writer fencing token, immutable object digest
-  pairs (path, public digest, raw report digest, bundle digest), shard
-  digests, withdrawals and optional recovery reference.
+  pairs (path, public digest, raw report digest, bundle digest) with the
+  approval binding identity (`attempt_id`, `head_generation`, `spec_hash`,
+  `release_policy`), shard digests, withdrawals and optional recovery
+  reference.
 - `verify_manifest` requires a valid signature, matching authority and writer
   fencing token, valid freshness/expiry, well-formed objects/shards, monotonic
   generation (`previous + 1`), matching parent digest, and rejects rollback or
@@ -87,9 +89,11 @@
   leaves the previous generation serving; a retry after a successful pointer
   CAS with a missing receipt recovers and writes the receipt/event when the
   current pointer is the attempted generation, including when carried objects
-  were later revoked. Withdrawal receipts are also recovered across later
-  generations by a cycle-checked lineage walk. Retries are idempotent because
-  immutable object and manifest writes verify/reuse existing bytes.
+  were later revoked; recovery requires the exact submitted attempt identity,
+  approval bindings, unchanged carried objects and an available verified parent
+  manifest. Withdrawal receipts are also recovered across later generations by
+  a cycle-checked lineage walk. Retries are idempotent because immutable object
+  and manifest writes verify/reuse existing bytes.
 - `publish_withdrawal` publishes a signed forward generation removing the
   revoked repo/SHA from current objects, records the withdrawal with a
   reference to the prior manifest digest, updates the pointer, and then
