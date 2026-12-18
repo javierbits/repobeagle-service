@@ -618,6 +618,7 @@ class State:
         observed_at: str | None = None,
         provider_id: str | None = None,
         expected_generation: int | None = None,
+        expected_visibility: str | None = None,
         next_due: str | None = None,
     ) -> dict[str, Any]:
         """Atomically record visibility, head, revision, invalidation and outbox."""
@@ -645,9 +646,20 @@ class State:
                                     provider_id,
                                 ),
                             ).fetchone()
-                    if existing is None or int(existing["head_generation"] or 0) != int(
-                        expected_generation
-                    ):
+                    conflict = False
+                    if existing is None:
+                        conflict = int(expected_generation) != 0
+                    else:
+                        if int(existing["head_generation"] or 0) != int(
+                            expected_generation
+                        ):
+                            conflict = True
+                        elif (
+                            expected_visibility is not None
+                            and existing["visibility"] != expected_visibility
+                        ):
+                            conflict = True
+                    if conflict:
                         self.conn.rollback()
                         return {
                             "applied": False,
@@ -756,6 +768,7 @@ class State:
                         self._revoke_approvals_locked(
                             rid, f"visibility:{visibility}", now
                         )
+                        self._touch_change_locked(repo)
                 # Legacy table kept in sync for existing publisher/poller paths.
                 self.conn.execute(
                     "INSERT INTO repos(repo, last_seen_sha, last_modified, first_seen, updated_at) "
@@ -795,10 +808,32 @@ class State:
         *,
         source: str = "observe",
         observed_at: str | None = None,
-    ) -> None:
+        expected_generation: int | None = None,
+        expected_visibility: str | None = None,
+    ) -> bool:
         identity(repo)
         now = observed_at or utcnow()
         with self._lock, self.conn:
+            if expected_generation is not None or expected_visibility is not None:
+                existing = self.conn.execute(
+                    "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
+                    "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
+                    "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+                    (repo, repo),
+                ).fetchone()
+                if existing is None:
+                    if expected_generation not in (None, 0):
+                        return False
+                else:
+                    if expected_generation is not None and int(
+                        existing["head_generation"] or 0
+                    ) != int(expected_generation):
+                        return False
+                    if (
+                        expected_visibility is not None
+                        and existing["visibility"] != expected_visibility
+                    ):
+                        return False
             rep = self._ensure_repository_locked(repo, visibility=visibility, now=now)
             rid = rep["id"]
             self.conn.execute(
@@ -827,6 +862,8 @@ class State:
                     },
                     now,
                 )
+            self._touch_change_locked(repo)
+            return True
 
     def rename_repository(
         self, old_repo: str, new_repo: str, *, provider_id: str | None = None
@@ -887,6 +924,10 @@ class State:
             }
 
     # -- outbox -----------------------------------------------------------
+    def _touch_change_locked(self, repo: str) -> None:
+        self.conn.execute("DELETE FROM changes WHERE repo=?", (repo,))
+        self.conn.execute("INSERT INTO changes(repo) VALUES(?)", (repo,))
+
     def _outbox_locked(
         self, idempotency_key: str, kind: str, payload: dict[str, Any], now: str
     ) -> None:
@@ -1085,6 +1126,13 @@ class State:
                 return False
             if scan["action"] != action or scan["spec"] != spec:
                 return False
+            latest_attempt = self.conn.execute(
+                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND action=? "
+                "AND status='completed'",
+                (repo, scan["sha"], action),
+            ).fetchone()[0]
+            if latest_attempt != int(attempt_id):
+                return False
             if scan["outcome"] == "ALLOW":
                 try:
                     missing = json.loads(scan["missing_checks"] or "[]")
@@ -1232,9 +1280,9 @@ class State:
             if int(head_generation) != current_generation:
                 raise ValueError("head generation mismatch")
             latest_attempt = self.conn.execute(
-                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND spec=? "
+                "SELECT max(id) FROM scans WHERE repo=? AND sha=? "
                 "AND action=? AND status='completed'",
-                (repo, sha, bindings["spec_hash"], bindings["action"]),
+                (repo, sha, bindings["action"]),
             ).fetchone()[0]
             if latest_attempt != int(attempt_id):
                 raise ValueError("attempt is superseded by a newer completed attempt")
@@ -1392,6 +1440,8 @@ class State:
                 return None
             if int(row["head_generation"] or 0) != int(rep["head_generation"] or 0):
                 return None
+            if row["spec_hash"] != self.spec:
+                return None
             attempt = self.conn.execute(
                 "SELECT * FROM scans WHERE id=? AND repo=? AND sha=? AND status='completed'",
                 (int(row["attempt_id"]), repo, sha),
@@ -1404,9 +1454,9 @@ class State:
             ):
                 return None
             latest_attempt = self.conn.execute(
-                "SELECT max(id) FROM scans WHERE repo=? AND sha=? AND spec=? "
+                "SELECT max(id) FROM scans WHERE repo=? AND sha=? "
                 "AND action=? AND status='completed'",
-                (repo, sha, row["spec_hash"], row["action"]),
+                (repo, sha, row["action"]),
             ).fetchone()[0]
             if latest_attempt != int(row["attempt_id"]):
                 return None

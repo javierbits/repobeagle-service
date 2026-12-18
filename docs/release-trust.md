@@ -39,8 +39,10 @@
 - Public strings strip control characters, replace absolute home paths with
   `<path>`, redact secret patterns and are length-bounded. The allowlist now
   also carries the sanitized weight summary; nested parsed metadata is filtered
-  to an allowlist of scalar model metadata keys, never arbitrary dictionaries,
-  JSON-object strings or lists.
+  to an allowlist of safe scalar model metadata keys/values, never arbitrary
+  dictionaries, JSON-object strings, lists or unknown `key=value` pairs. The
+  public assessment also carries the allowlisted spec summary (ruleset/profile/
+  scanner/schema) so shadow comparison preserves specification differences.
 - New evidence objects staged by `Publisher` under `evidence/` store only the
   public derivative, not the raw report. Historical raw report bytes at legacy
   `results/` URLs remain byte-for-byte preserved as required; pages/read-model
