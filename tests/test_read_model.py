@@ -386,6 +386,104 @@ class ReadModelTests(unittest.TestCase):
         api_path = view["assessments"][0]["evidence"]["api"]
         self.assertTrue((self.out / api_path).is_file())
 
+    def test_cli_finding_fields_render_from_public_projection(self):
+        finding = {
+            "tool": "agent",
+            "severity": "high",
+            "rule": "r-cli",
+            "file": "app.py",
+            "line": 7,
+            "title": "CLI finding",
+            "snippet": "exec(user_input)",
+            "meaning": "User input reaches exec",
+            "evidence": "source",
+            "owner": "code",
+        }
+        self.add_evidence(REPO, A, raw_doc(findings=[finding]))
+        self.pub.render()
+        html_text = (self.out / "repo/huggingface.co/owner/model.html").read_text()
+        self.assertIn("tool <code>agent</code>", html_text)
+        self.assertIn("Evidence:</strong> User input reaches exec", html_text)
+        self.assertIn("Snippet:</strong> <code>exec(user_input)</code>", html_text)
+        self.assertIn("Evidence tier:</strong> source", html_text)
+
+    def test_evidence_update_invalidates_sealed_history_chunks(self):
+        self.add_evidence(REPO, A)
+        self.pub.render(full=True)
+        with self.pub.db:
+            self.pub.db.execute(
+                "INSERT OR REPLACE INTO chunks(repo,first_id,last_id,path,count) "
+                "VALUES(?,?,?,?,?)",
+                (REPO, 1, 1, "history/fake.json", 1),
+            )
+        raw = json.dumps(raw_doc()).encode()
+        new_path = f"evidence/huggingface.co/owner/model/{A}/updated.json"
+        with self.pub.db:
+            self.pub._add(
+                REPO,
+                A,
+                raw,
+                b"sig2",
+                new_path,
+                expiry="2026-12-18T00:00:00Z",
+            )
+        self.assertEqual(
+            self.pub.db.execute("SELECT count(*) FROM chunks WHERE repo=?", (REPO,)).fetchone()[0],
+            0,
+        )
+
+    def test_corrupt_search_shard_rebuilds_all_prefixes(self):
+        other = "alpha/one"
+        self.add_evidence(REPO, A)
+        self.add_evidence(other, A, raw_doc(repo=other, sha=A))
+        self.pub.render(full=True)
+        index = json.loads((self.out / "v1/search/index.json").read_bytes())
+        old_shard = index["prefix_map"]["al"][0]
+        (self.out / old_shard).write_text("{bad")
+        self.add_evidence(other, B, raw_doc(repo=other, sha=B))
+        self.assertEqual(self.pub.render(), 1)
+        rebuilt = json.loads((self.out / "v1/search/index.json").read_bytes())
+        self.assertIn("al", rebuilt["prefix_map"])
+        self.assertIn("ow", rebuilt["prefix_map"])
+        for paths in rebuilt["prefix_map"].values():
+            for path in paths:
+                self.assertIsInstance(json.loads((self.out / path).read_bytes()), list)
+        self.assertEqual(rebuilt["counts"]["verified_current"], 2)
+
+    def test_expired_evidence_counts_pending_and_marks_once(self):
+        from datetime import UTC, datetime
+
+        expiry = "2026-12-17T10:00:01Z"
+        self.add_evidence(REPO, A, expiry=expiry)
+        after = datetime(2026, 12, 17, 10, 0, 2, tzinfo=UTC).timestamp()
+        self.assertEqual(self.pub.render(full=True, now=after), 1)
+        index = json.loads((self.out / "v1/search/index.json").read_bytes())
+        self.assertEqual(index["counts"]["verified_current"], 0)
+        self.assertEqual(index["counts"]["pending"], 1)
+        self.assertEqual(self.pub.render(now=after), 0)
+
+    def test_missing_v1_manifest_and_search_index_are_repaired(self):
+        self.add_evidence(REPO, A)
+        self.pub.render(full=True)
+        (self.out / "v1/manifest.json").unlink()
+        (self.out / "v1/search/index.json").unlink()
+        self.assertEqual(self.pub.render(), 0)
+        self.assertTrue((self.out / "v1/manifest.json").is_file())
+        rebuilt = json.loads((self.out / "v1/search/index.json").read_bytes())
+        self.assertIn("ow", rebuilt["prefix_map"])
+
+    def test_backfilled_prefix_marks_repo_dirty(self):
+        self.add_evidence(REPO, A)
+        self.pub.render(full=True)
+        with self.pub.db:
+            self.pub.db.execute("DELETE FROM prefixes WHERE repo=?", (REPO,))
+            self.pub.db.execute("UPDATE catalog SET dirty=0 WHERE repo=?", (REPO,))
+        second = Publisher(self.root / "publisher.sqlite3", self.out)
+        try:
+            self.assertEqual(second.render(), 1)
+        finally:
+            second.db.close()
+
     def test_pending_page_has_next_step_and_no_current_assessment(self):
         self.pub.observe(REPO, A)
         self.pub.render()

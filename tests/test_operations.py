@@ -895,6 +895,8 @@ class DeployTests(unittest.TestCase):
         conn.commit()
         conn.close()
         (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        (data / "tools").mkdir()
+        (data / "tools" / "index-repos.txt").write_text("custom\n")
         env = dict(os.environ)
         env["HOME"] = str(home)
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
@@ -953,6 +955,9 @@ class DeployTests(unittest.TestCase):
         )
         self.assertEqual(upgraded.returncode, 0, upgraded.stderr + upgraded.stdout)
         self.assertTrue((data / "modes.json").is_file())
+        self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
+        self.assertTrue((data / "tools" / "index-huggingface.txt").is_file())
+        self.assertTrue((data / "tools" / "index-modelscope.txt").is_file())
         # A failed rollback restores the modes file created by the upgrade.
         fail_enable.write_text("1")
         failed_rollback = subprocess.run(
@@ -1022,6 +1027,41 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((data / "modes.json").exists())
         new_log = systemctl_log.read_text()[len(log_before) :]
         self.assertNotIn("start repobeagle-pilot.timer", new_log)
+
+    def test_install_script_copies_providers_and_missing_curated_lists(self):
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "install-script"
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        (data / "site").mkdir(parents=True)
+        (data / "site" / "manifest.json").write_text("{}")
+        (data / "vault").mkdir()
+        (data / "vault" / "publisher.sqlite3").write_text("db")
+        (data / "tools").mkdir()
+        (data / "tools" / "index-repos.txt").write_text("keep\n")
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        for name in ("docker", "systemctl"):
+            script = fakebin / name
+            script.write_text("#!/bin/sh\nexit 0\n")
+            script.chmod(0o755)
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        result = subprocess.run(
+            ["bash", str(repo / "ops" / "install.sh")],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertTrue((data / "app" / "rb_service" / "providers" / "huggingface.py").is_file())
+        self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "keep\n")
+        self.assertTrue((data / "tools" / "index-huggingface.txt").is_file())
+        self.assertTrue((data / "tools" / "index-modelscope.txt").is_file())
 
     def test_upgrade_release_root_replacement_during_staging_is_safe(self):
         import shutil

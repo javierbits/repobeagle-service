@@ -300,6 +300,8 @@ if not matches:
     raise SystemExit("missing release files: " + pattern)
 for src in matches:
     dest = os.path.join(dest_dir, os.path.basename(src))
+    if os.path.exists(dest):
+        continue
     shutil.copyfile(src, dest)
     os.chmod(dest, 0o600)
 PY
@@ -557,9 +559,7 @@ PY
       --backup-file "$units_backup_file" >/dev/null
     [[ -f "$data_dir/modes.json" ]] || copy_release_file "ops/modes.example.json" "$data_dir/modes.json"
     mkdir -p "$data_dir/tools"
-    if [[ ! -f "$data_dir/tools/index-repos.txt" ]]; then
-      copy_release_glob "ops/tools/index-*.txt" "$data_dir/tools"
-    fi
+    copy_release_glob "ops/tools/index-*.txt" "$data_dir/tools"
     if [[ ! -s "$data_dir/curated.commit" ]]; then
       printf '%s\n' "$commit" > "$data_dir/curated.commit"
       chmod 600 "$data_dir/curated.commit"
