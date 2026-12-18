@@ -440,12 +440,15 @@ def _approval_matches(
             raise ReleaseError("missing_approval_binding")
     if entry.get("head_generation") is None or entry.get("attempt_id") is None:
         raise ReleaseError("missing_approval_binding")
+    attempt_id = entry.get("attempt_id")
+    if not isinstance(attempt_id, int) or isinstance(attempt_id, bool):
+        raise ReleaseError("missing_approval_binding")
     approval = state.valid_approval(
         repo,
         sha,
         raw_digest,
         public_digest,
-        attempt_id=entry.get("attempt_id"),
+        attempt_id=attempt_id,
         action=entry["action"],
         spec_hash=entry["spec_hash"],
         release_policy=entry["release_policy"],
@@ -1043,12 +1046,14 @@ def publish_release(
                             if entry.get("head_generation") is not None
                             else None
                         )
-                        entry_attempt = (
-                            int(entry["attempt_id"])
-                            if entry.get("attempt_id") is not None
-                            else None
-                        )
                     except (TypeError, ValueError):
+                        matches = False
+                        break
+                    entry_attempt = entry.get("attempt_id")
+                    if entry_attempt is not None and (
+                        not isinstance(entry_attempt, int)
+                        or isinstance(entry_attempt, bool)
+                    ):
                         matches = False
                         break
                     if obj.get("head_generation") != entry_generation:
@@ -1392,6 +1397,7 @@ def publish_release(
         before_pointer()
     manifest_objects = list(object_list)
     manifest_shards = list(current_shards)
+    submitted_ids = {id(record) for record in new_objects}
     # Recheck every approval and the current head immediately before selection.
     for _attempt in range(4):
         for entry, record in zip(entries, new_objects):
@@ -1408,19 +1414,23 @@ def publish_release(
             _approval_matches(
                 state, entry, record["report_digest"], record["disclosure_digest"]
             )
-        final_objects = [
-            obj
-            for obj in object_list
-            if _object_origin_valid(origin, verifier, obj)
-            and _carried_object_valid(
+        final_objects = []
+        for obj in object_list:
+            if not _object_origin_valid(origin, verifier, obj):
+                if id(obj) in submitted_ids:
+                    raise ReleaseError("destination_object_mismatch")
+                continue
+            if _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
-            )
-        ]
+            ):
+                final_objects.append(obj)
+            elif id(obj) in submitted_ids:
+                raise ReleaseError("missing_or_stale_approval")
         new_removed = set(removed_repos) | _private_repo_keys(state)
         new_refs = set(removed_refs)
         for obj in object_list:
@@ -1434,19 +1444,23 @@ def publish_release(
         )
         post_removed = set(new_removed) | _private_repo_keys(state)
         post_refs = set(new_refs)
-        post_objects = [
-            obj
-            for obj in object_list
-            if _object_origin_valid(origin, verifier, obj)
-            and _carried_object_valid(
+        post_objects = []
+        for obj in object_list:
+            if not _object_origin_valid(origin, verifier, obj):
+                if id(obj) in submitted_ids:
+                    raise ReleaseError("destination_object_mismatch")
+                continue
+            if _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
                 previous_doc=previous_doc,
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
-            )
-        ]
+            ):
+                post_objects.append(obj)
+            elif id(obj) in submitted_ids:
+                raise ReleaseError("missing_or_stale_approval")
         for obj in object_list:
             if obj not in post_objects and isinstance(obj.get("repo"), str):
                 if isinstance(obj.get("sha"), str):

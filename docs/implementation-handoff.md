@@ -260,10 +260,14 @@ branches before this handback:
   of restoring the previous marker; transient origin failures for submitted
   objects abort publication; carried object `attempt_id` must be an exact
   integer.
+- **Twenty-sixth Codex review findings:** submitted objects cannot be dropped
+  by earlier origin/state filters and abort publication on verification
+  failure; submitted `attempt_id` must be an exact integer in both fresh and
+  recovery paths, and `valid_approval` rejects non-integer attempt IDs.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **266 tests passed on Python 3.11 and
+- Local full suite after final edits: **268 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

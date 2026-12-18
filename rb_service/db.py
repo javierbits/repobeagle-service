@@ -1602,8 +1602,10 @@ class State:
                 query += " AND disclosure_digest=?"
                 args.append(disclosure_digest)
             if attempt_id is not None:
+                if not isinstance(attempt_id, int) or isinstance(attempt_id, bool):
+                    return None
                 query += " AND attempt_id=?"
-                args.append(int(attempt_id))
+                args.append(attempt_id)
             if action is not None:
                 query += " AND action=?"
                 args.append(action)
