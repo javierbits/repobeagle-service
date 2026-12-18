@@ -1019,6 +1019,10 @@ def publish_release(
                         or obj.get("digest") != verify["public_digest"]
                         or obj.get("report_digest") != check["raw_digest"]
                         or obj.get("disclosure_digest") != verify["public_digest"]
+                        or obj.get("action") != entry.get("action")
+                        or obj.get("head_generation") != entry.get("head_generation")
+                        or obj.get("spec_hash") != entry.get("spec_hash")
+                        or obj.get("release_policy") != entry.get("release_policy")
                     ):
                         matches = False
                         break
@@ -1791,13 +1795,27 @@ def publish_withdrawal(
         marker_key, previous_marker_raw, prepared_marker_raw
     ):
         raise ReleaseError("pointer_cas_failed")
+    our_pointer_digest = sha256_hex(pointer_raw)
     try:
         cas_ok = origin.atomic_pointer(pointer_raw, expected_previous_digest)
     except Exception:
-        state.compare_and_set_meta(
-            marker_key, prepared_marker_raw, previous_marker_raw
-        )
-        raise
+        try:
+            current_pointer_raw = origin.pointer()
+            current_pointer_digest = (
+                sha256_hex(current_pointer_raw)
+                if current_pointer_raw is not None
+                else None
+            )
+        except Exception:
+            current_pointer_digest = None
+        if current_pointer_digest == our_pointer_digest:
+            cas_ok = True
+        else:
+            if current_pointer_digest == expected_previous_digest:
+                state.compare_and_set_meta(
+                    marker_key, prepared_marker_raw, previous_marker_raw
+                )
+            raise
     if not cas_ok:
         state.compare_and_set_meta(
             marker_key, prepared_marker_raw, previous_marker_raw
