@@ -133,6 +133,15 @@ class ToolStateTests(unittest.TestCase):
         gap = consumer_report(0, tools={"agent": {"ok": True}, "osv": {"ok": False}})
         with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
             validate(gap, REPO, A, 0, "download")
+        missing_required = consumer_report(0, tools={"agent": {"ok": True}})
+        missing_required["meta"]["required_checks"] = ["osv"]
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(missing_required, REPO, A, 0, "download")
+        decision_required = consumer_report(0, tools={"agent": {"ok": True}})
+        decision_required["meta"]["required_checks"] = []
+        decision_required["decision"]["required_checks"] = ["osv"]
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(decision_required, REPO, A, 0, "download")
         # Partial BLOCK remains a valid consumer outcome.
         block = consumer_report(2, verdict="RED", missing=["digest"])
         self.assertEqual(validate(block, REPO, A, 2, "download")["outcome"], "BLOCK")

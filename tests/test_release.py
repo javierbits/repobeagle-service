@@ -628,6 +628,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(assessment["state"], "withdrawn")
         self.assertIn("withdrawn", assessment["reason"])
 
+    def test_withdrawal_history_survives_later_release(self):
+        entry = self.approve_entry()
+        self.publish([entry])
+        withdrawal = publish_withdrawal(
+            self.state,
+            self.origin,
+            self.signer,
+            self.verifier,
+            repo=REPO,
+            sha=A,
+            reason="publisher request",
+            authority=AUTHORITY,
+            fencing_token=TOKEN,
+            expected_previous_digest=self.origin.pointer_digest(),
+            now=NOW,
+        )
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        receipt = self.publish(
+            [entry2], expected_previous_digest=self.origin.pointer_digest()
+        )
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 3)
+        self.assertEqual(len(manifest["withdrawals"]), 1)
+        self.assertEqual(manifest["withdrawals"][0]["repo"], REPO)
+        self.assertEqual(manifest["withdrawals"][0]["sha"], A)
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

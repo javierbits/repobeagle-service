@@ -249,9 +249,29 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
             self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
         )
         self.state.spec = "new-spec"
-        make_scan(self.state, action="load", complete=True, outcome="BLOCK")
+        newer = make_scan(self.state, action="load", complete=True, outcome="BLOCK")
         self.assertIsNone(
             self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
+        )
+        self.assertFalse(
+            self.state.select_assessment(
+                REPO,
+                action="load",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="new-spec",
+                head_generation=1,
+            )
+        )
+        self.assertTrue(
+            self.state.select_assessment(
+                REPO,
+                action="load",
+                policy_family="builtin",
+                attempt_id=newer,
+                spec="new-spec",
+                head_generation=1,
+            )
         )
 
 
@@ -644,6 +664,10 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             "architecture=qwen private_note=INTERNAL_CANARY",
             'architecture=["INTERNAL_CANARY"]',
             '{"architecture":"{\\"private_note\\":\\"INTERNAL_CANARY\\"}"}',
+            {"architecture": "someone@example.com"},
+            {"architecture": "/srv/private/INTERNAL_CANARY"},
+            "architecture=someone@example.com",
+            "architecture=/srv/private/INTERNAL_CANARY",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {
@@ -652,6 +676,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             }
             check = disclosure.disclosure_check(json.dumps(doc).encode())
             self.assertNotIn(b"INTERNAL_CANARY", check["public_bytes"])
+            self.assertNotIn(b"someone@example.com", check["public_bytes"])
+            self.assertNotIn(b"/srv/private", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
             "format": "gguf",
@@ -678,12 +704,147 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual(row["withdrawn"], 1)
         self.assertEqual(row["withdrawn_reason"], "visibility:private")
+        # Public observation of the same SHA clears a visibility withdrawal.
         state.set_visibility(REPO, "public", observed_at=TS2)
+        state.record_observation(REPO, A, observed_at=TS2)
         self.pub.sync(state)
         row = self.pub.db.execute(
             "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
         ).fetchone()
         self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (0, None))
+        # A manual withdrawal survives a private/public sync cycle.
+        self.pub.withdraw(REPO, "manual hold")
+        state.set_visibility(REPO, "private", observed_at=TS2)
+        self.pub.sync(state)
+        row = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "manual hold"))
+        state.set_visibility(REPO, "public", observed_at=TS2)
+        self.pub.sync(state)
+        row = self.pub.db.execute(
+            "SELECT withdrawn,withdrawn_reason FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual((row["withdrawn"], row["withdrawn_reason"]), (1, "manual hold"))
+
+    def test_publisher_approval_checks_live_state_and_expiry(self):
+        state = State(self.root / "state.sqlite3")
+        self.addCleanup(state.close)
+        attempt = make_scan(state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        b = state.attempt_bindings(attempt)
+        state.record_approval(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=b["raw_digest"],
+            disclosure_digest="c" * 64,
+            reviewer="operator",
+            policy_revision="p1",
+            decision="approved",
+            action=b["action"],
+            scope=b["scope"],
+            coverage=b["coverage"],
+            head_generation=b["head_generation"],
+            spec_hash=b["spec_hash"],
+            release_policy="release-1",
+        )
+        self.pub.sync(state)
+        state.set_visibility(REPO, "private", observed_at=TS2)
+        with self.assertRaisesRegex(ValueError, "outdated or unavailable"):
+            self.pub.approve(
+                state, attempt, b["raw_digest"], self.root,
+                key=self.root / "missing.key", pub=self.root / "missing.pub",
+            )
+        state.set_visibility(REPO, "public", observed_at=TS2)
+        with self.assertRaisesRegex(ValueError, "expiry must be in the future"):
+            self.pub.approve(
+                state, attempt, b["raw_digest"], self.root,
+                key=self.root / "missing.key", pub=self.root / "missing.pub",
+                expiry=0,
+            )
+
+    def test_expired_evidence_is_stale_in_read_model(self):
+        doc = raw_doc()
+        raw = json.dumps(doc).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path, expiry=0)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "stale")
+        self.assertEqual(view["status_reason"], "assessment_expired")
+
+    def test_publisher_sync_does_not_promote_older_spec_evidence(self):
+        state1 = State(self.root / "s1.sqlite3", "S1")
+        self.addCleanup(state1.close)
+        state2 = State(self.root / "s1.sqlite3", "S2")
+        self.addCleanup(state2.close)
+        state1.record_observation(REPO, A, observed_at=TS)
+        attempt1 = make_scan(state1, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        raw = json.dumps(raw_doc()).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        state2.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at=TS2,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": "e" * 64, "action": "load", "outcome": "BLOCK"},
+            verdict="RED",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/block.json",
+            action="load",
+            outcome="BLOCK",
+        )
+        self.pub.sync(state1)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+
+    def test_publisher_assessment_marks_required_check_missing(self):
+        doc = raw_doc()
+        doc["meta"]["required_checks"] = ["osv"]
+        raw = self.add(REPO, A, doc)
+        self.pub.render()
+        assessment = json.loads(
+            (
+                self.out
+                / "v1"
+                / "assessments"
+                / (hashlib.sha256(raw).hexdigest() + ".json")
+            ).read_bytes()
+        )
+        self.assertFalse(assessment["coverage"]["public_allow_eligible"])
+        self.assertIn("osv", assessment["coverage"]["missing_checks"])
+        evidence = self.pub.db.execute(
+            "SELECT complete,missing FROM evidence WHERE report=?",
+            (hashlib.sha256(raw).hexdigest(),),
+        ).fetchone()
+        self.assertEqual(evidence["complete"], 0)
+        self.assertIn("osv", json.loads(evidence["missing"]))
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())
@@ -988,6 +1149,21 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
 
         def delayed(repo):
             self.state.set_visibility(REPO, "private", observed_at=TS2)
+            return {"sha": A, "visibility": "public"}
+
+        result = roles.role_admission(
+            self.state, action="load", resolver=delayed, modes=modes, now=NOW
+        )
+        self.assertEqual(result["decisions"], {"hold": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(self.state.repository(REPO)["visibility"], "private")
+
+    def test_delayed_public_resolution_cannot_override_concurrent_private_row(self):
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+
+        def delayed(repo):
+            self.state.set_visibility(REPO, "private", observed_at=TS)
             return {"sha": A, "visibility": "public"}
 
         result = roles.role_admission(

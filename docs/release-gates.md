@@ -20,7 +20,9 @@ requested action and comparable spec/evidence scope.
   publisher assessment expiry is mapped (numeric zero is expired); safety checks
   cover every candidate report including duplicates; expired evidence, missing
   checks and coverage regressions are discrepancies; public spec differences are
-  preserved; a resolution counts only with both an owner and an explanation. Outcome/risk differences, spec differences, coverage deltas, incomplete
+  preserved; required-check omission is marked incomplete; signed withdrawal
+  history is carried forward; a resolution counts only with both an owner and an
+  explanation. Outcome/risk differences, spec differences, coverage deltas, incomplete
   favorable authorizations, unresolved disclosures, missing signatures,
   missing/extra reports, unmatched revisions, broken links and signature
   policy differences are recorded separately.

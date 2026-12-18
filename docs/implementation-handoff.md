@@ -122,10 +122,20 @@ branches before this handback:
   shadow maps publisher assessment expiry (including numeric 0), compares
   missing checks as coverage deltas, detects public spec differences and
   strictly filters weight metadata values.
+- **Sixth Codex review findings:** added expected-absent fencing for
+  first-seen repositories and made `set_visibility` use an immediate write
+  transaction; approval rechecks live public visibility/head and expiry;
+  publisher sync clears visibility withdrawals on same-SHA public
+  observations, preserves manual withdrawals, and refuses older-spec evidence
+  when a newer attempt exists; selection/approval reject changed active specs
+  and superseded attempts; `validate`, publisher coverage and public
+  projections include required-check omissions; expiry 0/invalid fails closed
+  in the read model; weight metadata values exclude paths/emails; signed
+  withdrawal history is carried into later manifests.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **186 tests passed on Python 3.11 and
+- Local full suite after final edits: **192 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

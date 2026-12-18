@@ -619,6 +619,7 @@ class State:
         provider_id: str | None = None,
         expected_generation: int | None = None,
         expected_visibility: str | None = None,
+        expected_absent: bool = False,
         next_due: str | None = None,
     ) -> dict[str, Any]:
         """Atomically record visibility, head, revision, invalidation and outbox."""
@@ -647,7 +648,9 @@ class State:
                                 ),
                             ).fetchone()
                     conflict = False
-                    if existing is None:
+                    if expected_absent:
+                        conflict = existing is not None
+                    elif existing is None:
                         conflict = int(expected_generation) != 0
                     else:
                         if int(existing["head_generation"] or 0) != int(
@@ -810,60 +813,78 @@ class State:
         observed_at: str | None = None,
         expected_generation: int | None = None,
         expected_visibility: str | None = None,
+        expected_absent: bool = False,
     ) -> bool:
         identity(repo)
         now = observed_at or utcnow()
-        with self._lock, self.conn:
-            if expected_generation is not None or expected_visibility is not None:
-                existing = self.conn.execute(
-                    "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
-                    "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
-                    "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
-                    (repo, repo),
-                ).fetchone()
-                if existing is None:
-                    if expected_generation not in (None, 0):
-                        return False
-                else:
-                    if expected_generation is not None and int(
-                        existing["head_generation"] or 0
-                    ) != int(expected_generation):
-                        return False
-                    if (
-                        expected_visibility is not None
-                        and existing["visibility"] != expected_visibility
-                    ):
-                        return False
-            rep = self._ensure_repository_locked(repo, visibility=visibility, now=now)
-            rid = rep["id"]
-            self.conn.execute(
-                "UPDATE repositories SET visibility=?, updated_at=? WHERE id=?",
-                (visibility, now, rid),
-            )
-            if visibility != "public":
-                changed = self.conn.execute(
-                    "UPDATE current_assessments SET state='withdrawn', reason=?, updated_at=? "
-                    "WHERE repo_id=?",
-                    (f"visibility:{visibility}", now, rid),
+        with self._lock:
+            self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                if (
+                    expected_generation is not None
+                    or expected_visibility is not None
+                    or expected_absent
+                ):
+                    existing = self.conn.execute(
+                        "SELECT r.* FROM repositories r WHERE r.canonical_key=? "
+                        "UNION SELECT r.* FROM repository_aliases a JOIN repositories r "
+                        "ON r.id=a.repo_id WHERE a.alias_key=? LIMIT 1",
+                        (repo, repo),
+                    ).fetchone()
+                    if expected_absent:
+                        if existing is not None:
+                            self.conn.rollback()
+                            return False
+                    elif existing is None:
+                        if expected_generation not in (None, 0):
+                            self.conn.rollback()
+                            return False
+                    else:
+                        if expected_generation is not None and int(
+                            existing["head_generation"] or 0
+                        ) != int(expected_generation):
+                            self.conn.rollback()
+                            return False
+                        if (
+                            expected_visibility is not None
+                            and existing["visibility"] != expected_visibility
+                        ):
+                            self.conn.rollback()
+                            return False
+                rep = self._ensure_repository_locked(repo, visibility=visibility, now=now)
+                rid = rep["id"]
+                self.conn.execute(
+                    "UPDATE repositories SET visibility=?, updated_at=? WHERE id=?",
+                    (visibility, now, rid),
                 )
-                self._revoke_approvals_locked(
-                    rid, f"visibility:{visibility}", now
-                )
-                self._outbox_locked(
-                    f"visibility:{rid}:{visibility}:{now}",
-                    "visibility_changed",
-                    {
-                        "repo_id": rid,
-                        "repo": repo,
-                        "visibility": visibility,
-                        "source": source,
-                        "invalidated": changed.rowcount,
-                        "observed_at": now,
-                    },
-                    now,
-                )
-            self._touch_change_locked(repo)
-            return True
+                if visibility != "public":
+                    changed = self.conn.execute(
+                        "UPDATE current_assessments SET state='withdrawn', reason=?, updated_at=? "
+                        "WHERE repo_id=?",
+                        (f"visibility:{visibility}", now, rid),
+                    )
+                    self._revoke_approvals_locked(
+                        rid, f"visibility:{visibility}", now
+                    )
+                    self._outbox_locked(
+                        f"visibility:{rid}:{visibility}:{now}",
+                        "visibility_changed",
+                        {
+                            "repo_id": rid,
+                            "repo": repo,
+                            "visibility": visibility,
+                            "source": source,
+                            "invalidated": changed.rowcount,
+                            "observed_at": now,
+                        },
+                        now,
+                    )
+                self._touch_change_locked(repo)
+                self.conn.commit()
+                return True
+            except Exception:
+                self.conn.rollback()
+                raise
 
     def rename_repository(
         self, old_repo: str, new_repo: str, *, provider_id: str | None = None

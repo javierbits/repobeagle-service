@@ -103,6 +103,7 @@ def role_admission(
         before = None
         expected = 0
         expected_visibility = None
+        expected_absent = False
         if resolver is not None:
             if not dry_run:
                 before = state.repository(event["repo"])
@@ -110,6 +111,7 @@ def role_admission(
                     int(before["head_generation"] or 0) if before is not None else 0
                 )
                 expected_visibility = before["visibility"] if before is not None else None
+                expected_absent = before is None
             try:
                 info = resolver(event["repo"])
             except Exception:
@@ -135,6 +137,7 @@ def role_admission(
                             observed_at=now_iso,
                             expected_generation=expected,
                             expected_visibility=expected_visibility,
+                            expected_absent=expected_absent,
                         )
                         if not applied:
                             event["resolution_conflict"] = True
@@ -167,6 +170,7 @@ def role_admission(
                             visibility=visibility,
                             expected_generation=expected,
                             expected_visibility=expected_visibility,
+                            expected_absent=expected_absent,
                         )
                         if not observed.get("applied", True):
                             event["resolution_conflict"] = True
