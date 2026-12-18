@@ -75,10 +75,7 @@ def _table_count(conn: sqlite3.Connection, table: str) -> int:
 
 
 def _preflight(conn: sqlite3.Connection, version: int) -> None:
-    tables = {
-        row[0]
-        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "scans" not in tables and "queue" not in tables and "repos" not in tables:
         raise ValueError("unrecognized database: no scan, queue or repository tables")
     for table, repo_col, sha_col in (
@@ -102,10 +99,7 @@ def _preflight(conn: sqlite3.Connection, version: int) -> None:
 
 def _backfill_v2(conn: sqlite3.Connection) -> None:
     now = utcnow()
-    tables = {
-        row[0]
-        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     unavailable = set()
     if "meta" in tables:
         unavailable = {
@@ -161,9 +155,7 @@ def _backfill_v2(conn: sqlite3.Connection) -> None:
     if "scans" in tables:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(scans)")}
         spec_expr = "spec" if "spec" in cols else "'legacy'"
-        for row in conn.execute(
-            f"SELECT repo,sha,scanned_at,{spec_expr} FROM scans ORDER BY id"
-        ):
+        for row in conn.execute(f"SELECT repo,sha,scanned_at,{spec_expr} FROM scans ORDER BY id"):
             if row[0] is None or row[1] is None:
                 continue
             info = touch(
@@ -185,9 +177,7 @@ def _backfill_v2(conn: sqlite3.Connection) -> None:
     if "queue" in tables:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(queue)")}
         spec_expr = "spec" if "spec" in cols else "'legacy'"
-        for row in conn.execute(
-            f"SELECT repo,sha,enqueued_at,{spec_expr} FROM queue"
-        ):
+        for row in conn.execute(f"SELECT repo,sha,enqueued_at,{spec_expr} FROM queue"):
             if row[0] is None or row[1] is None:
                 continue
             info = touch(row[0], first_seen=row[2], updated_at=row[2])
@@ -299,18 +289,23 @@ def migrate(path, apply=False):
             raise ValueError("empty database has no schema")
         if version > LATEST_SCHEMA_VERSION:
             raise RuntimeError(
-                f"database schema version {version} is newer than supported "
-                f"{LATEST_SCHEMA_VERSION}"
+                f"database schema version {version} is newer than supported {LATEST_SCHEMA_VERSION}"
             )
-        counts = {
-            t: _table_count(conn, t) for t in ("queue", "repos", "scans")
-        }
+        counts = {t: _table_count(conn, t) for t in ("queue", "repos", "scans")}
         if version == LATEST_SCHEMA_VERSION:
             return dict(counts, current=True, schema_version=version)
         _preflight(conn, version)
         if not apply:
             return dict(counts, schema_version=version)
         backup = path.with_name(path.name + f".pre-migration-v{version}")
+        if backup.exists():
+            for suffix in range(1, 1000):
+                candidate = path.with_name(path.name + f".pre-migration-v{version}.{suffix}")
+                if not candidate.exists():
+                    backup = candidate
+                    break
+            else:
+                raise RuntimeError("too many pre-migration backup files")
         backup.touch(mode=0o600, exist_ok=False)
         dest = sqlite3.connect(backup)
         try:
@@ -333,10 +328,7 @@ def migrate(path, apply=False):
                 apply_admission_schema(conn)
             if version < 4:
                 apply_operations_schema(conn)
-            conn.commit()
-            after = {
-                t: _table_count(conn, t) for t in ("queue", "repos", "scans")
-            }
+            after = {t: _table_count(conn, t) for t in ("queue", "repos", "scans")}
             if after != counts:
                 raise RuntimeError(f"row count mismatch: {counts} -> {after}")
             violations = conn.execute("PRAGMA foreign_key_check").fetchall()
@@ -345,9 +337,7 @@ def migrate(path, apply=False):
             if schema_version(conn) != LATEST_SCHEMA_VERSION:
                 raise RuntimeError("schema version not recorded")
             if version < 2:
-                repo_count = int(
-                    conn.execute("SELECT count(*) FROM repositories").fetchone()[0]
-                )
+                repo_count = int(conn.execute("SELECT count(*) FROM repositories").fetchone()[0])
                 expected_repos = len(
                     {
                         r[0]
@@ -358,18 +348,24 @@ def migrate(path, apply=False):
                 )
                 if repo_count != expected_repos:
                     raise RuntimeError("repository backfill mismatch")
+            conn.commit()
             return dict(
                 counts,
                 backup=str(backup),
                 schema_version=LATEST_SCHEMA_VERSION,
             )
-        except Exception:
+        except Exception as exc:
             try:
                 conn.rollback()
             except sqlite3.Error:
                 pass
             conn.close()
-            _restore_backup(path, backup)
+            try:
+                _restore_backup(path, backup)
+            except Exception as restore_exc:
+                raise RuntimeError(
+                    f"migration failed and backup restore failed: {restore_exc}"
+                ) from exc
             raise
     finally:
         try:

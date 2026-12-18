@@ -1,7 +1,7 @@
 #!/bin/bash
 # Versioned release upgrade/rollback for the RepoBeagle service.
-# Usage: bash ops/upgrade.sh upgrade --backup-dir DIR [--data-dir DIR] [--commit SHA] [--release-id ID]
-#        bash ops/upgrade.sh rollback --release-id ID [--data-dir DIR]
+# Usage: bash ops/upgrade.sh upgrade --backup-dir DIR [--data-dir DIR] [--observer-dir DIR] [--commit SHA] [--release-id ID]
+#        bash ops/upgrade.sh rollback --release-id ID [--data-dir DIR] [--restore-backup]
 set -euo pipefail
 umask 077
 export PYTHONDONTWRITEBYTECODE=1
@@ -11,49 +11,441 @@ cmd=${1:-upgrade}
 shift || true
 data_dir=$HOME/.local/share/repobeagle-service
 backup_dir=""
+observer_dir=""
 commit=$(git -C "$repo_root" rev-parse HEAD 2>/dev/null || echo unknown)
 release_id=""
+restore_backup_flag=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --data-dir) data_dir=$2; shift 2 ;;
     --backup-dir) backup_dir=$2; shift 2 ;;
+    --observer-dir) observer_dir=$2; shift 2 ;;
     --commit) commit=$2; shift 2 ;;
     --release-id) release_id=$2; shift 2 ;;
+    --restore-backup) restore_backup_flag=1; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 units=$HOME/.config/systemd/user
-stop_timers() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop repobeagle-discovery.timer repobeagle-admission.timer \
-      repobeagle-scan.timer repobeagle-staging.timer repobeagle-health.timer 2>/dev/null || true
-    for unit in repobeagle-discovery.service repobeagle-admission.service \
-      repobeagle-scan.service repobeagle-staging.service repobeagle-health.service; do
-      systemctl --user stop "$unit" 2>/dev/null || true
+service_units=(repobeagle-discovery.service repobeagle-admission.service \
+  repobeagle-scan.service repobeagle-staging.service repobeagle-health.service \
+  repobeagle-pilot.service)
+timer_units=(repobeagle-discovery.timer repobeagle-admission.timer \
+  repobeagle-scan.timer repobeagle-staging.timer repobeagle-health.timer \
+  repobeagle-pilot.timer)
+timers_stopped=0
+switched=0
+migration_done=0
+safe_to_restart=1
+backup_path=""
+backup_inventory_digest=""
+schema_before=""
+schema_after=""
+previous_release=""
+rollback_previous_release=""
+rollback_dir=""
+modes_before=0
+timer_state_file=""
+units_backup_file=""
+staging_name=""
+release_root=""
+data_real_root=""
+data_fd=""
+release_fd=""
+
+has_systemctl() {
+  command -v systemctl >/dev/null 2>&1
+}
+
+capture_timer_state() {
+  timer_state_file="$data_dir/.timer-state-$$"
+  if has_systemctl; then
+    : > "$timer_state_file"
+    for timer in "${timer_units[@]}"; do
+      active=$(systemctl --user is-active "$timer" 2>/dev/null || true)
+      enabled=$(systemctl --user is-enabled "$timer" 2>/dev/null || true)
+      printf '%s\t%s\t%s\n' "$timer" "$active" "$enabled" >> "$timer_state_file"
     done
+  fi
+}
+
+restore_previous_timers() {
+  local rc=0
+  if has_systemctl && [[ -n "$timer_state_file" && -f "$timer_state_file" ]]; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || rc=1
+    while IFS=$'\t' read -r unit active enabled; do
+      [[ -n "$unit" ]] || continue
+      if [[ "$enabled" == "enabled" ]]; then
+        systemctl --user enable "$unit" >/dev/null 2>&1 || rc=1
+      else
+        systemctl --user disable "$unit" >/dev/null 2>&1 || rc=1
+      fi
+      if [[ "$active" == "active" ]]; then
+        systemctl --user start "$unit" >/dev/null 2>&1 || rc=1
+      else
+        systemctl --user stop "$unit" >/dev/null 2>&1 || rc=1
+      fi
+    done < "$timer_state_file"
+  fi
+  if [[ -n "$timer_state_file" ]]; then
+    rm -f "$timer_state_file"
+  fi
+  return "$rc"
+}
+
+quiesce_for_compensation() {
+  local unit status
+  if has_systemctl; then
+    if ! systemctl --user stop "${timer_units[@]}" "${service_units[@]}"; then
+      return 1
+    fi
+    for unit in "${service_units[@]}"; do
+      status=$(systemctl --user is-active "$unit" 2>/dev/null || true)
+      if [[ "$status" != "inactive" ]]; then
+        return 1
+      fi
+    done
+  fi
+  if ! flock -n 9; then
+    return 1
+  fi
+  return 0
+}
+
+resolve_release_root() {
+  local mode=${1:-} data_real releases releases_real
+  data_real=$(cd "$data_dir" && pwd -P) || return 1
+  releases="$data_dir/releases"
+  if [[ -L "$releases" ]]; then
+    echo "releases root must not be a symlink" >&2
+    return 1
+  fi
+  if [[ -e "$releases" && ! -d "$releases" ]]; then
+    echo "releases root is not a directory" >&2
+    return 1
+  fi
+  if [[ ! -d "$releases" ]]; then
+    if [[ "$mode" != "create" ]]; then
+      echo "releases root missing" >&2
+      return 1
+    fi
+    mkdir -p "$releases"
+    if [[ -L "$releases" || ! -d "$releases" ]]; then
+      echo "releases root is not a managed directory" >&2
+      return 1
+    fi
+  fi
+  releases_real=$(cd "$releases" && pwd -P) || return 1
+  if [[ "$releases_real" != "$data_real/releases" ]]; then
+    echo "releases root escapes data directory" >&2
+    return 1
+  fi
+  release_root=$releases_real
+  data_real_root=$data_real
+  return 0
+}
+
+verify_dir_fd() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import os
+import sys
+
+root, fd, message = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+try:
+    path_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+except OSError:
+    raise SystemExit(message)
+try:
+    if not os.path.samestat(os.fstat(fd), os.fstat(path_fd)):
+        raise SystemExit(message)
+finally:
+    os.close(path_fd)
+PY
+}
+
+verify_release_root_fd() {
+  verify_dir_fd "$release_root" "$release_fd" "releases root changed during validation"
+}
+
+verify_data_root_fd() {
+  verify_dir_fd "$data_real_root" "$data_fd" "data directory changed during validation"
+}
+
+open_release_root_fd() {
+  exec {release_fd}<"$release_root" || return 1
+  verify_release_root_fd
+}
+
+open_data_root_fd() {
+  exec {data_fd}<"$data_real_root" || return 1
+  verify_data_root_fd
+}
+
+create_staging_fd() {
+  python3 - "$data_fd" "$release_id" <<'PY'
+import os
+import secrets
+import sys
+
+fd, rid = int(sys.argv[1]), sys.argv[2]
+for _ in range(64):
+    name = f".release-stage-{rid}-{secrets.token_hex(6)}"
+    try:
+        os.mkdir(name, 0o700, dir_fd=fd)
+    except FileExistsError:
+        continue
+    print(name)
+    break
+else:
+    raise SystemExit("could not allocate staging directory")
+PY
+}
+
+remove_staging_fd() {
+  if [[ -z "$staging_name" || -z "$data_fd" ]]; then
+    return 0
+  fi
+  python3 - "$data_fd" "$staging_name" <<'PY'
+import os
+import shutil
+import stat
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+if stat.S_ISDIR(info.st_mode):
+    shutil.rmtree(name, dir_fd=fd)
+else:
+    os.unlink(name, dir_fd=fd)
+PY
+}
+
+check_release_slot() {
+  python3 - "$release_fd" "$1" <<'PY'
+import os
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    os.stat(name, dir_fd=fd, follow_symlinks=False)
+except FileNotFoundError:
+    raise SystemExit(0)
+raise SystemExit("release already exists: " + name)
+PY
+}
+
+release_exists_fd() {
+  python3 - "$release_fd" "$1" <<'PY'
+import os
+import stat
+import sys
+
+fd, name = int(sys.argv[1]), sys.argv[2]
+try:
+    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+except OSError:
+    raise SystemExit(1)
+raise SystemExit(0 if stat.S_ISDIR(info.st_mode) else 1)
+PY
+}
+
+move_release_fd() {
+  python3 - "$data_fd" "$1" "$release_fd" "$2" <<'PY'
+import os
+import sys
+
+src_fd, source, dst_fd, destination = (
+    int(sys.argv[1]),
+    sys.argv[2],
+    int(sys.argv[3]),
+    sys.argv[4],
+)
+try:
+    os.stat(destination, dir_fd=dst_fd, follow_symlinks=False)
+except FileNotFoundError:
+    pass
+else:
+    raise SystemExit("release already exists: " + destination)
+os.rename(source, destination, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+PY
+}
+
+copy_release_file() {
+  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+import os
+import shutil
+import sys
+
+fd, rid, rel, dest = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+src = os.path.join(f"/proc/self/fd/{fd}", rid, rel)
+shutil.copyfile(src, dest)
+os.chmod(dest, 0o600)
+PY
+}
+
+copy_release_glob() {
+  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+import glob
+import os
+import shutil
+import sys
+
+fd, rid, pattern, dest_dir = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+base = os.path.join(f"/proc/self/fd/{fd}", rid)
+matches = sorted(glob.glob(os.path.join(base, pattern)))
+if not matches:
+    raise SystemExit("missing release files: " + pattern)
+for src in matches:
+    dest = os.path.join(dest_dir, os.path.basename(src))
+    shutil.copyfile(src, dest)
+    os.chmod(dest, 0o600)
+PY
+}
+
+stop_timers() {
+  if has_systemctl; then
+    timers_stopped=1
+    if ! systemctl --user stop "${timer_units[@]}"; then
+      echo "failed to stop service timers" >&2
+      return 1
+    fi
+    if ! systemctl --user stop "${service_units[@]}"; then
+      echo "failed to stop service units" >&2
+      return 1
+    fi
     for _ in $(seq 1 30); do
-      active=$(systemctl --user is-active repobeagle-discovery.service repobeagle-admission.service \
-        repobeagle-scan.service repobeagle-staging.service repobeagle-health.service 2>/dev/null || true)
-      if ! printf '%s\n' "$active" | grep -q '^active$'; then
+      active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
+      if ! printf '%s\n' "$active" | grep -qx 'active'; then
         break
       fi
       sleep 1
     done
-    active=$(systemctl --user is-active repobeagle-discovery.service repobeagle-admission.service \
-      repobeagle-scan.service repobeagle-staging.service repobeagle-health.service 2>/dev/null || true)
-    if printf '%s\n' "$active" | grep -q '^active$'; then
+    active=$(systemctl --user is-active "${service_units[@]}" 2>/dev/null || true)
+    if printf '%s\n' "$active" | grep -qx 'active'; then
       echo "service units are still active" >&2
       exit 1
     fi
   fi
 }
-start_timers() {
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user daemon-reload
-    systemctl --user enable --now repobeagle-discovery.timer repobeagle-admission.timer \
-      repobeagle-health.timer 2>/dev/null || true
+
+disable_pilot_timer() {
+  if has_systemctl; then
+    systemctl --user disable --now repobeagle-pilot.timer >/dev/null 2>&1 || true
+    systemctl --user stop repobeagle-pilot.service >/dev/null 2>&1 || true
   fi
 }
+
+start_timers() {
+  if has_systemctl; then
+    systemctl --user daemon-reload
+    if ! systemctl --user enable --now repobeagle-discovery.timer \
+      repobeagle-admission.timer repobeagle-health.timer; then
+      echo "failed to start service timers" >&2
+      return 1
+    fi
+  fi
+}
+
+restore_runtime_from_backup() {
+  local args=(--backup "$backup_path" --restore-data --data-dir "$data_dir" \
+    --restore-modes --expected-inventory-digest "$backup_inventory_digest")
+  if [[ "$schema_before" != "$schema_after" ]]; then
+    args+=(--restore-databases)
+  fi
+  python3 -m ops.restore "${args[@]}" >/dev/null 2>&1 || return 1
+  if [[ "$modes_before" -eq 0 && ! -f "$backup_path/modes.json" ]]; then
+    rm -f "$data_dir/modes.json"
+  fi
+}
+
+cleanup() {
+  rc=$?
+  trap - EXIT
+  if [[ -n "$staging_name" && -n "$data_fd" ]]; then
+    if ! remove_staging_fd; then
+      echo "failed to clean staging directory" >&2
+    fi
+  fi
+  if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
+    if [[ $switched -eq 1 ]]; then
+      if quiesce_for_compensation; then
+        if [[ "$cmd" == "rollback" ]]; then
+          if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+            python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+          fi
+          if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+            python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
+          fi
+          if [[ -n "$release_fd" && -n "$rollback_previous_release" ]] && release_exists_fd "$rollback_previous_release"; then
+            python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
+          else
+            safe_to_restart=0
+          fi
+        else
+          if [[ -z "$release_fd" || -z "$previous_release" ]] || ! release_exists_fd "$previous_release"; then
+            safe_to_restart=0
+          else
+            if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+              python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+            fi
+            python3 -m rb_service.deploy rollback "$data_dir" "$previous_release" >/dev/null 2>&1 || safe_to_restart=0
+            if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
+              restore_runtime_from_backup || safe_to_restart=0
+            fi
+          fi
+        fi
+        if [[ $safe_to_restart -eq 1 ]]; then
+          restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
+        fi
+      else
+        echo "could not confirm writer quiescence; skipping live compensation" >&2
+        safe_to_restart=0
+      fi
+    else
+      if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+        python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+      fi
+      if [[ "$cmd" == "rollback" && -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+        python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
+      fi
+      if [[ "$cmd" == "upgrade" && $migration_done -eq 1 && -n "$backup_path" ]]; then
+        if restore_runtime_from_backup; then
+          echo "restored pre-migration data after failed upgrade" >&2
+        else
+          safe_to_restart=0
+        fi
+      fi
+      if [[ $safe_to_restart -eq 1 ]]; then
+        restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
+      fi
+    fi
+    if [[ $safe_to_restart -eq 0 ]]; then
+      echo "recovery incomplete; keeping writers stopped" >&2
+    fi
+  elif [[ $rc -eq 0 ]]; then
+    if [[ -n "$timer_state_file" ]]; then rm -f "$timer_state_file"; fi
+    if [[ -n "$units_backup_file" ]]; then rm -f "$units_backup_file"; fi
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+schema_version() {
+  python3 - "$data_dir/state.sqlite3" <<'PY'
+import sqlite3
+import sys
+from rb_service.db import schema_version
+conn = sqlite3.connect(sys.argv[1])
+try:
+    print(schema_version(conn))
+finally:
+    conn.close()
+PY
+}
+
 case "$cmd" in
   upgrade)
     [[ -n "$backup_dir" ]] || { echo "upgrade requires --backup-dir" >&2; exit 2; }
@@ -61,42 +453,217 @@ case "$cmd" in
     [[ -d "$data_dir" ]] || { echo "data directory missing" >&2; exit 2; }
     [[ -s "$data_dir/spec.json" ]] || { echo "missing data spec" >&2; exit 2; }
     [[ -f "$data_dir/state.sqlite3" ]] || { echo "missing state database" >&2; exit 2; }
+    [[ -n "${RB_BACKUP_SIGNING_KEY:-}" ]] || {
+      echo "upgrade requires RB_BACKUP_SIGNING_KEY for a signed backup" >&2
+      exit 1
+    }
+    if [[ -e "$data_dir/current" && ! -L "$data_dir/current" ]]; then
+      echo "current is not a managed symlink" >&2
+      exit 1
+    fi
+    if [[ ! -L "$data_dir/current" && -e "$data_dir/app" ]]; then
+      echo "legacy app directory exists; migrate explicitly" >&2
+      exit 1
+    fi
+    if [[ -z "$observer_dir" && -f "$HOME/.local/share/repobeagle-observe/observations.sqlite3" ]]; then
+      observer_dir="$HOME/.local/share/repobeagle-observe"
+    fi
     release_id=${release_id:-$(date -u +%Y%m%dT%H%M%SZ)}
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
-    mkdir -p "$data_dir/releases"
-    [[ ! -e "$data_dir/releases/$release_id" ]] || { echo "release already exists: $release_id" >&2; exit 1; }
-    staging="$data_dir/releases/.$release_id.tmp"
-    rm -rf "$staging"
-    trap 'rm -rf "$staging"' ERR
-    python3 -m rb_service.deploy stage "$repo_root" "$staging" --commit "$commit"
-    mv "$staging" "$data_dir/releases/$release_id"
-    trap - ERR
-    release="$data_dir/releases/$release_id"
+    resolve_release_root create || exit 1
+    open_data_root_fd || exit 1
+    open_release_root_fd || exit 1
+    check_release_slot "$release_id" || exit 1
+    staging_name=$(create_staging_fd) || exit 1
+    python3 -m rb_service.deploy stage "$repo_root" "/proc/self/fd/$data_fd/$staging_name" --commit "$commit"
+    verify_data_root_fd || exit 1
+    verify_release_root_fd || exit 1
+    check_release_slot "$release_id" || exit 1
+    move_release_fd "$staging_name" "$release_id"
+    staging_name=""
+    release="/proc/self/fd/$release_fd/$release_id"
     python3 -m rb_service.deploy verify "$release"
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
+    python3 -m rb_service.deploy render-units "$release/ops" "$data_dir" >/dev/null
+    previous_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
+    modes_before=0
+    [[ -f "$data_dir/modes.json" ]] && modes_before=1
+    capture_timer_state
     stop_timers
     exec 9>"$data_dir/writer.lock"
     flock -n 9 || { echo "writer lock is busy" >&2; exit 1; }
-    python3 -m ops.backup --data-dir "$data_dir" --dest "$backup_dir" --commit "$commit" --lock-held >/dev/null
-    (cd "$release" && PYTHONPATH="$release" python3 -m rb_service.migrate "$data_dir/state.sqlite3" --apply >/dev/null)
-    python3 -m rb_service.deploy switch "$data_dir" "$release_id"
+    backup_args=(--data-dir "$data_dir" --dest "$backup_dir" --commit "$commit" \
+      --lock-held --require-signature)
+    if [[ -n "$observer_dir" ]]; then
+      backup_args+=(--observer-dir "$observer_dir")
+    fi
+    backup_json=$(python3 -m ops.backup "${backup_args[@]}")
+    backup_fields=$(printf '%s' "$backup_json" | python3 -c \
+      'import json,sys; d=json.load(sys.stdin); print(str(d["backup"])+"\t"+str(d.get("inventory_digest") or ""))')
+    IFS=$'\t' read -r backup_path backup_inventory_digest <<<"$backup_fields"
+    [[ -n "$backup_path" && -n "$backup_inventory_digest" ]] || {
+      echo "backup did not return a signed inventory digest" >&2
+      exit 1
+    }
+    schema_before=$(schema_version)
+    migration_done=1
+    python3 - "$data_dir/state.sqlite3" "$release" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[2])
+from rb_service.migrate import migrate
+
+migrate(sys.argv[1], True)
+PY
+    schema_after=$(schema_version)
+    python3 - "$data_dir" "$release_id" "$commit" "$previous_release" "$backup_path" \
+      "$schema_before" "$schema_after" "$modes_before" "$backup_inventory_digest" <<'PY'
+import sys
+from rb_service import deploy
+
+(
+    data_dir,
+    release_id,
+    commit,
+    previous,
+    backup,
+    before,
+    after,
+    modes_before,
+    inventory_digest,
+) = sys.argv[1:]
+deploy.record_upgrade(
+    data_dir,
+    release_id,
+    {
+        "schema": "service-upgrade",
+        "schema_version": 1,
+        "release_id": release_id,
+        "commit": commit,
+        "previous_release": previous or None,
+        "backup": backup,
+        "backup_signed": True,
+        "backup_inventory_digest": inventory_digest,
+        "schema_before": int(before) if before.isdigit() else before,
+        "schema_after": int(after) if after.isdigit() else after,
+        "modes_before": modes_before == "1",
+    },
+)
+PY
+    units_backup_file="$data_dir/.units-backup-$release_id-$$.json"
     mkdir -p "$units"
-    install -m600 "$release"/ops/repobeagle-*.service "$release"/ops/repobeagle-*.timer "$units/"
-    [[ -f "$data_dir/modes.json" ]] || install -m600 "$release/ops/modes.example.json" "$data_dir/modes.json"
+    python3 -m rb_service.deploy install-units "$release/ops" "$units" "$data_dir" \
+      --backup-file "$units_backup_file" >/dev/null
+    [[ -f "$data_dir/modes.json" ]] || copy_release_file "ops/modes.example.json" "$data_dir/modes.json"
+    mkdir -p "$data_dir/tools"
+    if [[ ! -f "$data_dir/tools/index-repos.txt" ]]; then
+      copy_release_glob "ops/tools/index-*.txt" "$data_dir/tools"
+    fi
+    if [[ ! -s "$data_dir/curated.commit" ]]; then
+      printf '%s\n' "$commit" > "$data_dir/curated.commit"
+      chmod 600 "$data_dir/curated.commit"
+    fi
+    python3 -m rb_service.deploy switch "$data_dir" "$release_id"
+    switched=1
+    disable_pilot_timer
     flock -u 9
     start_timers
+    timers_stopped=0
     echo "upgraded to $release_id ($commit)"
     ;;
   rollback)
     [[ -n "$release_id" ]] || { echo "rollback requires --release-id" >&2; exit 2; }
     [[ "$release_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "invalid release id" >&2; exit 2; }
+    [[ -d "$data_dir" ]] || { echo "data directory missing" >&2; exit 2; }
+    resolve_release_root || exit 1
+    open_release_root_fd || exit 1
+    release_exists_fd "$release_id" || {
+      echo "unknown release: $release_id" >&2
+      exit 1
+    }
+    [[ -n "${RB_BACKUP_SIGNING_KEY:-}" ]] || {
+      echo "rollback requires RB_BACKUP_SIGNING_KEY to verify the backup" >&2
+      exit 1
+    }
+    target_release="/proc/self/fd/$release_fd/$release_id"
+    python3 -m rb_service.deploy verify "$target_release" >/dev/null
+    python3 -m rb_service.deploy check-spec "$target_release" "$data_dir/spec.json"
+    python3 -m rb_service.deploy render-units "$target_release/ops" "$data_dir" >/dev/null
+    current_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
+    [[ -n "$current_release" ]] || { echo "current release is not managed" >&2; exit 1; }
+    rollback_previous_release="$current_release"
+    record_line=$(python3 - "$data_dir" "$current_release" "$release_id" <<'PY'
+import sys
+from pathlib import Path
+from ops.restore import verify_inventory_with_digest
+from rb_service import deploy
+
+data_dir, current, target = sys.argv[1:]
+record = deploy.read_upgrade_record(data_dir, current)
+if record.get("previous_release") != target:
+    raise SystemExit(
+        f"rollback target {target} is not the recorded previous release for {current}"
+    )
+backup = Path(str(record.get("backup") or ""))
+if not backup.is_dir():
+    raise SystemExit("recorded backup missing")
+inventory, digest = verify_inventory_with_digest(backup)
+if record.get("backup_inventory_digest") != digest:
+    raise SystemExit("recorded backup inventory digest mismatch")
+if record.get("commit") != inventory.get("source_commit"):
+    raise SystemExit("recorded backup source commit mismatch")
+print(
+    "\t".join(
+        [
+            str(backup),
+            str(record.get("schema_before")),
+            str(record.get("schema_after")),
+            "1" if record.get("modes_before") else "0",
+            digest,
+        ]
+    )
+)
+PY
+)
+    IFS=$'\t' read -r backup_path schema_before schema_after modes_before backup_inventory_digest <<<"$record_line"
+    capture_timer_state
     stop_timers
     exec 9>"$data_dir/writer.lock"
     flock -n 9 || { echo "writer lock is busy" >&2; exit 1; }
+    restore_db=0
+    if [[ "$restore_backup_flag" -eq 1 || "$schema_before" != "$schema_after" ]]; then
+      restore_db=1
+    fi
+    restore_args=(--backup "$backup_path" --restore-data --data-dir "$data_dir" \
+      --restore-modes --keep-rollback --expected-inventory-digest "$backup_inventory_digest")
+    if [[ "$restore_db" -eq 1 ]]; then
+      restore_args+=(--restore-databases)
+    fi
+    if ! restore_json=$(python3 -m ops.restore "${restore_args[@]}"); then
+      echo "rollback data restore failed; keeping writers stopped" >&2
+      safe_to_restart=0
+      exit 1
+    fi
+    rollback_dir=$(printf '%s' "$restore_json" | python3 -c \
+      'import json,sys; print(json.load(sys.stdin).get("rollback_dir") or "")')
+    units_backup_file="$data_dir/.units-backup-rollback-$$.json"
+    mkdir -p "$units"
+    python3 -m rb_service.deploy install-units "$target_release/ops" "$units" "$data_dir" \
+      --backup-file "$units_backup_file" >/dev/null
     python3 -m rb_service.deploy rollback "$data_dir" "$release_id"
+    switched=1
+    if [[ "$modes_before" -eq 0 && ! -f "$backup_path/modes.json" ]]; then
+      rm -f "$data_dir/modes.json"
+    fi
     flock -u 9
     start_timers
-    echo "rolled back to $release_id"
+    timers_stopped=0
+    if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+      python3 -m ops.restore --discard-rollback "$rollback_dir" >/dev/null
+    fi
+    echo "rolled back to $release_id (schema restored: $restore_db)"
     ;;
   *) echo "expected upgrade or rollback" >&2; exit 2 ;;
 esac
