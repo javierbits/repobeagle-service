@@ -199,8 +199,8 @@ All listed drills are automated offline tests (no production credentials):
 
 ## Remaining decisions requiring owner approval
 
-- Stacked PRs #16/#18/#28–#36, post-review PRs #46–#48 and follow-up docs
-  PRs #49–#50 are merged on main; no production cutover yet.
+- Stacked PRs #16/#18/#28–#36, post-review PRs #46–#48 and follow-up
+  PRs #49–#53 are merged on main; no production cutover yet.
 - Production signing identity and rotation/dual-read plan (separate from CLI #206).
 - Shadow run window against a real legacy refresh; cutover window.
 - Hosting provider, CDN/cache policy, domain/TLS confirmation and budget.
