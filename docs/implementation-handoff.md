@@ -233,10 +233,15 @@ branches before this handback:
   not turn a completed pointer replacement into an ambiguous failure; CI
   documentation now reports that the latest hardening commit has no reported
   GitHub check runs yet.
+- **Twenty-first Codex review findings:** manifest rebuilds track the last
+  signed object/shard snapshot so late visibility changes during shard reads
+  cannot leave a stale private manifest selected; recovery validates submitted
+  entries against approvals and normalizes `head_generation`; pre-CAS pointer
+  errors restore the prepared marker even when a follow-up pointer read fails.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **253 tests passed on Python 3.11 and
+- Local full suite after final edits: **256 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

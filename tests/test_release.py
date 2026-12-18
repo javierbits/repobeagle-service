@@ -2681,6 +2681,111 @@ class ReleaseTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stale_pointer")
 
+    def test_private_object_change_during_second_sanitize_rebuilds_manifest(self):
+        entry_a = self.approve_entry()
+        entry_b = self.approve_entry(repo=REPO2, sha=B)
+        origin = LocalOrigin(self.root / "origin-private-second-sanitize")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry_a, entry_b],
+            now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        original_sanitize = release._sanitize_shards
+        calls = []
+
+        def hook(*args):
+            calls.append(1)
+            if len(calls) == 2:
+                self.state.set_visibility(
+                    REPO, "private", observed_at="2026-12-17T11:00:00Z"
+                )
+            return original_sanitize(*args)
+
+        with mock.patch.object(release, "_sanitize_shards", hook):
+            receipt = publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        pointer = json.loads(origin.pointer())
+        manifest = verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual([o["repo"] for o in receipt["objects"]], [REPO2])
+        self.assertEqual([o["repo"] for o in manifest["objects"]], [REPO2])
+
+    def test_identical_retry_normalizes_head_generation_and_rejects_binding_changes(self):
+        entry = self.approve_entry()
+        entry["head_generation"] = "1"
+        origin = LocalOrigin(self.root / "origin-retry-bindings")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        retry = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        self.assertEqual(retry["generation"], 1)
+        for field, value in (
+            ("attempt_id", 999),
+            ("scope", "different"),
+            ("coverage", "different"),
+            ("raw_digest", "0" * 64),
+            ("disclosure_digest", "0" * 64),
+        ):
+            changed = dict(entry)
+            changed[field] = value
+            with self.assertRaises(ReleaseError) as ctx:
+                publish_release(
+                    self.state, origin, self.signer, self.verifier,
+                    authority=AUTHORITY, fencing_token=TOKEN, entries=[changed],
+                    now=NOW,
+                )
+            self.assertEqual(ctx.exception.code, "stale_pointer")
+
+    def test_pre_cas_error_with_pointer_read_failure_restores_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-read-failure")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_atomic = origin.atomic_pointer
+        real_pointer = origin.pointer
+
+        def bad_pointer():
+            origin.pointer = real_pointer
+            raise OSError("transient pointer read failure")
+
+        def fail_atomic(data, expected):
+            origin.pointer = bad_pointer
+            raise OSError("pre-cas failure")
+
+        origin.atomic_pointer = fail_atomic
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(origin.pointer_digest(), pointer1)
+        self.assertIsNone(self.state.get_meta(f"withdrawal:{REPO}:{A}"))
+        origin.atomic_pointer = real_atomic
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])
