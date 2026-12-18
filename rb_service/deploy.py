@@ -88,7 +88,17 @@ def _verify_git_commit(root: Path, files: list[Path], commit: str) -> None:
     if missing:
         raise ValueError("tracked release file missing from checkout: " + missing[0])
     dirty = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", "rb_service", "ops"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            "rb_service",
+            "ops",
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -135,8 +145,7 @@ def stage_release(
         "schema": RELEASE_SCHEMA,
         "schema_version": RELEASE_SCHEMA_VERSION,
         "commit": commit,
-        "created_at": created_at
-        or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_at": created_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files": dict(sorted(manifest_files.items())),
     }
     data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -183,9 +192,7 @@ def verify_release(release_dir: str | Path) -> dict[str, Any]:
         path = release_dir / rel
         if not isinstance(meta, dict):
             raise ValueError("invalid release file entry")
-        if path.stat().st_size != meta.get("size") or _digest(path) != meta.get(
-            "sha256"
-        ):
+        if path.stat().st_size != meta.get("size") or _digest(path) != meta.get("sha256"):
             raise ValueError("release file hash mismatch: " + rel)
     return manifest
 
@@ -238,6 +245,90 @@ def rollback_release(data_dir: str | Path, release_id: str) -> dict[str, Any]:
     return switch_release(data_dir, release_id, allow_legacy=True)
 
 
+def install_units(
+    source_ops: str | Path,
+    units_dir: str | Path,
+    data_dir: str | Path,
+) -> list[str]:
+    """Install release unit files with paths bound to the selected data dir."""
+    source_ops = Path(source_ops).resolve()
+    units_dir = Path(units_dir)
+    data_dir = Path(data_dir).resolve()
+    if "\n" in str(data_dir) or "\r" in str(data_dir):
+        raise ValueError("invalid data directory path")
+    units_dir.mkdir(parents=True, exist_ok=True)
+    default = Path.home() / ".local/share/repobeagle-service"
+    replacement = (
+        "%h/.local/share/repobeagle-service"
+        if data_dir == default
+        else str(data_dir).replace("%", "%%")
+    )
+    installed: list[str] = []
+    for pattern in ("repobeagle-*.service", "repobeagle-*.timer"):
+        for source in sorted(source_ops.glob(pattern)):
+            if source.is_symlink() or not source.is_file():
+                continue
+            text = source.read_text(encoding="utf-8")
+            text = text.replace("%h/.local/share/repobeagle-service", replacement)
+            target = units_dir / source.name
+            target.write_text(text, encoding="utf-8")
+            os.chmod(target, 0o600)
+            installed.append(source.name)
+    if not installed:
+        raise ValueError("release contains no service units")
+    return installed
+
+
+def _record_path(data_dir: str | Path, release_id: str) -> Path:
+    return Path(data_dir) / "upgrades" / (release_id + ".json")
+
+
+def record_upgrade(data_dir: str | Path, release_id: str, record: dict[str, Any]) -> Path:
+    """Write a private deployment record for coordinated rollback/recovery."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id):
+        raise ValueError("invalid release id")
+    path = _record_path(data_dir, release_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(handle.name, 0o600)
+    os.replace(handle.name, path)
+    return path
+
+
+def read_upgrade_record(data_dir: str | Path, release_id: str) -> dict[str, Any]:
+    path = _record_path(data_dir, release_id)
+    if not path.is_file():
+        raise ValueError("missing upgrade record for release: " + release_id)
+    try:
+        doc = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("invalid upgrade record") from exc
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != "service-upgrade"
+        or doc.get("schema_version") != 1
+        or doc.get("release_id") != release_id
+    ):
+        raise ValueError("invalid upgrade record")
+    return doc
+
+
+def current_release_id(data_dir: str | Path) -> str | None:
+    current = Path(data_dir) / "current"
+    if not current.is_symlink():
+        return None
+    target = os.readlink(current)
+    name = PurePosixPath(target).name
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+        raise ValueError("invalid current release target")
+    return name
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -256,6 +347,15 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("rollback")
     sp.add_argument("data_dir", type=Path)
     sp.add_argument("release_id")
+    sp = sub.add_parser("install-units")
+    sp.add_argument("source_ops", type=Path)
+    sp.add_argument("units_dir", type=Path)
+    sp.add_argument("data_dir", type=Path)
+    sp = sub.add_parser("current-release")
+    sp.add_argument("data_dir", type=Path)
+    sp = sub.add_parser("read-upgrade-record")
+    sp.add_argument("data_dir", type=Path)
+    sp.add_argument("release_id")
     args = parser.parse_args(argv)
     if args.cmd == "stage":
         out = stage_release(args.root, args.dest, commit=args.commit)
@@ -266,8 +366,14 @@ def main(argv: list[str] | None = None) -> int:
         out = {"ok": True}
     elif args.cmd == "switch":
         out = switch_release(args.data_dir, args.release_id)
-    else:
+    elif args.cmd == "rollback":
         out = rollback_release(args.data_dir, args.release_id)
+    elif args.cmd == "install-units":
+        out = {"installed": install_units(args.source_ops, args.units_dir, args.data_dir)}
+    elif args.cmd == "current-release":
+        out = {"release_id": current_release_id(args.data_dir)}
+    else:
+        out = read_upgrade_record(args.data_dir, args.release_id)
     print(json.dumps(out, sort_keys=True, indent=2))
     return 0
 

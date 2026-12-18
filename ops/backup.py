@@ -45,14 +45,9 @@ def _backup_sqlite(source: Path, target: Path) -> dict:
             raise RuntimeError("backup integrity check failed")
         tables = [
             r[0]
-            for r in dst.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            )
+            for r in dst.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         ]
-        counts = {
-            t: int(dst.execute(f"SELECT count(*) FROM \"{t}\"").fetchone()[0])
-            for t in tables
-        }
+        counts = {t: int(dst.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]) for t in tables}
     finally:
         dst.close()
         src.close()
@@ -68,19 +63,19 @@ def backup(
     now: str | None = None,
     reserve_gib: int = 32,
     lock_held: bool = False,
+    require_signature: bool = False,
 ) -> dict:
     data_dir = data_dir.resolve()
     dest = dest.resolve()
+    key = os.environ.get("RB_BACKUP_SIGNING_KEY")
+    if require_signature and not key:
+        raise ValueError("signed backup requires RB_BACKUP_SIGNING_KEY")
     if not dest.is_dir():
         raise ValueError("backup destination must be an existing directory")
     if dest.is_relative_to(data_dir):
         raise ValueError("backup destination must be outside data directory")
     lock_path = data_dir / "writer.lock"
-    lock_handle = (
-        lock_path.open("a+")
-        if data_dir.is_dir() and not lock_held
-        else None
-    )
+    lock_handle = lock_path.open("a+") if data_dir.is_dir() and not lock_held else None
     if lock_handle is not None:
         try:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -94,9 +89,7 @@ def backup(
             data_dir / "vault" / "publisher.sqlite3"
         ).is_file():
             raise ValueError("missing required database: vault/publisher.sqlite3")
-        if observer_dir is not None and not (
-            observer_dir / "observations.sqlite3"
-        ).is_file():
+        if observer_dir is not None and not (observer_dir / "observations.sqlite3").is_file():
             raise ValueError("missing observer database")
         need = usage(data_dir) if data_dir.is_dir() else 0
         free = shutil.disk_usage(dest).free
@@ -134,14 +127,11 @@ def backup(
             if not path.is_file() or path.name == "inventory.json":
                 continue
             rel = path.relative_to(out).as_posix()
-            files.append(
-                {"path": rel, "size": path.stat().st_size, "sha256": _digest(path)}
-            )
+            files.append({"path": rel, "size": path.stat().st_size, "sha256": _digest(path)})
         inventory = {
             "schema": "service-backup",
             "schema_version": 1,
-            "created_at": now
-            or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "created_at": now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "source_commit": source_commit,
             "databases": databases,
             "observer_included": observer_db is not None,
@@ -150,13 +140,10 @@ def backup(
         }
         data = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
         (out / "inventory.json").write_bytes(data)
-        key = os.environ.get("RB_BACKUP_SIGNING_KEY")
         if key:
             signature = hmac.new(key.encode(), data, hashlib.sha256).hexdigest()
             (out / "inventory.sig").write_text(signature + "\n")
-        (out / "SHA256SUMS").write_text(
-            f"{hashlib.sha256(data).hexdigest()}  inventory.json\n"
-        )
+        (out / "SHA256SUMS").write_text(f"{hashlib.sha256(data).hexdigest()}  inventory.json\n")
         return {
             "backup": str(out),
             "files": len(files),
@@ -179,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--now")
     parser.add_argument("--reserve-gib", type=int, default=32)
     parser.add_argument("--lock-held", action="store_true")
+    parser.add_argument("--require-signature", action="store_true")
     args = parser.parse_args(argv)
     print(
         json.dumps(
@@ -190,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 now=args.now,
                 reserve_gib=args.reserve_gib,
                 lock_held=args.lock_held,
+                require_signature=args.require_signature,
             ),
             sort_keys=True,
             indent=2,

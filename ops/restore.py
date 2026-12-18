@@ -71,6 +71,62 @@ def _verify_inventory(backup_dir: Path, *, require_signature: bool = True) -> di
     return inventory
 
 
+def verify_inventory(backup_dir: str | Path, *, require_signature: bool = True) -> dict:
+    """Verify a sealed backup inventory, signatures and every file digest."""
+    return _verify_inventory(Path(backup_dir).resolve(), require_signature=require_signature)
+
+
+def restore_runtime_data(
+    backup_dir: str | Path,
+    data_dir: str | Path,
+    *,
+    require_signature: bool = True,
+    restore_databases: bool = True,
+    restore_modes: bool = True,
+) -> dict:
+    """Restore verified runtime databases/config from a sealed backup.
+
+    Only called by an operator rollback while all writers are stopped and the
+    exclusive writer lock is held. Immutable raw/site/vault objects are left
+    untouched so post-upgrade audit evidence is not silently discarded.
+    """
+    backup_dir = Path(backup_dir).resolve()
+    data_dir = Path(data_dir).resolve()
+    inventory = verify_inventory(backup_dir, require_signature=require_signature)
+    if not data_dir.is_dir():
+        raise ValueError("data directory missing")
+    restored: list[str] = []
+    if restore_databases:
+        databases = inventory.get("databases")
+        if not isinstance(databases, dict) or "state.sqlite3" not in databases:
+            raise ValueError("backup missing state.sqlite3")
+        for rel in ("state.sqlite3", "vault/archive.sqlite3", "vault/publisher.sqlite3"):
+            source = backup_dir / rel
+            if rel not in databases or not source.is_file():
+                continue
+            target = data_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(str(target) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+            temp = target.with_name(target.name + ".restore.tmp")
+            shutil.copyfile(source, temp)
+            os.chmod(temp, 0o600)
+            os.replace(temp, target)
+            restored.append(rel)
+    if restore_modes:
+        source = backup_dir / "modes.json"
+        if source.is_file():
+            target = data_dir / "modes.json"
+            temp = target.with_name(target.name + ".restore.tmp")
+            shutil.copyfile(source, temp)
+            os.chmod(temp, 0o600)
+            os.replace(temp, target)
+            restored.append("modes.json")
+    return {"ok": True, "restored": restored}
+
+
 def _check_db(path: Path, expected_counts: dict | None) -> dict:
     if not path.is_file():
         raise ValueError("missing database: " + str(path.name))
@@ -84,14 +140,9 @@ def _check_db(path: Path, expected_counts: dict | None) -> dict:
             raise ValueError("foreign key violation: " + path.name)
         tables = [
             r[0]
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
-            )
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         ]
-        counts = {
-            t: int(conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0])
-            for t in tables
-        }
+        counts = {t: int(conn.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0]) for t in tables}
     finally:
         conn.close()
     if expected_counts is not None:
@@ -174,12 +225,10 @@ def rehearse(
                 path = dest / "raw" / report_path
                 if not path.is_file() or _digest(path) != digest:
                     raise ValueError("raw report object missing or corrupted: " + report_path)
-            queued = conn.execute(
-                "SELECT count(*) FROM queue WHERE failure IS NULL"
-            ).fetchone()[0]
-            leased = conn.execute(
-                "SELECT count(*) FROM queue WHERE lease IS NOT NULL"
-            ).fetchone()[0]
+            queued = conn.execute("SELECT count(*) FROM queue WHERE failure IS NULL").fetchone()[0]
+            leased = conn.execute("SELECT count(*) FROM queue WHERE lease IS NOT NULL").fetchone()[
+                0
+            ]
             expired = conn.execute(
                 "SELECT count(*) FROM queue WHERE lease IS NOT NULL AND expires<=strftime('%Y-%m-%dT%H:%M:%SZ','now')"
             ).fetchone()[0]
@@ -203,9 +252,7 @@ def rehearse(
         conn.row_factory = sqlite3.Row
         try:
             evidence_count = 0
-            evidence_cols = {
-                r[1] for r in conn.execute("PRAGMA table_info(evidence)")
-            }
+            evidence_cols = {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}
             for row in conn.execute("SELECT * FROM evidence"):
                 evidence_count += 1
                 path = site / row["path"]
@@ -220,9 +267,7 @@ def rehearse(
                 if not bundle.is_file() or _digest(bundle) != row["bundle"]:
                     raise ValueError("publisher bundle missing or corrupted: " + row["path"])
             catalog = conn.execute("SELECT count(*) FROM catalog").fetchone()[0]
-            generation = conn.execute(
-                "SELECT max(generation) FROM catalog"
-            ).fetchone()[0]
+            generation = conn.execute("SELECT max(generation) FROM catalog").fetchone()[0]
             report["catalog"] = {
                 "repositories": catalog,
                 "evidence": evidence_count,
@@ -277,10 +322,34 @@ def rehearse(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backup", required=True, type=Path)
-    parser.add_argument("--dest", required=True, type=Path)
+    parser.add_argument("--dest", type=Path)
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--restore-data", action="store_true")
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--restore-databases", action="store_true")
+    parser.add_argument("--restore-modes", action="store_true")
     args = parser.parse_args(argv)
     try:
-        report = rehearse(args.backup, args.dest)
+        if args.verify_only:
+            inventory = verify_inventory(args.backup)
+            report = {
+                "ok": True,
+                "files": len(inventory.get("files", [])),
+                "databases": sorted(inventory.get("databases", {})),
+            }
+        elif args.restore_data:
+            if args.data_dir is None:
+                parser.error("--restore-data requires --data-dir")
+            report = restore_runtime_data(
+                args.backup,
+                args.data_dir,
+                restore_databases=args.restore_databases,
+                restore_modes=args.restore_modes,
+            )
+        else:
+            if args.dest is None:
+                parser.error("--dest is required unless --verify-only or --restore-data")
+            report = rehearse(args.backup, args.dest)
     except (ValueError, OSError, sqlite3.Error, RuntimeError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
         return 1
