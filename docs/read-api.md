@@ -114,13 +114,13 @@ HTML escaping (script/attribute injection), dangerous URL rejection, weight
 scope, CSP/viewport, link crawl through the pilot allowlist and pending pages.
 
 Visual verification with headless Chromium captured the index at 375×800 and
-1280×900 and the repository report page at 1280×900 (inspected screenshots
-showed the expected header, filters, status text, exact revision/copy control,
-assessment line, findings and links). The repository page at 375px caused the
-headless Chromium binary to hang in this environment, so its narrow layout was
-verified by the responsive CSS/media-query fixture tests rather than a
-screenshot; this remains a visual-verification gap. The generated link
-inventory is checked by the crawl test and `ops/check.py`. CSS uses a
-responsive grid/media query; JavaScript is optional for reading repository
-pages (findings and evidence are static HTML). The staging handler keeps
-`no-store`; production cache headers are an origin configuration task.
+1280×900 and the repository report page at 375×800 and 1280×900 (inspected
+screenshots showed the expected header, filters, status text, exact
+revision/copy control, assessment line, findings and links). The mobile
+repository smoke check exposed the brand wrapping mid-word at 375px; the header
+now wraps its subtitle below a non-wrapping brand and the re-captured
+375×800 screenshot was inspected clean. The generated link inventory is
+checked by the crawl test and `ops/check.py`. CSS uses a responsive
+grid/media query; JavaScript is optional for reading repository pages
+(findings and evidence are static HTML). The staging handler keeps `no-store`;
+production cache headers are an origin configuration task.
