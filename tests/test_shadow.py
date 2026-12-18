@@ -237,8 +237,8 @@ class ShadowTests(unittest.TestCase):
         # are summary facts, so build a clean report for the pass path.
         clean = {
             "summary": {
-                "baseline_reports": 1,
-                "candidate_reports": 1,
+                "baseline_reports": 3,
+                "candidate_reports": 3,
                 "matched": 3,
                 "matched_provider_counts": {
                     "github": 1,
@@ -280,6 +280,21 @@ class ShadowTests(unittest.TestCase):
             "three_source_coverage",
             shadow.go_no_go(missing_counts, evidence)["blockers"],
         )
+        for patch in (
+            {"matched": 1, "baseline_reports": 3, "candidate_reports": 3},
+            {"matched": 3, "baseline_reports": 2, "candidate_reports": 3},
+            {"matched": 3, "baseline_reports": 3, "candidate_reports": 2},
+            {
+                "matched": 3,
+                "baseline_reports": 3,
+                "candidate_reports": 3,
+                "matched_provider_counts": {"github": -1, "huggingface": 2, "modelscope": 2},
+            },
+        ):
+            bad_summary = {**clean["summary"], **patch}
+            blocked_bad = shadow.go_no_go({"summary": bad_summary}, evidence)
+            self.assertFalse(blocked_bad["ready"])
+            self.assertIn("three_source_coverage", blocked_bad["blockers"])
         for key in evidence:
             with self.subTest(key=key):
                 missing = evidence.copy()

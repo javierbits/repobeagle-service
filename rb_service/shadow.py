@@ -849,12 +849,32 @@ def go_no_go(report: dict[str, Any], evidence: dict[str, Any] | None = None) -> 
     provider_counts = summary.get("matched_provider_counts")
     provider_coverage = None
     if isinstance(provider_counts, dict):
-        provider_coverage = all(
-            isinstance(provider_counts.get(provider), int)
-            and not isinstance(provider_counts.get(provider), bool)
-            and provider_counts[provider] > 0
-            for provider in REQUIRED_PROVIDERS
+        provider_coverage = False
+        valid_counts = all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            for value in provider_counts.values()
         )
+        matched_count = summary.get("matched")
+        baseline_reports = summary.get("baseline_reports")
+        candidate_reports = summary.get("candidate_reports")
+        if (
+            valid_counts
+            and isinstance(matched_count, int)
+            and not isinstance(matched_count, bool)
+            and matched_count > 0
+            and isinstance(baseline_reports, int)
+            and not isinstance(baseline_reports, bool)
+            and baseline_reports > 0
+            and isinstance(candidate_reports, int)
+            and not isinstance(candidate_reports, bool)
+            and candidate_reports > 0
+            and sum(provider_counts.values()) == matched_count
+            and matched_count <= baseline_reports
+            and matched_count <= candidate_reports
+        ):
+            provider_coverage = all(
+                provider_counts.get(provider, 0) > 0 for provider in REQUIRED_PROVIDERS
+            )
     item(
         "three_source_coverage",
         "Matched shadow evidence covers all three curated sources (GitHub, Hugging Face, ModelScope)",
