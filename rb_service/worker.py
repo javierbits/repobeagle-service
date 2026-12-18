@@ -110,18 +110,19 @@ def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = Non
     missing_checks = (
         list(decision.get("missing_checks") or []) if isinstance(decision, dict) else []
     )
-    def required_list(value):
-        if value is None:
+    def required_list(container, key):
+        if not isinstance(container, dict) or key not in container:
             return [], False
+        value = container[key]
         if isinstance(value, list) and all(
             isinstance(item, str) and item for item in value
         ):
             return list(value), False
         return [], True
 
-    meta_required, meta_bad = required_list(meta.get("required_checks"))
+    meta_required, meta_bad = required_list(meta, "required_checks")
     decision_required, decision_bad = required_list(
-        decision.get("required_checks") if isinstance(decision, dict) else None
+        decision if isinstance(decision, dict) else {}, "required_checks"
     )
     required = sorted(set(meta_required) | set(decision_required))
     malformed_required = meta_bad or decision_bad
@@ -210,15 +211,14 @@ def validate(report, repo, sha, code, action=None):
         and (code != 0 or not d["missing_checks"])
     ):
         raise ScanError("inconsistent consumer decision")
-    for label, source in (
-        ("metadata", meta.get("required_checks")),
-        ("decision", d.get("required_checks")),
-    ):
-        if source is not None and not (
-            isinstance(source, list)
-            and all(isinstance(item, str) and item for item in source)
-        ):
-            raise ScanError(f"invalid {label} required checks")
+    for label, container in (("metadata", meta), ("decision", d)):
+        if "required_checks" in container:
+            source = container["required_checks"]
+            if not (
+                isinstance(source, list)
+                and all(isinstance(item, str) and item for item in source)
+            ):
+                raise ScanError(f"invalid {label} required checks")
     if code == 0 and OUTCOMES[code] == "ALLOW":
         coverage = coverage_summary(meta, d)
         if (

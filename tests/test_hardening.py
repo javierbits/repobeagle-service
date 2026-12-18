@@ -311,6 +311,18 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
         self.assertEqual(self.state.repository(REPO)["visibility"], "private")
 
 
+    def test_visibility_only_observation_fence(self):
+        self.state.record_observation(REPO, A, observed_at=TS)
+        ok = self.state.record_observation(
+            REPO, A, observed_at=TS2, expected_visibility="public"
+        )
+        self.assertTrue(ok["applied"])
+        bad = self.state.record_observation(
+            REPO, A, observed_at=TS2, expected_visibility="private"
+        )
+        self.assertFalse(bad["applied"])
+
+
 class DiscoveryBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -724,6 +736,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.assertNotIn(b"owner@example.org", check["public_bytes"])
         doc = raw_doc()
         doc["meta"]["weight"] = {
+            "format": "file=/tmp/confidential/model.bin",
+            "loader": "C:\\Users\\jane\\loader.py",
+        }
+        check = disclosure.disclosure_check(json.dumps(doc).encode())
+        self.assertNotIn(b"/tmp/confidential", check["public_bytes"])
+        self.assertNotIn(b"Users", check["public_bytes"])
+        doc = raw_doc()
+        doc["meta"]["weight"] = {
             "format": "gguf",
             "parsed_metadata": "architecture=qwen, private_note=INTERNAL_CANARY",
         }
@@ -914,6 +934,92 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.assertEqual(self.pub.render(now=2000000000.0), 0)
         self.assertEqual(self.pub.last_stats["files_written"], 0)
 
+    def test_same_digest_reapproval_updates_path_bundle_and_expiry(self):
+        raw = json.dumps(raw_doc()).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.pub.observe(REPO, A)
+        path1 = f"evidence/{'/'.join(identity(REPO))}/{A}/{digest}.json"
+        self.pub._add(REPO, A, raw, b"bundle1", path1, attempt_id=1)
+        path2 = f"evidence/{'/'.join(identity(REPO))}/{A}/v2-{digest}.json"
+        self.pub._add(
+            REPO, A, raw, b"bundle2", path2, expiry="2030-01-01T00:00:00Z", attempt_id=2
+        )
+        row = self.pub.db.execute(
+            "SELECT path,bundle,expiry,attempt_id FROM evidence WHERE report=?",
+            (digest,),
+        ).fetchone()
+        self.assertEqual(row["path"], path2)
+        self.assertEqual(row["bundle"], hashlib.sha256(b"bundle2").hexdigest())
+        self.assertEqual(row["expiry"], "2030-01-01T00:00:00Z")
+        self.assertEqual(row["attempt_id"], 2)
+
+    def test_private_provider_alias_does_not_leak_membership(self):
+        state = State(self.root / "alias.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(
+            "owner/private-one", A, visibility="private", observed_at=TS,
+            provider_id="stable-1",
+        )
+        state.record_observation(
+            "owner/private-two", A, visibility="private", observed_at=TS2,
+            provider_id="stable-1",
+        )
+        self.pub.sync(state)
+        self.pub.render()
+        rows = self.pub.db.execute(
+            "SELECT repo FROM catalog WHERE repo LIKE 'owner/private-%'"
+        ).fetchall()
+        self.assertEqual(rows, [])
+        for name in ("owner/private-one", "owner/private-two"):
+            self.assertFalse(
+                (self.out / f"repo/{'/'.join(identity(name))}.html").exists()
+            )
+            self.assertFalse(
+                (self.out / f"v1/repos/{'/'.join(identity(name))}/latest.json").exists()
+            )
+
+    def test_generation_change_between_syncs_clears_selection(self):
+        state = State(self.root / "gen.sqlite3", "legacy")
+        self.addCleanup(state.close)
+        state.record_observation(REPO, A, observed_at=TS)
+        self.pub.sync(state)
+        raw = json.dumps(raw_doc()).encode()
+        self.pub.observe(REPO, A)
+        path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
+        self.pub._add(REPO, A, raw, b"sig", path)
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (hashlib.sha256(raw).hexdigest(),)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        state.record_observation(REPO, B, observed_at=TS2)
+        state.record_observation(REPO, A, observed_at=TS2)
+        self.pub.sync(state)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+        # Private -> public between syncs also clears revoked selection.
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE catalog SET chosen=?,dirty=1,generation=generation+1 WHERE repo=?",
+                (rid, REPO),
+            )
+        self.pub.render()
+        state.set_visibility(REPO, "private", observed_at=TS2)
+        state.set_visibility(REPO, "public", observed_at=TS2)
+        self.pub.sync(state)
+        self.pub.render()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
+        )
+        self.assertEqual(view["status"], "pending")
+
     def test_first_private_observation_does_not_enter_public_catalog(self):
         state = State(self.root / "private.sqlite3")
         self.addCleanup(state.close)
@@ -987,7 +1093,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.pub.render()
         self.pub.sync(state)
         state.rename_repository(REPO, "newowner/newmodel")
-        state.set_visibility("newowner/newmodel", "private", observed_at=TS2)
+        self.pub.sync(state)
+        state.set_visibility(REPO, "private", observed_at=TS2)
         self.pub.sync(state)
         self.pub.render()
         old = self.pub.db.execute(
@@ -998,6 +1105,12 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.assertEqual(old["withdrawn_reason"], "renamed")
         self.assertIsNone(old["head"])
         self.assertIsNone(old["chosen"])
+        new_row = self.pub.db.execute(
+            "SELECT withdrawn FROM catalog WHERE repo=?",
+            ("newowner/newmodel",),
+        ).fetchone()
+        self.assertIsNotNone(new_row)
+        self.assertEqual(new_row["withdrawn"], 1)
 
     def test_index_does_not_fetch_all_shards_on_empty_query(self):
         self.add(REPO, A, raw_doc())

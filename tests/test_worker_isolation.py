@@ -146,6 +146,16 @@ class ToolStateTests(unittest.TestCase):
         malformed["meta"]["required_checks"] = "digest"
         with self.assertRaisesRegex(ScanError, "invalid metadata required checks"):
             validate(malformed, REPO, A, 0, "download")
+        null_required = consumer_report(0, tools={"agent": {"ok": True}})
+        null_required["meta"]["required_checks"] = None
+        with self.assertRaisesRegex(ScanError, "invalid metadata required checks"):
+            validate(null_required, REPO, A, 0, "download")
+        null_cov = coverage_summary(
+            {"complete": True, "required_checks": None, "tools": {"agent": {"ok": True}}},
+            {"outcome": "ALLOW", "missing_checks": []},
+        )
+        self.assertFalse(null_cov["public_allow_eligible"])
+        self.assertIn("required_checks_malformed", null_cov["required_missing"])
         coverage = coverage_summary(
             {"complete": True, "required_checks": "digest", "tools": {"agent": {"ok": True}}},
             {"outcome": "ALLOW", "missing_checks": []},

@@ -662,6 +662,26 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["withdrawals"][0]["repo"], REPO)
         self.assertEqual(manifest["withdrawals"][0]["sha"], A)
 
+    def test_revoked_previous_object_is_not_carried_forward(self):
+        entry = self.approve_entry()
+        self.publish([entry])
+        self.state.set_visibility(REPO, "private", observed_at="2026-12-17T11:00:00Z")
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        receipt = self.publish(
+            [entry2], expected_previous_digest=self.origin.pointer_digest()
+        )
+        pointer = json.loads(self.origin.pointer())
+        manifest = verify_manifest(
+            self.origin.get(pointer["manifest_path"]),
+            self.origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        self.assertEqual([o["repo"] for o in manifest["objects"]], [REPO2])
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

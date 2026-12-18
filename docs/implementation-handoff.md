@@ -142,10 +142,19 @@ branches before this handback:
   catalogs; expiry is evaluated at render/read time with one-time dirty
   marking; malformed required-check values fail closed; all weight summary
   fields reject paths/emails.
+- **Eighth Codex review findings:** publisher joins repositories through
+  aliases/provider identities so private aliases cannot leak; visibility
+  changes bump head generation and touch canonical change rows so renames and
+  A→B→A/private→public gaps invalidate catalog selections; same-digest
+  reapproval upserts path/bundle/expiry/attempt id (only when changed);
+  visibility-only observation fences work without a generation; null
+  required_checks are malformed; Windows and `file=/...` weight paths are
+  rejected; carried release objects are revalidated against current public
+  head/generation and approvals so revoked repositories are dropped.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **197 tests passed on Python 3.11 and
+- Local full suite after final edits: **202 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
