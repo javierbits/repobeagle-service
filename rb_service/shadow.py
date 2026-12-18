@@ -649,13 +649,39 @@ def compare_generations(
     if generated_manifest is not None:
         manifest_doc, manifest_digest, manifest_window = load_generated_manifest(generated_manifest)
         generated_attempts = {entry["report_digest"]: entry for entry in manifest_doc["attempts"]}
+    manifest_mismatches: list[tuple[dict[str, Any], str]] = []
     for report in candidate_reports:
-        if report.get("report_digest") in generated_attempts:
-            report["origin"] = "service"
-        elif report.get("origin") == "imported":
-            report["origin"] = "imported"
+        report["origin"] = "imported" if report.get("origin") == "imported" else "unknown"
+        candidate_digests: list[str] = []
+        if report.get("public_derivative"):
+            raw_digest = report.get("raw_digest")
+            if isinstance(raw_digest, str) and re.fullmatch(r"[0-9a-f]{64}", raw_digest):
+                candidate_digests = [raw_digest]
+            else:
+                manifest_mismatches.append((report, "public derivative missing raw report digest"))
         else:
-            report["origin"] = "unknown"
+            digest_value = report.get("report_digest")
+            if isinstance(digest_value, str):
+                candidate_digests = [digest_value]
+        entry = next(
+            (generated_attempts[d] for d in candidate_digests if d in generated_attempts),
+            None,
+        )
+        if entry is None:
+            continue
+        mismatch = None
+        if entry.get("repository") != report.get("repository"):
+            mismatch = "manifest repository mismatch"
+        elif entry.get("sha") != report.get("sha"):
+            mismatch = "manifest revision mismatch"
+        elif entry.get("action") != report.get("action"):
+            mismatch = "manifest action mismatch"
+        elif _epoch(entry.get("scanned_at")) != _epoch(report.get("scanned_at")):
+            mismatch = "manifest scan timestamp mismatch"
+        if mismatch:
+            manifest_mismatches.append((report, mismatch))
+        else:
+            report["origin"] = "service"
     baseline, baseline_dupes = _index(baseline_reports)
     candidate, candidate_dupes = _index(candidate_reports)
     resolutions = resolutions or {}
@@ -690,12 +716,83 @@ def compare_generations(
             }
         )
 
+    for report, mismatch in manifest_mismatches:
+        add(
+            "generated_manifest_mismatch",
+            (
+                report["provider"],
+                report["repository"],
+                report["sha"],
+                report.get("action") or "advisory",
+            ),
+            reason=mismatch,
+            path=report.get("path"),
+        )
     for side, errors in (
         ("baseline", baseline_errors),
         ("candidate", candidate_errors),
+        ("post_refresh", post_refresh_errors),
     ):
         for error in errors:
             add("invalid_report", None, side=side, **error)
+    post_refresh_index: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for report in post_refresh_reports:
+        post_refresh_index.setdefault(
+            (report["provider"], report["repository"], report["sha"]), []
+        ).append(report)
+    candidate_generated_by_sha: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for report in candidate.values():
+        if report.get("origin") == "service":
+            candidate_generated_by_sha.setdefault(
+                (report["provider"], report["repository"], report["sha"]), []
+            ).append(report)
+    for pkey, olds in sorted(post_refresh_index.items()):
+        old = sorted(olds, key=lambda item: item.get("scanned_at") or "")[-1]
+        old_key = (pkey[0], pkey[1], pkey[2], old.get("action") or "advisory")
+        news = candidate_generated_by_sha.get(pkey)
+        if not news:
+            add(
+                "post_refresh_unaccounted",
+                old_key,
+                post_refresh_path=old.get("path"),
+            )
+            continue
+        new = sorted(news, key=lambda item: item.get("scanned_at") or "")[-1]
+        new_key = (pkey[0], pkey[1], pkey[2], new.get("action") or "advisory")
+        if old.get("action") not in (None, "advisory") and new.get("action") != old.get("action"):
+            add(
+                "post_refresh_action_mismatch",
+                new_key,
+                post_refresh_action=old.get("action"),
+                candidate_action=new.get("action"),
+            )
+        if old.get("outcome") is not None and new.get("outcome") != old.get("outcome"):
+            add(
+                "post_refresh_outcome_mismatch",
+                new_key,
+                post_refresh_outcome=old.get("outcome"),
+                candidate_outcome=new.get("outcome"),
+            )
+        if old.get("risk") != new.get("risk"):
+            add(
+                "post_refresh_risk_mismatch",
+                new_key,
+                post_refresh_risk=old.get("risk"),
+                candidate_risk=new.get("risk"),
+            )
+        if (
+            old.get("tool_gaps") != new.get("tool_gaps")
+            or old.get("complete") != new.get("complete")
+            or old.get("missing_checks") != new.get("missing_checks")
+        ):
+            add(
+                "post_refresh_coverage_difference",
+                new_key,
+                post_refresh_gaps=old.get("tool_gaps"),
+                candidate_gaps=new.get("tool_gaps"),
+                post_refresh_complete=old.get("complete"),
+                candidate_complete=new.get("complete"),
+            )
 
     # Primary join is provider/repo/exact SHA/action.  Legacy advisory reports
     # may lack a requested consumer action; match them uniquely by exact SHA to
@@ -977,6 +1074,11 @@ def compare_generations(
             "candidate_reports": len(candidate_reports),
             "post_refresh_reports": len(post_refresh_reports),
             "post_refresh_parse_errors": len(post_refresh_errors),
+            "post_refresh_unique": len({_key(r) for r in post_refresh_reports}),
+            "generated_manifest_attempts": len(generated_attempts)
+            if manifest_doc is not None
+            else 0,
+            "generated_manifest_sha256": manifest_digest,
             "parse_errors": len(baseline_errors) + len(candidate_errors) + len(post_refresh_errors),
             "baseline_parse_errors": len(baseline_errors),
             "candidate_parse_errors": len(candidate_errors),
@@ -1007,6 +1109,7 @@ def compare_generations(
                 1 for r in candidate.values() if r.get("origin") == "imported"
             ),
             "candidate_unknown": sum(1 for r in candidate.values() if r.get("origin") == "unknown"),
+            "candidate_unique": len(candidate),
             "baseline_only": len(missing_in_candidate),
             "candidate_only": len(extra_in_candidate),
             "comparable_specs": compared_specs.get("comparable", 0),
@@ -1234,6 +1337,10 @@ def go_no_go(
     matched_unknown = summary.get("matched_unknown")
     matched_total = summary.get("matched")
     candidate_generated = summary.get("candidate_generated")
+    candidate_imported = summary.get("candidate_imported")
+    candidate_unknown = summary.get("candidate_unknown")
+    candidate_unique = summary.get("candidate_unique")
+    generated_manifest_attempts = summary.get("generated_manifest_attempts")
     post_refresh_reports = summary.get("post_refresh_reports")
     post_refresh_parse_errors = summary.get("post_refresh_parse_errors")
     generated_coverage = None
@@ -1259,6 +1366,10 @@ def go_no_go(
             matched_unknown,
             matched_total,
             candidate_generated,
+            candidate_imported,
+            candidate_unknown,
+            candidate_unique,
+            generated_manifest_attempts,
             post_refresh_reports,
             post_refresh_parse_errors,
         )
@@ -1294,7 +1405,13 @@ def go_no_go(
                 and sum(provider_counts.values()) == matched_total
                 and per_provider_consistent
                 and generated_in_refresh <= generated_matched
+                and generated_in_refresh <= post_refresh_reports
                 and generated_matched <= candidate_generated
+                and candidate_generated + candidate_imported + candidate_unknown == candidate_unique
+                and candidate_unique > 0
+                and candidate_unique <= summary.get("candidate_reports", 0)
+                and generated_manifest_attempts > 0
+                and generated_manifest_attempts >= generated_matched
                 and all(
                     generated_in_refresh_counts.get(provider, 0)
                     <= generated_counts.get(provider, 0)
@@ -1321,21 +1438,33 @@ def go_no_go(
         eval_now = _epoch(now) if now is not None else time.time()
         if eval_now is None:
             eval_now = time.time()
+        expiring_count = freshness.get("expiring_reports")
         earliest = freshness.get("earliest_expiry")
-        if earliest is None:
+        if (
+            not isinstance(expiring_count, int)
+            or isinstance(expiring_count, bool)
+            or expiring_count < 0
+        ):
+            freshness_detail = "invalid or missing expiring_reports"
+        elif expiring_count > 0:
+            if earliest is None:
+                freshness_detail = "earliest_expiry missing while expiring reports exist"
+            else:
+                expiry_epoch = _epoch(earliest)
+                if expiry_epoch is None:
+                    freshness_detail = "invalid earliest_expiry"
+                elif expiry_epoch <= eval_now:
+                    freshness_detail = f"earliest_expiry {earliest} has passed"
+                else:
+                    freshness_ok = True
+                    freshness_detail = (
+                        f"earliest_expiry={earliest} evaluated_at={freshness.get('evaluated_at')}"
+                    )
+        elif earliest is not None:
+            freshness_detail = "earliest_expiry present with zero expiring reports"
+        else:
             freshness_ok = True
             freshness_detail = "no expiring candidate evidence"
-        else:
-            expiry_epoch = _epoch(earliest)
-            if expiry_epoch is None:
-                freshness_detail = "invalid earliest_expiry"
-            elif expiry_epoch <= eval_now:
-                freshness_detail = f"earliest_expiry {earliest} has passed"
-            else:
-                freshness_ok = True
-                freshness_detail = (
-                    f"earliest_expiry={earliest} evaluated_at={freshness.get('evaluated_at')}"
-                )
     item(
         "freshness_at_evaluation",
         "Saved comparison evidence is still fresh when gates are evaluated",
@@ -1466,6 +1595,7 @@ def validate_evidence(
     errors: list[str] = []
     if not isinstance(report, dict) or not isinstance(evidence, dict):
         return ["report and evidence must be JSON objects"]
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
     has_template = "schema" in evidence or "gates" in evidence
     if require_template or has_template:
         if evidence.get("schema") != EVIDENCE_SCHEMA:
@@ -1502,6 +1632,23 @@ def validate_evidence(
     if not isinstance(report_manifest, dict) or not isinstance(report_manifest.get("sha256"), str):
         errors.append("report has no generated manifest binding")
     else:
+        attempts = report_manifest.get("attempts")
+        if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts <= 0:
+            errors.append("report generated manifest attempts is empty or invalid")
+        elif (
+            isinstance(summary.get("matched_generated"), int)
+            and attempts < summary["matched_generated"]
+        ):
+            errors.append("report generated manifest attempts is less than matched_generated")
+        if (
+            summary.get("generated_manifest_attempts") is not None
+            and summary.get("generated_manifest_attempts") != attempts
+        ):
+            errors.append("summary generated_manifest_attempts does not match report")
+        if summary.get("generated_manifest_sha256") is not None and summary.get(
+            "generated_manifest_sha256"
+        ) != report_manifest.get("sha256"):
+            errors.append("summary generated_manifest_sha256 does not match report")
         manifest_sha = evidence.get("generated_manifest_sha256")
         if not isinstance(manifest_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha):
             errors.append("evidence generated_manifest_sha256 is missing or invalid")
@@ -1529,14 +1676,54 @@ def validate_evidence(
             errors.append("post_refresh inventory is empty or invalid")
         if post_refresh.get("parse_errors") != 0:
             errors.append("post_refresh inventory has parse errors")
+        if (
+            summary.get("post_refresh_reports") is not None
+            and summary.get("post_refresh_reports") != reports_count
+        ):
+            errors.append("summary post_refresh_reports does not match report")
+        if summary.get("post_refresh_parse_errors") is not None and summary.get(
+            "post_refresh_parse_errors"
+        ) != post_refresh.get("parse_errors"):
+            errors.append("summary post_refresh_parse_errors does not match report")
+    candidate_info = report.get("candidate")
+    if isinstance(candidate_info, dict):
+        if (
+            candidate_info.get("reports") is not None
+            and summary.get("candidate_reports") is not None
+            and summary.get("candidate_reports") != candidate_info.get("reports")
+        ):
+            errors.append("summary candidate_reports does not match report")
+        if (
+            candidate_info.get("unique") is not None
+            and summary.get("candidate_unique") is not None
+            and summary.get("candidate_unique") != candidate_info.get("unique")
+        ):
+            errors.append("summary candidate_unique does not match report")
+    discrepancies_info = report.get("discrepancies")
+    if isinstance(discrepancies_info, list):
+        actual_open = sum(
+            1
+            for item in discrepancies_info
+            if isinstance(item, dict) and item.get("status") != "resolved"
+        )
+        if (
+            summary.get("open_discrepancies") is not None
+            and summary.get("open_discrepancies") != actual_open
+        ):
+            errors.append("summary open_discrepancies does not match discrepancies")
+        if summary.get("discrepancies") is not None and summary.get("discrepancies") != len(
+            discrepancies_info
+        ):
+            errors.append("summary discrepancies does not match discrepancies")
 
     commits = evidence.get("commits")
     if not isinstance(commits, dict):
         errors.append("missing commits binding")
     else:
         for field in ("service", "cli"):
-            if not isinstance(commits.get(field), str) or not commits[field].strip():
-                errors.append(f"missing commits.{field}")
+            value = commits.get(field)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{7,64}", value):
+                errors.append(f"missing or invalid commits.{field}")
 
     spec = evidence.get("spec")
     if not isinstance(spec, dict):
@@ -1641,13 +1828,18 @@ def validate_evidence(
                 for discrepancy in report_discrepancies:
                     if not isinstance(discrepancy, dict):
                         continue
-                    if (
-                        discrepancy.get("status") == "resolved"
-                        and discrepancy.get("id") not in resolution_map
-                    ):
-                        errors.append(
-                            f"resolved discrepancy missing resolution: {discrepancy.get('id')}"
-                        )
+                    if discrepancy.get("status") == "resolved":
+                        rid = discrepancy.get("id")
+                        if rid not in resolution_map:
+                            errors.append(f"resolved discrepancy missing resolution: {rid}")
+                        else:
+                            entry = resolution_map[rid]
+                            if entry.get("owner") != discrepancy.get("owner"):
+                                errors.append(f"resolution owner mismatch for discrepancy: {rid}")
+                            if entry.get("resolution") != discrepancy.get("resolution"):
+                                errors.append(
+                                    f"resolution explanation mismatch for discrepancy: {rid}"
+                                )
                 for rid in resolution_map:
                     if rid not in discrepancy_ids:
                         errors.append(f"resolution does not match a report discrepancy: {rid}")

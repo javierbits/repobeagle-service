@@ -144,9 +144,12 @@ digests for baseline, post-refresh and candidate generations, parses the actual
 post-refresh report inventory, records the earliest candidate expiry and
 evaluation time, and classifies candidate reports by the independent manifest:
 `origin=service` only for manifest-bound completed attempts, `origin=imported`
-for legacy `results/` history, otherwise `origin=unknown`. Generated matches are
-counted against the post-refresh repository/revision inventory so copied history
-or unrelated attempts cannot satisfy refresh coverage.
+ for legacy `results/` history, otherwise `origin=unknown`. Manifest entries
+ must match repository, revision, action and scan timestamp; public derivatives
+ are matched through their verified raw-report provenance digest. Generated
+ matches are reconciled against the actual post-refresh assessments, including
+ action, outcome, risk and coverage, so copied history, unrelated attempts or
+ conflicting refreshed assessments cannot satisfy refresh coverage.
 
 ## Production boundary
 

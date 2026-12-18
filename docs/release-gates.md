@@ -71,9 +71,11 @@ not been performed against production.
    curated sources and reconcile with the post-refresh inventory:
    `summary.matched_provider_counts_generated_in_refresh` must be positive for
    GitHub, Hugging Face and ModelScope, consistent with generated/imported/
-   unknown totals and candidate totals, with zero unknown provenance and no
-   post-refresh parse errors. Saved comparison freshness must still be valid at
-   gate evaluation time.
+   unknown totals, candidate unique counts and generated-manifest attempt
+   counts, with zero unknown provenance and no post-refresh parse errors.
+   Post-refresh action/outcome/risk/coverage conflicts and unaccounted
+   refreshed assessments are discrepancies. Saved comparison freshness must
+   still be valid at gate evaluation time.
 7. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
 8. Signed publication and atomic switch tested with failures at each step;
