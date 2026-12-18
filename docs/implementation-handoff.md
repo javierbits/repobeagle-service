@@ -189,7 +189,7 @@ branches before this handback:
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **218 tests passed on Python 3.11 and
+- Local full suite after final edits: **224 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

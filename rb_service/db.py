@@ -494,6 +494,11 @@ class State:
             )
             self.conn.commit()
 
+    def delete_meta(self, key: str) -> None:
+        with self._lock:
+            self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            self.conn.commit()
+
     # -- repositories / observations --------------------------------------
     def _ensure_repository_locked(
         self,
@@ -1267,21 +1272,37 @@ class State:
             ).fetchone()
             return dict(row) if row else None
 
-    def invalidate_assessments(self, repo: str, reason: str) -> int:
+    def invalidate_assessments(
+        self, repo: str, reason: str, *, sha: str | None = None
+    ) -> int:
         rid = self.resolve_repository_id(repo)
         if not rid:
             return 0
         now = utcnow()
         with self._lock, self.conn:
-            cur = self.conn.execute(
-                "UPDATE current_assessments SET state='withdrawn', reason=?, updated_at=? "
-                "WHERE repo_id=?",
-                (reason, now, rid),
-            )
+            if sha is None:
+                cur = self.conn.execute(
+                    "UPDATE current_assessments SET state='withdrawn', reason=?, "
+                    "updated_at=? WHERE repo_id=?",
+                    (reason, now, rid),
+                )
+            else:
+                cur = self.conn.execute(
+                    "UPDATE current_assessments SET state='withdrawn', reason=?, "
+                    "updated_at=? WHERE repo_id=? AND chosen_evidence_id IN ("
+                    "SELECT id FROM scans WHERE repo=? AND sha=?)",
+                    (reason, now, rid, repo, sha),
+                )
             self._outbox_locked(
-                f"withdrawal:{rid}:{reason}:{now}",
+                f"withdrawal:{rid}:{sha or '*'}:{reason}:{now}",
                 "withdrawal_published",
-                {"repo_id": rid, "repo": repo, "reason": reason, "observed_at": now},
+                {
+                    "repo_id": rid,
+                    "repo": repo,
+                    "sha": sha,
+                    "reason": reason,
+                    "observed_at": now,
+                },
                 now,
             )
             return int(cur.rowcount)

@@ -748,6 +748,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             "failed,/srv/key",
             "file:private.key",
             "path:secret.bin",
+            "GGUF,file:secret",
+            "[path:secret]",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {"format": value}
