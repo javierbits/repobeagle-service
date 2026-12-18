@@ -1293,18 +1293,6 @@ class State:
                     "SELECT id FROM scans WHERE repo=? AND sha=?)",
                     (reason, now, rid, repo, sha),
                 )
-            self._outbox_locked(
-                f"withdrawal:{rid}:{sha or '*'}:{reason}:{now}",
-                "withdrawal_published",
-                {
-                    "repo_id": rid,
-                    "repo": repo,
-                    "sha": sha,
-                    "reason": reason,
-                    "observed_at": now,
-                },
-                now,
-            )
             return int(cur.rowcount)
 
     def record_approval(

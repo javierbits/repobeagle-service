@@ -750,6 +750,8 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             "path:secret.bin",
             "GGUF,file:secret",
             "[path:secret]",
+            "GGUF,C:secret.bin",
+            "[C:private.key]",
         ):
             doc = raw_doc()
             doc["meta"]["weight"] = {"format": value}
