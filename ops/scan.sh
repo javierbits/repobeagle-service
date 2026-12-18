@@ -3,13 +3,18 @@ set -euo pipefail
 d=$1
 image=$(jq -er .image "$d/spec.json")
 net=rb-restricted-pilot
-name=rb-pilot-relay
+name="rb-pilot-relay-$$-${RANDOM}"
 [[ $(docker network inspect -f '{{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}' "$net") == 'true isolated' ]]
-id=$(docker run --pull=never --rm -d --name "$name" --network "$net" \
-    --env NVIDIA_VISIBLE_DEVICES=void --user 10001 --read-only --cap-drop=ALL \
-    --security-opt=no-new-privileges --pids-limit=64 --memory=256m --cpus=0.5 \
-    --log-driver=none --entrypoint python3 "$image" -I -c 'import time;time.sleep(240)')
-trap 'docker stop --time 2 "$id" >/dev/null || true' EXIT
+id=$(docker run --pull=never --rm -d --name "$name" --label repobeagle.pilot=relay \
+    --network "$net" --env NVIDIA_VISIBLE_DEVICES=void --user 10001 \
+    --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+    --pids-limit=64 --memory=256m --cpus=0.5 --log-driver=none \
+    --entrypoint python3 "$image" -I -c 'import time;time.sleep(240)')
+cleanup() {
+    docker stop --time 2 "$id" >/dev/null 2>&1 || true
+    docker rm -f "$name" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
 bind=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$net\").IPAddress}}" "$id")
 [[ -n "$bind" ]]
 docker network connect bridge "$id"

@@ -1919,10 +1919,28 @@ class State:
             row = self.conn.execute(sql, (repo, sha, self.spec)).fetchone()
             return dict(row) if row else None
 
+    def should_enqueue(
+        self, repo: str, sha: str, *, max_repair_attempts: int = 2
+    ) -> bool:
+        """Bounded repair policy: stop retrying deterministic partial coverage."""
+        if self.eligible_attempt(repo, sha) is not None:
+            return False
+        with self._lock:
+            partial = int(
+                self.conn.execute(
+                    "SELECT count(*) FROM scans WHERE repo=? AND sha=? AND spec=? "
+                    "AND (complete=0 OR tools_ok=0)",
+                    (repo, sha, self.spec),
+                ).fetchone()[0]
+            )
+        return partial < max(0, int(max_repair_attempts))
+
     def latest_scan(self, repo: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute(
-                "SELECT * FROM scans WHERE repo = ? ORDER BY scanned_at DESC, id DESC LIMIT 1",
+                "SELECT * FROM scans WHERE repo = ? "
+                "AND COALESCE(status,'completed') NOT IN ('lease_lost','rejected') "
+                "ORDER BY scanned_at DESC, id DESC LIMIT 1",
                 (repo,),
             ).fetchone()
             return dict(row) if row else None
@@ -1932,6 +1950,7 @@ class State:
             rows = self.conn.execute(
                 "SELECT s.* FROM scans s WHERE s.id = ("
                 "  SELECT s2.id FROM scans s2 WHERE s2.repo = s.repo "
+                "  AND COALESCE(s2.status,'completed') NOT IN ('lease_lost','rejected') "
                 "  ORDER BY s2.scanned_at DESC, s2.id DESC LIMIT 1"
                 ") ORDER BY s.repo"
             ).fetchall()

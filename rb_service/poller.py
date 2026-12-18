@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import sys
 from datetime import timedelta
 from typing import Any
@@ -11,7 +12,7 @@ from typing import Any
 from . import hub
 from .db import State, parse_ts, utcnow
 from .sources import identity, revision
-from .worker import repobeagle_command, run_scan
+from .worker import classify_failure, repobeagle_command, run_scan
 
 
 def poll_once(
@@ -72,7 +73,9 @@ def poll_once(
             if not newest or ts > parse_ts(newest):
                 newest = modified
             state.upsert_repo(repo, sha, modified)
-            if not state.has_scan(repo, sha) and state.enqueue(repo, sha):
+            if state.should_enqueue(repo, sha) and state.enqueue(
+                repo, sha, reason="discovery"
+            ):
                 queued += 1
         # The checkpoint follows durable writes. A crash can replay a page safely.
         if reached_old or not next_url:
@@ -143,6 +146,8 @@ def process_queue(
     if not rows:
         return {"scanned": 0, "failed": 0, "claimed": 0}
 
+    worker_id = os.environ.get("RB_SERVICE_WORKER") or f"pid-{os.getpid()}"
+
     def work(row: dict[str, Any]) -> dict[str, Any]:
         try:
             res = run_scan(
@@ -157,9 +162,15 @@ def process_queue(
             )
             return {"row": row, "result": res}
         except Exception as ex:  # noqa: BLE001 - isolate failure to a single queued job
-            return {"row": row, "error": type(ex).__name__}
+            retry_class, retryable = classify_failure(ex)
+            return {
+                "row": row,
+                "error": type(ex).__name__,
+                "retry_class": retry_class,
+                "retryable": retryable,
+            }
 
-    scanned = failed = 0
+    scanned = failed = lost_leases = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures = [pool.submit(work, row) for row in rows]
 
@@ -169,7 +180,15 @@ def process_queue(
                 done, _ = concurrent.futures.wait(
                     waiting, timeout=30, return_when=concurrent.futures.FIRST_COMPLETED
                 )
-                state.heartbeat([r["lease"] for r in waiting.values()])
+                state.heartbeat(
+                    [
+                        {
+                            "lease": r["lease"],
+                            "lease_generation": r.get("lease_generation"),
+                        }
+                        for r in waiting.values()
+                    ]
+                )
                 for future in done:
                     waiting.pop(future)
                     yield future
@@ -181,28 +200,80 @@ def process_queue(
             if "error" in item:
                 failed += 1
                 attempts = int(row.get("attempts") or 0) + 1
-                state.retry(row, max_attempts, item["error"])
+                limit = max_attempts if item.get("retryable", True) else 1
+                state.retry(
+                    row,
+                    limit,
+                    item["error"],
+                    retry_class=item.get("retry_class"),
+                )
                 log(
                     f"scan failed {repo}@{sha[:12]} (attempt {attempts}, "
-                    f"max {max_attempts}): {item['error']}"
+                    f"max {limit}, class {item.get('retry_class')}): {item['error']}"
                 )
                 continue
             res = item["result"]
-            state.record_scan(
-                repo=repo,
-                sha=sha,
-                scanned_at=res["scanned_at"] or utcnow(),
-                meta=res["meta"],
-                verdict=res["verdict"],
-                counts=res["counts"],
-                complete=res["complete"],
-                tools_ok=res["tools_ok"],
-                report_path=res["report_path"],
-                lease=row["lease"],
-            )
+            try:
+                state.record_scan(
+                    repo=repo,
+                    sha=sha,
+                    scanned_at=res["scanned_at"] or utcnow(),
+                    meta=res["meta"],
+                    verdict=res["verdict"],
+                    counts=res["counts"],
+                    complete=res["complete"],
+                    tools_ok=res["tools_ok"],
+                    report_path=res["report_path"],
+                    lease=row["lease"],
+                    lease_generation=row.get("lease_generation"),
+                    started_at=row.get("claimed_at"),
+                    ended_at=utcnow(),
+                    worker=worker_id,
+                    status="completed",
+                    exit_code=res.get("exit_code"),
+                    tool_inventory=res["meta"].get("tools") or {},
+                    missing_checks=res.get("missing_checks") or [],
+                    bytes=res.get("raw_bytes"),
+                    spec_json=json.dumps(spec, sort_keys=True) if spec else None,
+                    raw_digest=res["meta"].get("report_digest"),
+                    action=res["meta"].get("action"),
+                    outcome=res["meta"].get("outcome"),
+                )
+            except RuntimeError:
+                # Lost or superseded lease: keep an audit attempt but never
+                # move the current serving pointer.
+                lost_leases += 1
+                state.record_scan(
+                    repo=repo,
+                    sha=sha,
+                    scanned_at=res["scanned_at"] or utcnow(),
+                    meta=res["meta"],
+                    verdict=res["verdict"],
+                    counts=res["counts"],
+                    complete=False,
+                    tools_ok=False,
+                    report_path=res["report_path"],
+                    worker=worker_id,
+                    status="lease_lost",
+                    exit_code=res.get("exit_code"),
+                    tool_inventory=res["meta"].get("tools") or {},
+                    missing_checks=res.get("missing_checks") or [],
+                    bytes=res.get("raw_bytes"),
+                    spec_json=json.dumps(spec, sort_keys=True) if spec else None,
+                    raw_digest=res["meta"].get("report_digest"),
+                    action=res["meta"].get("action"),
+                    outcome=res["meta"].get("outcome"),
+                )
+                log(f"discarded result for {repo}@{sha[:12]}: lost or superseded lease")
+                continue
             scanned += 1
             log(
                 f"scanned {repo}@{sha[:12]}: {res['verdict']} "
                 f"(complete={res['complete']}, tools_ok={res['tools_ok']})"
             )
-    return {"scanned": scanned, "failed": failed, "claimed": len(rows)}
+    return {
+        "scanned": scanned,
+        "failed": failed,
+        "claimed": len(rows),
+        "lost_leases": lost_leases,
+    }
