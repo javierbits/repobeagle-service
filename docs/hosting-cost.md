@@ -52,7 +52,7 @@ enabling unattended expansion. Do not promise free hosting.
 | Small VPS origin | Static files behind nginx/CDN | Full control; simple local origin | Disk/backups/TLS/availability; still needs CDN for bursts |
 
 Keep the legacy public index until the replacement passes shadow validation and
-explicit approval. Never expose Faraday's operator UI, Docker socket or
+explicit approval. Never expose the service host's operator UI, Docker socket or
 privileged content publicly.
 
 ## VPS move runbook

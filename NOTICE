@@ -1,0 +1,20 @@
+RepoBeagle Service
+Copyright 2026 Javier (jvr0x)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository does not bundle third-party Python packages. Runtime
+interoperability is provided by external tools and services that remain under
+their own licenses and terms, including:
+
+- RepoBeagle CLI (Apache-2.0) — optional scanner invoked as a subprocess
+- Sigstore cosign (Apache-2.0) — signing and verification during release/staging
+- Docker Engine (Apache-2.0) — optional worker isolation during local scans
+- Python standard library — the service itself has no third-party runtime package
+- Public provider APIs and data (GitHub, Hugging Face, ModelScope, OSV, trust
+  metadata) — subject to their respective terms and availability
+
+See docs/open-source.md for the provenance review, separate hosted-access,
+third-party-data, report-reuse and trademark notes. Nothing in the Apache-2.0
+license grants rights to third-party data, provider marks or the RepoBeagle
+name/logo beyond the license's trademark clause.

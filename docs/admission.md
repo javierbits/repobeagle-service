@@ -142,7 +142,7 @@ before JSON parsing, supports secret rotation, bounds body size, accepts known
 event types only, deduplicates by delivery ID or payload digest, and writes a
 durable inbox row before returning success. Payload fields are hints only;
 supplied URLs, SHAs, hosts, signatures and commands are never trusted and
-nothing is enqueued. Faraday must not be exposed to receive webhooks.
+nothing is enqueued. The service host must not be exposed to receive webhooks.
 
 ## Rollback
 

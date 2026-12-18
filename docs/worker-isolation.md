@@ -22,7 +22,7 @@
   (`rb-pilot-relay-<pid>-<random>`) with a cleanup trap, so concurrent jobs
   cannot collide. The relay still cannot inspect TLS contents; full egress
   qualification remains required before raising concurrency.
-- Faraday's 32 GiB free-space floor and 2 GiB pilot data threshold are
+- The service host's 32 GiB free-space floor and 2 GiB pilot data threshold are
   unchanged.
 
 ## Leases and attempts
@@ -61,7 +61,7 @@
 
 ## Observed OSV and trust gaps (sanitized)
 
-Read-only inspection of the three Faraday pilot attempts (17 December 2026)
+Read-only inspection of the three pilot attempts on the service host (17 December 2026)
 shows all three had `complete=0`, `tools_ok=0`:
 
 | Target | Verdict/outcome | Missing/partial tools |

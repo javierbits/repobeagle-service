@@ -182,7 +182,7 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 
 ## Hosting, cost and portability
 
-See `docs/hosting-cost.md`. Continue compute on Faraday while resources permit;
+See `docs/hosting-cost.md`. Continue compute on the service host while resources permit;
 keep public verified static objects decoupled so a home outage cannot serve
 privileged content. A later VPS move freezes the old writer, restores into
 private staging, verifies a final delta, transfers the single-writer lease and
