@@ -3231,6 +3231,37 @@ class ReleaseTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stale_pointer")
 
+    def test_record_approval_rejects_fractional_bindings(self):
+        entry = self.approve_entry()
+        attempt = entry["attempt_id"]
+        bindings = self.state.attempt_bindings(attempt)
+        base = dict(
+            attempt_id=attempt,
+            repo=REPO,
+            sha=A,
+            raw_digest=bindings["raw_digest"],
+            disclosure_digest=entry["disclosure_digest"],
+            reviewer="reviewer",
+            policy_revision="policy-1",
+            decision="approved",
+            action=bindings["action"],
+            scope=bindings["scope"],
+            coverage=bindings["coverage"],
+            head_generation=1,
+            spec_hash=bindings["spec_hash"],
+            release_policy="release-1",
+        )
+        for field, value in (
+            ("attempt_id", attempt + 0.5),
+            ("head_generation", 1.5),
+        ):
+            kwargs = dict(base)
+            kwargs[field] = value
+            with self.assertRaises(ValueError):
+                self.state.record_approval(**kwargs)
+        with self.assertRaises(ValueError):
+            self.state.attempt_bindings(attempt + 0.5)
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

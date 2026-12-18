@@ -1124,9 +1124,15 @@ class State:
 
     def attempt_bindings(self, attempt_id: int) -> dict[str, Any]:
         """Derive immutable approval bindings from a stored attempt."""
+        if (
+            not isinstance(attempt_id, int)
+            or isinstance(attempt_id, bool)
+            or attempt_id <= 0
+        ):
+            raise ValueError("invalid attempt id")
         with self._lock:
             scan = self.conn.execute(
-                "SELECT * FROM scans WHERE id=?", (int(attempt_id),)
+                "SELECT * FROM scans WHERE id=?", (attempt_id,)
             ).fetchone()
             if scan is None:
                 raise ValueError("unknown attempt")
@@ -1370,6 +1376,18 @@ class State:
         ):
             if value in (None, ""):
                 raise ValueError(f"{field} binding is required")
+        if (
+            not isinstance(attempt_id, int)
+            or isinstance(attempt_id, bool)
+            or attempt_id <= 0
+        ):
+            raise ValueError("invalid attempt id")
+        if (
+            not isinstance(head_generation, int)
+            or isinstance(head_generation, bool)
+            or head_generation < 0
+        ):
+            raise ValueError("invalid head generation binding")
         now = utcnow()
         with self._lock:
             self.conn.execute("BEGIN IMMEDIATE")
@@ -1395,14 +1413,14 @@ class State:
                 if rep["visibility"] != "public":
                     raise ValueError("repository is not public")
                 current_generation = int(rep["head_generation"] or 0)
-                if int(head_generation) != current_generation:
+                if head_generation != current_generation:
                     raise ValueError("head generation mismatch")
                 latest_attempt = self.conn.execute(
                     "SELECT max(id) FROM scans WHERE repo=? AND sha=? "
                     "AND action=? AND status='completed'",
                     (repo, sha, bindings["action"]),
                 ).fetchone()[0]
-                if latest_attempt != int(attempt_id):
+                if latest_attempt != attempt_id:
                     raise ValueError(
                         "attempt is superseded by a newer completed attempt"
                     )
@@ -1412,7 +1430,7 @@ class State:
                     "reviewer,policy_revision,decision,reviewed_at,reason) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
-                        int(attempt_id),
+                        attempt_id,
                         rep["id"],
                         sha,
                         bindings["action"],
