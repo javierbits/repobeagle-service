@@ -495,6 +495,7 @@ def _carried_object_valid(
         sha,
         obj.get("report_digest") or "",
         obj.get("disclosure_digest"),
+        attempt_id=obj.get("attempt_id"),
         action=action,
         spec_hash=obj.get("spec_hash"),
         release_policy=obj.get("release_policy"),
@@ -1183,6 +1184,7 @@ def publish_release(
         for obj in previous_doc.get("objects", []):
             if (
                 not isinstance(obj, dict)
+                or not _object_origin_valid(origin, verifier, obj)
                 or not _carried_object_valid(
                     state,
                     obj,
@@ -1191,7 +1193,6 @@ def publish_release(
                     previous_manifest_digest=parent_digest,
                     withdrawal_cache=withdrawal_cache,
                 )
-                or not _object_origin_valid(origin, verifier, obj)
             ):
                 if (
                     isinstance(obj, dict)
@@ -1399,15 +1400,16 @@ def publish_release(
                 or current["latest_observed_sha"] != entry["sha"]
             ):
                 raise ReleaseError("head_changed_before_pointer")
+            if not _object_origin_valid(origin, verifier, record):
+                raise ReleaseError("destination_object_mismatch")
             _approval_matches(
                 state, entry, record["report_digest"], record["disclosure_digest"]
             )
-            if not _object_origin_valid(origin, verifier, record):
-                raise ReleaseError("destination_object_mismatch")
         final_objects = [
             obj
             for obj in object_list
-            if _carried_object_valid(
+            if _object_origin_valid(origin, verifier, obj)
+            and _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
@@ -1415,7 +1417,6 @@ def publish_release(
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
             )
-            and _object_origin_valid(origin, verifier, obj)
         ]
         new_removed = set(removed_repos) | _private_repo_keys(state)
         new_refs = set(removed_refs)
@@ -1433,7 +1434,8 @@ def publish_release(
         post_objects = [
             obj
             for obj in object_list
-            if _carried_object_valid(
+            if _object_origin_valid(origin, verifier, obj)
+            and _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
@@ -1441,7 +1443,6 @@ def publish_release(
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
             )
-            and _object_origin_valid(origin, verifier, obj)
         ]
         for obj in object_list:
             if obj not in post_objects and isinstance(obj.get("repo"), str):
@@ -1468,11 +1469,11 @@ def publish_release(
                 or current["latest_observed_sha"] != entry["sha"]
             ):
                 raise ReleaseError("head_changed_before_pointer")
+            if not _object_origin_valid(origin, verifier, record):
+                raise ReleaseError("destination_object_mismatch")
             _approval_matches(
                 state, entry, record["report_digest"], record["disclosure_digest"]
             )
-            if not _object_origin_valid(origin, verifier, record):
-                raise ReleaseError("destination_object_mismatch")
         if final_objects == manifest_objects and final_shards == manifest_shards:
             break
         object_list = final_objects
@@ -1666,14 +1667,14 @@ def publish_withdrawal(
             continue
         if obj.get("repo") == repo and obj.get("sha") == sha:
             continue
-        if not _carried_object_valid(
+        if not _object_origin_valid(origin, verifier, obj) or not _carried_object_valid(
             state,
             obj,
             origin=origin,
             previous_doc=previous_doc,
             previous_manifest_digest=parent_digest,
             withdrawal_cache=withdrawal_cache,
-        ) or not _object_origin_valid(origin, verifier, obj):
+        ):
             if isinstance(obj.get("repo"), str):
                 if isinstance(obj.get("sha"), str):
                     removed_refs.add((obj["repo"], obj["sha"]))
@@ -1729,7 +1730,8 @@ def publish_withdrawal(
         final_objects = [
             obj
             for obj in objects
-            if _carried_object_valid(
+            if _object_origin_valid(origin, verifier, obj)
+            and _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
@@ -1737,7 +1739,6 @@ def publish_withdrawal(
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
             )
-            and _object_origin_valid(origin, verifier, obj)
         ]
         new_removed = set(removed_repos) | _private_repo_keys(state)
         new_refs = set(removed_refs)
@@ -1755,7 +1756,8 @@ def publish_withdrawal(
         post_objects = [
             obj
             for obj in objects
-            if _carried_object_valid(
+            if _object_origin_valid(origin, verifier, obj)
+            and _carried_object_valid(
                 state,
                 obj,
                 origin=origin,
@@ -1763,7 +1765,6 @@ def publish_withdrawal(
                 previous_manifest_digest=parent_digest,
                 withdrawal_cache=withdrawal_cache,
             )
-            and _object_origin_valid(origin, verifier, obj)
         ]
         for obj in objects:
             if obj not in post_objects and isinstance(obj.get("repo"), str):
@@ -1858,6 +1859,7 @@ def publish_withdrawal(
         cas_ok = origin.atomic_pointer(pointer_raw, expected_previous_digest)
     except Exception:
         current_pointer_digest = None
+        pointer_read = False
         for _read_attempt in range(3):
             try:
                 current_pointer_raw = origin.pointer()
@@ -1866,9 +1868,26 @@ def publish_withdrawal(
                     if current_pointer_raw is not None
                     else None
                 )
+                pointer_read = True
                 break
             except Exception:
                 current_pointer_digest = None
+        if not pointer_read:
+            current_pointer_raw = None
+            try:
+                current_pointer_raw = origin.get("manifest.json")
+            except Exception:
+                root = getattr(origin, "root", None)
+                if root is not None:
+                    try:
+                        current_pointer_raw = (Path(root) / "manifest.json").read_bytes()
+                    except OSError:
+                        current_pointer_raw = None
+            current_pointer_digest = (
+                sha256_hex(current_pointer_raw)
+                if current_pointer_raw is not None
+                else None
+            )
         if current_pointer_digest == our_pointer_digest:
             cas_ok = True
         else:

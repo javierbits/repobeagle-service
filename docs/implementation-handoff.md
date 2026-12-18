@@ -244,10 +244,15 @@ branches before this handback:
   revalidated after late shard reads so superseding approvals reject
   publication; release-trust documentation reflects exact attempt identity and
   fail-closed recovery requirements.
+- **Twenty-third Codex review findings:** carried objects validate their
+  `attempt_id`; post-CAS pointer detection falls back to `origin.get` and the
+  local pointer file before marker restoration; object origin verification runs
+  before final approval validation so late origin reads cannot supersede an
+  approval after the last check.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **258 tests passed on Python 3.11 and
+- Local full suite after final edits: **260 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
