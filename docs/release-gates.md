@@ -1,8 +1,9 @@
 # Production rehearsal and release gates (PR I)
 
-**No production change was made.** The existing weekly CLI workflow remains the
-public publisher. Do not change DNS, visibility, signing identity, budget or
-cut over without explicit owner approval.
+**No production cutover was made.** The existing weekly CLI workflow remains the
+public publisher. Do not change production DNS/TLS, signing identity, budget or
+cut over without explicit owner approval; repository visibility/Apache-2.0
+licensing was approved separately under #11.
 
 ## Shadow comparison
 
@@ -169,11 +170,14 @@ All listed drills are automated offline tests (no production credentials):
 
 ## Remaining decisions requiring owner approval
 
-- Merge the stacked PRs (#28–#36) or choose integration order.
+- Stacked PRs #16/#18/#28–#36 and follow-up docs merges are merged on main; no
+  production cutover yet.
 - Production signing identity and rotation/dual-read plan (separate from CLI #206).
 - Shadow run window against a real legacy refresh; cutover window.
 - Hosting provider, CDN/cache policy, domain/TLS confirmation and budget.
 - Retention, legal hold, RPO/RTO, encryption and off-host backup destination.
 - Live alert channel and incident contact.
 - Expanding admission beyond dry-run/canary cohorts.
-- Repository visibility/licensing/open-source release (#11).
+- Hosted-access terms and production launch approval remain separate from the
+  Apache-2.0 software license; open-source provenance review is in
+  `docs/open-source.md`.

@@ -1,4 +1,4 @@
-"""Validated webhook intake.  Hints only; never exposed on Faraday.
+"""Validated webhook intake.  Hints only; never exposed on the service host.
 
 Signature is verified on the raw bytes before parsing.  Accepted events are
 stored in a bounded durable inbox; they never enqueue work or trust supplied

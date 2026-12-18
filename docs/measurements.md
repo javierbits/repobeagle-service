@@ -1,11 +1,11 @@
 # Measured results (17–18 December 2026)
 
-All numbers are measured on the local workstation or on Faraday read-only
+All numbers are measured on the local workstation or on the service host read-only
 where noted. They describe the tested fixtures/samples only, not promises.
 
 ## Observation sizing report (PR A)
 
-Run against a read-only copy of the Faraday observer DB at
+Run against a read-only copy of the service-host observer DB at
 2026-12-17T23:27:14Z (`python3 -m rb_service.observation_report`):
 
 - Collection: started 2026-12-17T17:35:02Z, planned end
@@ -85,4 +85,4 @@ made.
 - Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
   3.12 locally (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
-- Use `gh pr checks NUMBER` for current results on each stacked PR.
+- Use `gh pr checks NUMBER` or `gh run list --branch main` for current CI results.

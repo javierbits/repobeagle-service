@@ -1,15 +1,17 @@
 # RepoBeagle Service implementation handoff
 
-Prepared 18 December 2026 UTC for an independent reviewer. Private copy.
-No production change, merge, DNS/TLS change, visibility/license change, paid
-infrastructure or live notification channel was performed. Faraday remains on
-the baseline deployment.
+Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
+Status update: stacked PRs and follow-up docs merges are on main; the repository
+is public under Apache-2.0. No production cutover, DNS/TLS change, paid
+infrastructure or live notification channel was performed; the service host
+remains on the baseline deployment. See `docs/progress-checklist.md` and
+`docs/open-source.md` for current state.
 
 ## 1. What was implemented (mapped to the specification)
 
 | Handoff | Deliverable | PR / issue | Status |
 | --- | --- | --- | --- |
-| §2 | Live baseline verification, PR stack/issue inspection, read-only Faraday preflight | #1/#17 | Done read-only |
+| §2 | Live baseline verification, PR stack/issue inspection, read-only service-host preflight | #1/#17 | Done read-only |
 | §4 | Deterministic read-only observation sizing report (JSON/Markdown) | PR #28 / #19 | Done |
 | §5 | Provider adapters, immutable manifests, sorted-merge comparison, bounded metadata-only dry run | PR #29 / #20 | Done |
 | §6 | Numbered migrations (v0/v1→v4), durable identities, revisions, head events, outbox, approvals, spec v1/v2 | PR #30 / #21 | Done |
@@ -341,7 +343,7 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 See `docs/measurements.md`. Summary:
 
-- Observation report on Faraday copy: 37 passes, 6,296 rows, 2,018 first
+- Observation report on a service-host copy: 37 passes, 6,296 rows, 2,018 first
   sightings, 2,210 observed SHA transitions, 841 created in window, 0 failures/
   gaps, staleness 391 s; ~1.4 s runtime.
 - Live metadata-only manifest dry run: 4 public repos, 160,960 bytes fetched,
@@ -365,7 +367,7 @@ See `docs/measurements.md`. Summary:
 
 ## 5. What is actually deployed and running
 
-- **Faraday:** unchanged. At 2026-12-17 23:19 UTC read-only checks showed
+- **Service host:** unchanged. At 2026-12-17 23:19 UTC read-only checks showed
   active `repobeagle-local.service`, `repobeagle-pilot.timer`,
   `repobeagle-observe.timer`, `/healthz` HTTP 200 (`ok: true`, 3 scans, 3
   partial, 0 queued, 803 MB storage, 174 GB free), snapshot
@@ -374,12 +376,12 @@ See `docs/measurements.md`. Summary:
   (23:27 UTC) it had 37 passes, 6,296 rows, 2,018 first sightings, 2,210 SHA
   transitions, 0 failures, source staleness 391 s, planned end
   2026-12-24T17:35:02Z.
-- The only Faraday write was a temporary `/tmp/rbobs` module copy used to run
-  the read-only observation report, removed immediately after. No app, unit,
-  DB, spec, timer or observer file was changed.
-- **Local/GitHub:** nine stacked branches pushed and nine PRs open; see §3 for
-  the subsequent CI diagnosis. Nothing merged; no
-  deployment performed.
+- The only service-host write was a temporary module copy used to run the
+  read-only observation report, removed immediately after. No app, unit, DB,
+  spec, timer or observer file was changed.
+- **Local/GitHub (snapshot):** nine stacked branches were pushed and nine PRs
+  were open; see §3 for the subsequent CI diagnosis. They were later merged
+  into main after review. No production deployment was performed.
 
 ## 6. Remaining limitations and security risks
 
@@ -436,7 +438,7 @@ See `docs/measurements.md`. Summary:
 1. Review PRs #28–#36 and the hardening commits; run the offline suite in a
    disposable checkout with cosign 3.1.3 on Python 3.11/3.12; merge only after
    review.
-2. Rehearse migration on a **copy** of the Faraday state DB using
+2. Rehearse migration on a **copy** of the service-host state DB using
    `python3 -m rb_service.migrate COPY --apply`; verify counts, backup and
    rollback before any deployment.
 3. Approve signing identity; release CLI dual-read verifier support; run

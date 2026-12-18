@@ -111,4 +111,10 @@ The RepoBeagle badge shows a **snapshot** of [`8fa94f7`](https://github.com/javi
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Hosted service access, third-party scan data, and report reuse may be subject to separate terms.
+Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE) and [`docs/open-source.md`](docs/open-source.md) for provenance, third-party notices, and separate hosted-access, data, report-reuse, and trademark notes.
+
+## Contributing and security
+
+- [Contributing guide](CONTRIBUTING.md): local setup, tests, formatting hook, and PR rules
+- [Security policy](SECURITY.md): private vulnerability reporting and trust boundaries
+- [Open-source release review](docs/open-source.md): provenance, notices, and separate terms
