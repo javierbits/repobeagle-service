@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -88,7 +89,17 @@ def _verify_git_commit(root: Path, files: list[Path], commit: str) -> None:
     if missing:
         raise ValueError("tracked release file missing from checkout: " + missing[0])
     dirty = subprocess.run(
-        ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=all", "--", "rb_service", "ops"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--",
+            "rb_service",
+            "ops",
+        ],
         check=False,
         capture_output=True,
         text=True,
@@ -135,8 +146,7 @@ def stage_release(
         "schema": RELEASE_SCHEMA,
         "schema_version": RELEASE_SCHEMA_VERSION,
         "commit": commit,
-        "created_at": created_at
-        or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "created_at": created_at or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "files": dict(sorted(manifest_files.items())),
     }
     data = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -148,6 +158,8 @@ def stage_release(
 
 def verify_release(release_dir: str | Path) -> dict[str, Any]:
     release_dir = Path(release_dir)
+    if release_dir.is_symlink():
+        raise ValueError("release directory must not be a symlink")
     manifest_path = release_dir / RELEASE_MANIFEST
     if not manifest_path.is_file():
         raise ValueError("partial or incomplete release: missing manifest")
@@ -183,9 +195,7 @@ def verify_release(release_dir: str | Path) -> dict[str, Any]:
         path = release_dir / rel
         if not isinstance(meta, dict):
             raise ValueError("invalid release file entry")
-        if path.stat().st_size != meta.get("size") or _digest(path) != meta.get(
-            "sha256"
-        ):
+        if path.stat().st_size != meta.get("size") or _digest(path) != meta.get("sha256"):
             raise ValueError("release file hash mismatch: " + rel)
     return manifest
 
@@ -215,10 +225,16 @@ def _release_path(releases_root: Path, release_id: str) -> Path:
 def switch_release(
     data_dir: str | Path, release_id: str, *, allow_legacy: bool = False
 ) -> dict[str, Any]:
-    data_dir = Path(data_dir)
+    data_dir = Path(data_dir).resolve()
     releases_root = data_dir / "releases"
+    if releases_root.is_symlink():
+        raise ValueError("releases root must not be a symlink")
     target = _release_path(releases_root, release_id)
+    if target.is_symlink():
+        raise ValueError("release directory must not be a symlink")
     manifest = verify_release(target)
+    if target.resolve().parent != releases_root.resolve() or target.resolve().name != release_id:
+        raise ValueError("release directory escapes releases root")
     current = data_dir / "current"
     legacy = data_dir / "app"
     if current.exists() or current.is_symlink():
@@ -236,6 +252,229 @@ def switch_release(
 
 def rollback_release(data_dir: str | Path, release_id: str) -> dict[str, Any]:
     return switch_release(data_dir, release_id, allow_legacy=True)
+
+
+def _write_atomic_private(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(handle.name, 0o600)
+    os.replace(handle.name, path)
+
+
+def render_units(source_ops: str | Path, data_dir: str | Path) -> dict[str, str]:
+    source_ops = Path(source_ops).resolve()
+    data_dir = Path(data_dir).resolve()
+    if "\n" in str(data_dir) or "\r" in str(data_dir):
+        raise ValueError("invalid data directory path")
+    default = Path.home() / ".local/share/repobeagle-service"
+    replacement = (
+        "%h/.local/share/repobeagle-service"
+        if data_dir == default
+        else str(data_dir).replace("%", "%%")
+    )
+    rendered: dict[str, str] = {}
+    for pattern in ("repobeagle-*.service", "repobeagle-*.timer"):
+        for source in sorted(source_ops.glob(pattern)):
+            if source.is_symlink() or not source.is_file():
+                raise ValueError("invalid unit source: " + source.name)
+            text = source.read_text(encoding="utf-8")
+            rendered[source.name] = text.replace("%h/.local/share/repobeagle-service", replacement)
+    if not rendered:
+        raise ValueError("release contains no service units")
+    return rendered
+
+
+def install_units(
+    source_ops: str | Path,
+    units_dir: str | Path,
+    data_dir: str | Path,
+    *,
+    backup_file: str | Path | None = None,
+) -> list[str]:
+    """Transactionally install rendered unit files, preserving the old set."""
+    rendered = render_units(source_ops, data_dir)
+    units_dir = Path(units_dir)
+    units_dir.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, bytes] = {}
+    for pattern in ("repobeagle-*.service", "repobeagle-*.timer"):
+        for path in sorted(units_dir.glob(pattern)):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("invalid existing unit file: " + path.name)
+            existing[path.name] = path.read_bytes()
+    if backup_file is not None:
+        backup_doc = {
+            "schema": "service-units-backup",
+            "schema_version": 1,
+            "files": {
+                name: base64.b64encode(data).decode("ascii")
+                for name, data in sorted(existing.items())
+            },
+        }
+        _write_atomic_private(
+            Path(backup_file),
+            json.dumps(backup_doc, sort_keys=True, separators=(",", ":")).encode(),
+        )
+    temps: dict[str, Path] = {}
+    try:
+        for name, text in rendered.items():
+            temp = units_dir / f".{name}.tmp-{os.getpid()}"
+            temp.write_text(text, encoding="utf-8")
+            os.chmod(temp, 0o600)
+            temps[name] = temp
+        for name, temp in temps.items():
+            os.replace(temp, units_dir / name)
+        for name in sorted(set(existing) - set(rendered)):
+            path = units_dir / name
+            if path.exists():
+                path.unlink()
+    except Exception:
+        for name in set(rendered) - set(existing):
+            path = units_dir / name
+            if path.exists():
+                path.unlink()
+        for name, data in existing.items():
+            _write_atomic_private(units_dir / name, data)
+        raise
+    finally:
+        for temp in temps.values():
+            if temp.exists():
+                temp.unlink()
+    return sorted(rendered)
+
+
+def restore_units(backup_file: str | Path, units_dir: str | Path) -> list[str]:
+    """Restore a previously saved unit set transactionally."""
+    backup_file = Path(backup_file)
+    units_dir = Path(units_dir)
+    if not backup_file.is_file():
+        raise ValueError("missing units backup")
+    try:
+        doc = json.loads(backup_file.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("invalid units backup") from exc
+    files = doc.get("files") if isinstance(doc, dict) else None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != "service-units-backup"
+        or doc.get("schema_version") != 1
+        or not isinstance(files, dict)
+    ):
+        raise ValueError("invalid units backup")
+    restored: dict[str, bytes] = {}
+    for name, encoded in files.items():
+        if not isinstance(name, str) or not re.fullmatch(
+            r"repobeagle-[A-Za-z0-9._-]+\.(?:service|timer)", name
+        ):
+            raise ValueError("unsafe unit name in backup")
+        if not isinstance(encoded, str):
+            raise ValueError("invalid unit backup payload")
+        try:
+            restored[name] = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise ValueError("invalid unit backup payload") from exc
+    units_dir.mkdir(parents=True, exist_ok=True)
+    existing: dict[str, bytes] = {}
+    for pattern in ("repobeagle-*.service", "repobeagle-*.timer"):
+        for path in units_dir.glob(pattern):
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("invalid existing unit file: " + path.name)
+            existing[path.name] = path.read_bytes()
+    temps: dict[str, Path] = {}
+    try:
+        for name, data in restored.items():
+            temp = units_dir / f".{name}.restore-tmp-{os.getpid()}"
+            temp.write_bytes(data)
+            os.chmod(temp, 0o600)
+            temps[name] = temp
+        for name, temp in temps.items():
+            os.replace(temp, units_dir / name)
+        for name in sorted(set(existing) - set(restored)):
+            path = units_dir / name
+            if path.exists():
+                path.unlink()
+    except Exception:
+        for name in set(restored) - set(existing):
+            path = units_dir / name
+            if path.exists():
+                path.unlink()
+        for name, data in existing.items():
+            _write_atomic_private(units_dir / name, data)
+        raise
+    finally:
+        for temp in temps.values():
+            if temp.exists():
+                temp.unlink()
+    return sorted(restored)
+
+
+def _record_path(data_dir: str | Path, release_id: str) -> Path:
+    return Path(data_dir) / "upgrades" / (release_id + ".json")
+
+
+def record_upgrade(data_dir: str | Path, release_id: str, record: dict[str, Any]) -> Path:
+    """Write a private deployment record for coordinated rollback/recovery."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release_id):
+        raise ValueError("invalid release id")
+    path = _record_path(data_dir, release_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    data = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(handle.name, 0o600)
+    os.replace(handle.name, path)
+    return path
+
+
+def read_upgrade_record(data_dir: str | Path, release_id: str) -> dict[str, Any]:
+    path = _record_path(data_dir, release_id)
+    if not path.is_file():
+        raise ValueError("missing upgrade record for release: " + release_id)
+    try:
+        doc = json.loads(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise ValueError("invalid upgrade record") from exc
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != "service-upgrade"
+        or doc.get("schema_version") != 1
+        or doc.get("release_id") != release_id
+    ):
+        raise ValueError("invalid upgrade record")
+    return doc
+
+
+def current_release_id(data_dir: str | Path) -> str | None:
+    data_path = Path(data_dir).resolve()
+    current = data_path / "current"
+    if not current.is_symlink():
+        return None
+    target = os.readlink(current)
+    parts = PurePosixPath(target).parts
+    if (
+        target.startswith("/")
+        or len(parts) != 2
+        or parts[0] != "releases"
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", parts[1])
+    ):
+        raise ValueError("current is not a managed release symlink")
+    releases_root = data_path / "releases"
+    if releases_root.is_symlink():
+        raise ValueError("releases root must not be a symlink")
+    release_dir = releases_root / parts[1]
+    if (
+        release_dir.is_symlink()
+        or not release_dir.is_dir()
+        or release_dir.resolve().parent != releases_root.resolve()
+        or release_dir.resolve().name != parts[1]
+    ):
+        raise ValueError("current release target is not managed")
+    return parts[1]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -256,6 +495,22 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("rollback")
     sp.add_argument("data_dir", type=Path)
     sp.add_argument("release_id")
+    sp = sub.add_parser("install-units")
+    sp.add_argument("source_ops", type=Path)
+    sp.add_argument("units_dir", type=Path)
+    sp.add_argument("data_dir", type=Path)
+    sp.add_argument("--backup-file", type=Path)
+    sp = sub.add_parser("restore-units")
+    sp.add_argument("backup_file", type=Path)
+    sp.add_argument("units_dir", type=Path)
+    sp = sub.add_parser("render-units")
+    sp.add_argument("source_ops", type=Path)
+    sp.add_argument("data_dir", type=Path)
+    sp = sub.add_parser("current-release")
+    sp.add_argument("data_dir", type=Path)
+    sp = sub.add_parser("read-upgrade-record")
+    sp.add_argument("data_dir", type=Path)
+    sp.add_argument("release_id")
     args = parser.parse_args(argv)
     if args.cmd == "stage":
         out = stage_release(args.root, args.dest, commit=args.commit)
@@ -266,8 +521,25 @@ def main(argv: list[str] | None = None) -> int:
         out = {"ok": True}
     elif args.cmd == "switch":
         out = switch_release(args.data_dir, args.release_id)
-    else:
+    elif args.cmd == "rollback":
         out = rollback_release(args.data_dir, args.release_id)
+    elif args.cmd == "install-units":
+        out = {
+            "installed": install_units(
+                args.source_ops,
+                args.units_dir,
+                args.data_dir,
+                backup_file=args.backup_file,
+            )
+        }
+    elif args.cmd == "restore-units":
+        out = {"restored": restore_units(args.backup_file, args.units_dir)}
+    elif args.cmd == "render-units":
+        out = {"units": sorted(render_units(args.source_ops, args.data_dir))}
+    elif args.cmd == "current-release":
+        out = {"release_id": current_release_id(args.data_dir)}
+    else:
+        out = read_upgrade_record(args.data_dir, args.release_id)
     print(json.dumps(out, sort_keys=True, indent=2))
     return 0
 

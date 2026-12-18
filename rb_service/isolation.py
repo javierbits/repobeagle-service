@@ -9,11 +9,15 @@ import signal
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 from .sources import revision, target
 
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 GRACE_SECONDS = 5.0
+RELAY_PORT = 3128
+ACTIONS = ("load", "open", "execute", "download", "install", "extract")
 
 
 def _kill_process_group(pid: int) -> None:
@@ -109,7 +113,7 @@ def _kill_container(name: str) -> None:
     )
 
 
-def isolated(repo, sha, spec, timeout):
+def _validate_spec(spec: dict) -> tuple[str, str, str, str, int]:
     image = spec["image"]
     network = spec["network"]
     if not re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", image):
@@ -119,10 +123,62 @@ def isolated(repo, sha, spec, timeout):
     if spec["profile"] not in ("strict", "balanced", "relaxed"):
         raise ValueError("invalid profile")
     proxy = spec.get("proxy")
-    if not isinstance(proxy, str) or not re.fullmatch(
-        r"http://[a-z0-9][a-z0-9.-]*:[0-9]{1,5}", proxy
-    ):
+    match = (
+        re.fullmatch(r"http://([a-z0-9][a-z0-9.-]*):([0-9]{1,5})", proxy)
+        if isinstance(proxy, str)
+        else None
+    )
+    if not match:
         raise ValueError("spec requires an internal egress proxy without credentials")
+    port = int(match.group(2))
+    if port != RELAY_PORT:
+        raise ValueError(f"spec proxy must use supported relay port {RELAY_PORT}")
+    return image, network, str(spec["profile"]), match.group(1), port
+
+
+def validate_spec(spec: dict) -> dict:
+    """Validate a complete isolated worker specification before claiming work."""
+    if not isinstance(spec, dict):
+        raise ValueError("worker specification must be an object")
+    for field in (
+        "image",
+        "network",
+        "profile",
+        "proxy",
+        "platform",
+        "ruleset",
+        "policy",
+        "selection",
+    ):
+        if not isinstance(spec.get(field), str) or not spec[field].strip():
+            raise ValueError(f"worker specification missing {field}")
+    _image, _network, _profile, _host, _port = _validate_spec(spec)
+    args = spec.get("args")
+    if (
+        not isinstance(args, list)
+        or len(args) != 3
+        or args[:2] != ["--consumer", "--action"]
+        or args[2] not in ACTIONS
+    ):
+        raise ValueError("expected an explicit consumer action")
+    if "action" in spec and spec.get("action") != args[2]:
+        raise ValueError("spec action must match consumer action")
+    from . import specs
+
+    if "schema_version" in spec:
+        version = spec.get("schema_version")
+        if isinstance(version, bool) or not isinstance(version, int) or version != 2:
+            raise ValueError("unsupported worker specification schema_version")
+        specs.v2_canonical_document(spec)
+    else:
+        toolchain = spec.get("toolchain")
+        if not isinstance(toolchain, str) or not toolchain.strip():
+            raise ValueError("worker specification missing toolchain")
+        specs.fingerprint_v1(spec)
+    return spec
+
+
+def _inspect_environment(image: str, network: str, spec: dict) -> None:
     image_info = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image],
         check=True,
@@ -133,19 +189,245 @@ def isolated(repo, sha, spec, timeout):
     if spec.get("platform") and actual_platform != spec["platform"]:
         raise ValueError("worker image platform mismatch")
     info = subprocess.run(
-        ["docker", "network", "inspect", "--format", "{{.Internal}}", network],
+        [
+            "docker",
+            "network",
+            "inspect",
+            "--format",
+            '{{.Internal}} {{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}',
+            network,
+        ],
         check=True,
         capture_output=True,
         timeout=10,
     )
-    if info.stdout.strip() != b"true":
-        raise ValueError("worker network must be internal")
+    if info.stdout.strip() != b"true isolated":
+        raise ValueError("worker network must be internal with isolated gateway mode")
+
+
+def _relay_script() -> str:
+    path = Path(__file__).resolve().parent.parent / "ops" / "relay.py"
+    if not path.is_file():
+        raise ValueError("missing relay script")
+    return path.read_text(encoding="utf-8")
+
+
+def start_relay(spec: dict) -> dict:
+    """Start a unique relay container with the spec's proxy network alias."""
+    image, network, _profile, host, port = _validate_spec(spec)
+    _inspect_environment(image, network, spec)
+    name = f"rb-pilot-relay-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    script = _relay_script()
+    container_id = None
+    run_attempted = False
+    try:
+        run_attempted = True
+        started = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--pull=never",
+                "-d",
+                "--name",
+                name,
+                "--label",
+                "repobeagle.pilot=relay",
+                "--network",
+                network,
+                "--network-alias",
+                host,
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+                "--user",
+                "10001",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=64",
+                "--memory=256m",
+                "--cpus=0.5",
+                "--log-driver=none",
+                "--entrypoint",
+                "python3",
+                image,
+                "-I",
+                "-c",
+                "import time;time.sleep(240)",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        container_id = started.stdout.strip()
+        if not container_id:
+            raise ValueError("relay container did not start")
+        bind = subprocess.run(
+            [
+                "docker",
+                "inspect",
+                "-f",
+                f'{{{{(index .NetworkSettings.Networks "{network}").IPAddress}}}}',
+                container_id,
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        if not bind:
+            raise ValueError("relay internal address missing")
+        subprocess.run(
+            ["docker", "network", "connect", "bridge", container_id],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        subprocess.run(
+            [
+                "docker",
+                "exec",
+                "-d",
+                "-e",
+                f"BIND={bind}",
+                container_id,
+                "python3",
+                "-I",
+                "-c",
+                script,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        probe = (
+            "import socket,sys,time\n"
+            "for _ in range(25):\n"
+            "    try:\n"
+            "        socket.create_connection((sys.argv[1],int(sys.argv[2])),1).close()\n"
+            "        sys.exit(0)\n"
+            "    except OSError:\n"
+            "        time.sleep(.1)\n"
+            "sys.exit(1)\n"
+        )
+        if (
+            subprocess.run(
+                ["docker", "exec", container_id, "python3", "-I", "-c", probe, bind, str(port)],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            ).returncode
+            != 0
+        ):
+            raise ValueError("relay did not become ready")
+        return {"name": name, "id": container_id, "bind": bind, "host": host}
+    except Exception as exc:
+        cleanup_error = None
+        if container_id or run_attempted:
+            try:
+                relay_ref = {"name": name}
+                if container_id:
+                    relay_ref["id"] = container_id
+                stop_relay(relay_ref)
+            except Exception as cleanup_exc:
+                cleanup_error = cleanup_exc
+        if cleanup_error is not None:
+            raise RuntimeError(
+                f"relay startup failed: {exc}; cleanup failed: {cleanup_error}"
+            ) from exc
+        raise
+
+
+def _relay_absent(ref: str) -> bool:
+    try:
+        result = subprocess.run(
+            ["docker", "inspect", "--format", "{{.Id}}", ref],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    except Exception:
+        return False
+    if result.returncode == 0 or result.stdout:
+        return False
+    stderr = (result.stderr or b"").decode("utf-8", "replace")
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    lower = line.lower()
+    for prefix in ("error: ", "error response from daemon: "):
+        if lower.startswith(prefix):
+            line = line[len(prefix) :].strip()
+            lower = line.lower()
+            break
+    for label in ("no such container: ", "no such object: "):
+        if lower.startswith(label):
+            return line[len(label) :] == ref
+    return False
+
+
+def stop_relay(relay: dict) -> None:
+    container_id = relay.get("id")
+    name = relay.get("name")
+    ref = name or container_id
+    stop_error = None
+    if container_id:
+        try:
+            stopped = subprocess.run(
+                ["docker", "stop", "--time", "2", container_id],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            if stopped.returncode != 0:
+                stop_error = RuntimeError(
+                    f"docker stop failed for relay {container_id} (exit {stopped.returncode})"
+                )
+        except Exception as exc:
+            stop_error = exc
+    remove_error = None
+    if ref:
+        try:
+            removed = subprocess.run(
+                ["docker", "rm", "-f", ref],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+            if removed.returncode != 0 and not _relay_absent(ref):
+                remove_error = RuntimeError(
+                    f"docker rm failed for relay {ref} (exit {removed.returncode})"
+                )
+        except Exception as exc:
+            if not _relay_absent(ref):
+                remove_error = exc
+    if remove_error is not None:
+        if stop_error is not None:
+            raise RuntimeError(
+                f"relay cleanup failed: stop={stop_error}; remove={remove_error}"
+            ) from remove_error
+        raise RuntimeError(f"relay cleanup failed: {remove_error}") from remove_error
+
+
+@contextmanager
+def relay_for(spec: dict):
+    relay = start_relay(spec)
+    try:
+        yield relay
+    finally:
+        stop_relay(relay)
+
+
+def isolated(repo, sha, spec, timeout):
+    image, network, _profile, _host, _port = _validate_spec(spec)
+    proxy = spec["proxy"]
+    _inspect_environment(image, network, spec)
     action = spec["args"]
     if (
         len(action) != 3
         or action[:2] != ["--consumer", "--action"]
-        or action[2]
-        not in ("load", "open", "execute", "download", "install", "extract")
+        or action[2] not in ("load", "open", "execute", "download", "install", "extract")
     ):
         raise ValueError("expected an explicit consumer action")
     name = "rb-job-" + uuid.uuid4().hex
@@ -202,9 +484,7 @@ def isolated(repo, sha, spec, timeout):
     if spec["profile"] != "balanced":
         cmd.append("--" + spec["profile"])
     try:
-        returncode, output = bounded_run(
-            cmd, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES + 1
-        )
+        returncode, output = bounded_run(cmd, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES + 1)
     except subprocess.TimeoutExpired:
         _kill_container(name)
         raise

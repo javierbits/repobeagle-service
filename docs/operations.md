@@ -9,10 +9,10 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 
 | Role | Unit | Cadence | Notes |
 | --- | --- | --- | --- |
-| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Curated reconciliation + bounded recent sweep; emits candidates only |
+| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members + bounded recent sweep; emits candidates only |
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
-| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job |
-| Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled` |
+| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job; requires isolated spec and manages a per-job relay |
+| Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging only (never signs or promotes) |
 | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
 Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
@@ -37,34 +37,54 @@ explicitly after reviewing the mode file.
 
 Before upgrade, confirm the backup process has a separate, privately
 provisioned `RB_BACKUP_SIGNING_KEY` and rehearse restore with the matching
-key. The script can proceed with a checksum-only backup if the key is
-absent. The restore CLI rejects that inventory. Preserve a verified backup
-independently and record the current commit, installed units and mode file.
-The example units use the default data directory even if the script receives
-a custom path.
+key. Upgrade requires a signed backup (`--require-signature`); it fails
+before migration when the key is absent. `--observer-dir` is optional and is
+auto-detected at `$HOME/.local/share/repobeagle-observe` when its database
+exists. Preserve a verified backup independently and record the current
+commit, installed units and mode file.
 
 ```bash
 # From a reviewed checkout, with a private existing backup destination:
 bash ops/upgrade.sh upgrade --backup-dir /private/backups
-# Roll back the active symlink to a verified previous release:
+# Roll back to a verified previous release and restore compatible state:
 bash ops/upgrade.sh rollback --release-id "$PREVIOUS_RELEASE_ID"
 ```
 
 `ops/upgrade.sh` stages an immutable release under `releases/<id>` with a
 SHA-256 file manifest (`rb_service.deploy`), verifies it, refuses a spec
-mismatch between release and data directory, refuses unknown/missing files or
-a non-symlink legacy `app` directory, stops timers, takes the exclusive writer
-lock, runs a coordinated backup, migrates SQLite with the new release code,
-atomically replaces the `current` symlink, installs units and restarts the
-safe timers. The prior release directory and pre-migration SQLite backup stay
-for rollback. A failed stage leaves `current` unchanged. Do not copy modules
-in place over a running service.
+mismatch between release and data directory, refuses unknown/missing files,
+symlinked or escaping release roots before staging/removal, binds staging
+creation/cleanup and both release-move operands to verified data/release-root
+directory descriptors so path replacement cannot redirect them, or a
+non-symlink legacy `app`
+directory, stops timers including the legacy pilot timer, takes
+the exclusive writer lock, runs a required signed backup, migrates
+SQLite with the new release code, records a private deployment record under
+`upgrades/<id>.json` (previous release, backup path, inventory digest, schema
+before/after and modes presence), installs transactionally rendered unit files
+for the selected data directory, copies missing curated lists and writes
+`curated.commit` when absent, then atomically replaces the `current` symlink
+and restarts the safe timers. Automatic curated import uses the separate
+bootstrap integration (#48). Timer startup failures are visible; failures
+before or after the switch attempt compensating restoration of units, data,
+release pointer and previously active timers. Compensation first requires
+positively confirmed service inactivity and the exclusive writer lock, and
+timer restoration failures propagate. If compensation cannot complete,
+writers remain stopped. The prior release directory and pre-migration SQLite
+backup stay for rollback. Do not copy modules in place over a running service.
 
-Rollback switches code and attempts to restart timers. It does not revert
-SQLite migrations, installed unit files or modes. Check backward
-compatibility before invoking it. If incompatible, keep writers stopped
-and rehearse recovery of matching data and configuration privately first.
-Verify timer status explicitly because the script tolerates enable failures.
+Rollback requires the recorded previous release and verifies the target release,
+its rendered units, and the exact recorded backup inventory digest before
+stopping writers. When the schema changed (or `--restore-backup` is passed), it
+transactionally restores the verified SQLite databases and removes WAL/SHM
+sidecars; it restores `modes.json` from the backup (or removes it within the
+same compensatable transaction when the backup predates it), installs that
+release's rendered units with a rollback copy, then switches the release and
+starts timers with errors surfaced. Failed restoration or switching compensates from
+the saved rollback directory and unit backup, or keeps writers stopped.
+Immutable raw/site/vault objects are preserved for audit. If no upgrade record
+exists, rollback refuses rather than guessing schema compatibility; restore
+privately first.
 
 ## Health, readiness and alerts
 
@@ -155,7 +175,8 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   vault objects/imports/spec/snapshot/import/modes (excluding SQLite files and
   WAL), seals an inventory with per-file SHA-256 and DB integrity/table counts.
   With `RB_BACKUP_SIGNING_KEY` set, the inventory gets an HMAC-SHA256 signature;
-  otherwise only a SHA-256 checksum is written. Restore requires a signed
+  otherwise only a SHA-256 checksum is written. `--require-signature` makes
+  missing key material fail closed (used by upgrade). Restore requires a signed
   inventory by default and rejects missing signatures, empty inventories and
   missing required databases (state, publisher when present, observer when
   included); an explicit `require_signature=False` opt-out exists only for
@@ -168,7 +189,10 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   raw report digests, publisher evidence/bundles, search shards, aliases and
   manifests, reports queue/lease recovery counts, asserts a no-change render
   writes zero files, and renders one synthetic change in an isolated copy.
-  Corrupt/missing files and DB corruption fail. Never replace running data
+  Corrupt/missing files and DB corruption fail. `--verify-only` checks a sealed
+  backup without restoring; `--restore-data --data-dir DIR [--restore-databases]
+  [--restore-modes]` is the operator rollback helper and must run under the
+  exclusive writer lock with writers stopped. Never replace running data
   during a rehearsal.
 - `python3 -m ops.gc --site SITE --publisher-db DB` is dry-run by default. It
   marks current evidence/bundles, history chunks, search shards, assessments,

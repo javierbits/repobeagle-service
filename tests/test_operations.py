@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -36,7 +37,9 @@ def raw_report(repo=REPO, sha=A):
             "risk": "YELLOW",
             "action": "download",
             "decision": {"outcome": "REVIEW", "action": "download", "missing_checks": []},
-            "findings": [{"rule": "r", "severity": "medium", "title": "t", "file": "f.py", "line": 1}],
+            "findings": [
+                {"rule": "r", "severity": "medium", "title": "t", "file": "f.py", "line": 1}
+            ],
             "meta": {
                 "target": target(repo),
                 "commit": sha,
@@ -64,8 +67,13 @@ class HealthTests(unittest.TestCase):
         self.state.record_observation(REPO, A, observed_at=NOW)
         self.state.enqueue(REPO, A)
         result = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            max_age=1500, goal_queue_age=900, disk_reserve_gib=0,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            goal_queue_age=900,
+            disk_reserve_gib=0,
         )
         self.assertTrue(result["ok"])
         self.assertEqual(result["components"]["queue"]["ready"], 1)
@@ -74,8 +82,12 @@ class HealthTests(unittest.TestCase):
         self.state.conn.execute("DELETE FROM queue")
         self.state.conn.commit()
         result2 = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            max_age=1500, disk_reserve_gib=0,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            disk_reserve_gib=0,
         )
         self.assertTrue(result2["components"]["queue"]["no_work"])
         self.assertTrue(result2["components"]["queue"]["ok"])
@@ -86,8 +98,13 @@ class HealthTests(unittest.TestCase):
                 (REPO, A, "2026-12-17T10:00:00Z", "legacy"),
             )
         old = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            max_age=1500, goal_queue_age=900, disk_reserve_gib=0,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            goal_queue_age=900,
+            disk_reserve_gib=0,
         )
         self.assertIn("oldest_ready_exceeded", old["reasons"])
         # Failed jobs and expired leases.
@@ -96,20 +113,31 @@ class HealthTests(unittest.TestCase):
                 "UPDATE queue SET failure='boom',lease='x',expires='2026-12-17T10:00:00Z'"
             )
         bad = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            max_age=1500, disk_reserve_gib=0,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            disk_reserve_gib=0,
         )
         self.assertIn("failed_jobs", bad["reasons"])
         # Discovery stale.
         self.state.set_meta("last_poll:legacy", "2020-01-01T00:00:00Z")
         stale = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            max_age=1500, disk_reserve_gib=0,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            disk_reserve_gib=0,
         )
         self.assertIn("discovery_stale", stale["reasons"])
         # Storage hold and image unavailable.
         hold = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
             disk_reserve_gib=10**9,
             image="img@sha256:" + "a" * 64,
             image_inspector=lambda image: False,
@@ -148,15 +176,24 @@ class HealthTests(unittest.TestCase):
         self.state.set_meta("last_poll:legacy", NOW)
         self.state.record_observation(REPO, A, observed_at=NOW)
         ok = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
-            verifier=verifier, expected_authority="test-authority",
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            disk_reserve_gib=0,
+            require_signed=True,
+            verifier=verifier,
+            expected_authority="test-authority",
         )
         self.assertTrue(ok["components"]["signed_generation"]["ok"])
         # Wrong verifier fails.
         bad_verifier = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            disk_reserve_gib=0,
+            require_signed=True,
             verifier=lambda data, bundle: False,
             expected_authority="test-authority",
         )
@@ -164,13 +201,19 @@ class HealthTests(unittest.TestCase):
         # Expired generation fails.
         verifier = write_signed("2026-12-17T11:00:00Z")
         expired = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
-            verifier=verifier, expected_authority="test-authority",
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            disk_reserve_gib=0,
+            require_signed=True,
+            verifier=verifier,
+            expected_authority="test-authority",
         )
         self.assertIn("signed_generation_expired", expired["reasons"])
         # Unsigned catalog manifest fails when signed is required.
         import shutil
+
         shutil.rmtree(origin)
         site = self.root / "site" / "v1"
         site.mkdir(parents=True)
@@ -184,8 +227,12 @@ class HealthTests(unittest.TestCase):
         }
         (site / "manifest.json").write_text(json.dumps(manifest))
         unsigned = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, require_signed=True,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            disk_reserve_gib=0,
+            require_signed=True,
         )
         self.assertIn("unsigned_generation", unsigned["reasons"])
         # Observer transitions to completed only with successful coverage near end.
@@ -200,15 +247,23 @@ class HealthTests(unittest.TestCase):
         conn.commit()
         conn.close()
         done = health.components(
-            self.state.conn, "legacy", root=self.root, observer_db=obs, now=NOW,
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            observer_db=obs,
+            now=NOW,
             disk_reserve_gib=0,
         )
         self.assertEqual(done["components"]["observer"]["status"], "completed")
         self.assertTrue(done["components"]["observer"]["ok"])
         # Alert delivery failure is surfaced.
         alert_fail = health.components(
-            self.state.conn, "legacy", root=self.root, now=NOW,
-            disk_reserve_gib=0, alert_state={"ok": False, "reason": "delivery_failed"},
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            disk_reserve_gib=0,
+            alert_state={"ok": False, "reason": "delivery_failed"},
         )
         self.assertIn("delivery_failed", alert_fail["reasons"])
 
@@ -410,7 +465,13 @@ class DeployTests(unittest.TestCase):
         data.mkdir()
         (data / "spec.json").write_text('{"image":"i"}\n')
         rel1 = data / "releases" / "r1"
-        manifest = deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z", allow_unverified=True)
+        manifest = deploy.stage_release(
+            self.src,
+            rel1,
+            commit="abc1234",
+            created_at="2026-12-17T00:00:00Z",
+            allow_unverified=True,
+        )
         self.assertEqual(manifest["commit"], "abc1234")
         self.assertEqual(deploy.verify_release(rel1)["commit"], "abc1234")
         deploy.check_spec(rel1, data / "spec.json")
@@ -435,7 +496,13 @@ class DeployTests(unittest.TestCase):
         import shutil
 
         shutil.rmtree(rel1)
-        deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z", allow_unverified=True)
+        deploy.stage_release(
+            self.src,
+            rel1,
+            commit="abc1234",
+            created_at="2026-12-17T00:00:00Z",
+            allow_unverified=True,
+        )
         rel2 = data / "releases" / "r2"
         deploy.stage_release(self.src, rel2, commit="def5678", allow_unverified=True)
         (data / "app").mkdir()  # legacy app copy blocks unmanaged switch
@@ -466,11 +533,676 @@ class DeployTests(unittest.TestCase):
             self.assertIn("[Timer]", timer)
         import subprocess
 
-        self.assertEqual(subprocess.run(["bash", "-n", str(repo / "ops" / "upgrade.sh")]).returncode, 0)
+        self.assertEqual(
+            subprocess.run(["bash", "-n", str(repo / "ops" / "upgrade.sh")]).returncode, 0
+        )
         upgrade = (repo / "ops" / "upgrade.sh").read_text()
         self.assertIn("rb_service.deploy", upgrade)
         self.assertIn("rb_service.migrate", upgrade)
         self.assertIn("flock -n 9", upgrade)
+        for needle in (
+            "--require-signature",
+            "--observer-dir",
+            "repobeagle-pilot.timer",
+            "install-units",
+            "read_upgrade_record",
+            "--restore-backup",
+        ):
+            self.assertIn(needle, upgrade)
+
+    def test_upgrade_and_rollback_script_restores_schema_and_modes(self):
+        import shutil
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "upgrade-script"
+        checkout = work / "checkout"
+        shutil.copytree(repo / "rb_service", checkout / "rb_service")
+        shutil.copytree(repo / "ops", checkout / "ops")
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test Operator"], cwd=checkout, check=True)
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture release"], cwd=checkout, check=True)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        data.mkdir(parents=True)
+        backups = work / "backups"
+        backups.mkdir()
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        systemctl_log = work / "systemctl.log"
+        fail_stop = work / "fail-stop"
+        fail_enable = work / "fail-enable"
+        systemctl = fakebin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {systemctl_log}\n'
+            'if [ "$1" = --user ]; then shift; fi\n'
+            "cmd=$1; unit=$2\n"
+            f'if [ "$cmd" = stop ] && [ -f {fail_stop} ]; then exit 1; fi\n'
+            f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
+            'case "$cmd" in\n'
+            "  is-active)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
+            "    ;;\n"
+            "  is-enabled)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        systemctl.chmod(0o755)
+        # Legacy schema v0 database migrates to current on upgrade.
+        db = data / "state.sqlite3"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """CREATE TABLE repos(repo,last_seen_sha,last_modified,first_seen,updated_at);
+            CREATE TABLE scans(id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,counts_json,complete,tools_ok,report_path,scanned_sha);
+            CREATE TABLE queue(repo,sha,enqueued_at,attempts,available_at);"""
+        )
+        conn.execute("INSERT INTO queue VALUES(?,?,?,0,NULL)", (REPO, A, NOW))
+        conn.commit()
+        conn.close()
+        (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        (data / "modes.json").write_text('{"observe_only":true}\n')
+        previous = data / "releases" / "r1"
+        deploy.stage_release(
+            checkout,
+            previous,
+            commit=commit,
+            allow_unverified=True,
+        )
+        deploy.switch_release(data, "r1")
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        env["RB_BACKUP_SIGNING_KEY"] = "upgrade-test-key"
+        script = checkout / "ops" / "upgrade.sh"
+        # Missing signing key fails before migration/switch.
+        no_key = dict(env)
+        no_key.pop("RB_BACKUP_SIGNING_KEY", None)
+        failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2-fail",
+            ],
+            cwd=checkout,
+            env=no_key,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 0)
+        finally:
+            conn.close()
+        # Failure after stopping services restores the previous pilot timer state.
+        failed_backup = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(data),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2-backup-fail",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed_backup.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 0)
+        finally:
+            conn.close()
+        # Failure while stopping timers restores the captured timer state.
+        fail_stop.write_text("1")
+        systemctl_log.write_text("")
+        stop_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2-stop-fail",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(stop_failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
+        self.assertIn("recovery incomplete", stop_failed.stderr)
+        fail_stop.unlink()
+        upgraded = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr + upgraded.stdout)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        record = deploy.read_upgrade_record(data, "r2")
+        self.assertEqual(record["previous_release"], "r1")
+        self.assertEqual((record["schema_before"], record["schema_after"]), (0, 4))
+        self.assertTrue(Path(record["backup"]).is_dir())
+        self.assertRegex(record["backup_inventory_digest"], r"^[0-9a-f]{64}$")
+        units = home / ".config/systemd/user/repobeagle-discovery.service"
+        self.assertIn("%h/.local/share/repobeagle-service", units.read_text())
+        self.assertTrue((data / "tools/index-repos.txt").is_file())
+        self.assertTrue((data / "curated.commit").is_file())
+        # Another valid signed backup with a different source commit must be rejected.
+        alt_dest = work / "alt-backups"
+        alt_dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "upgrade-test-key"}):
+            alt = backup_mod.backup(data, alt_dest, source_commit="other", reserve_gib=0)
+        deploy.record_upgrade(
+            data,
+            "r2",
+            {
+                **record,
+                "backup": alt["backup"],
+                "backup_inventory_digest": alt["inventory_digest"],
+            },
+        )
+        wrong_backup = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(wrong_backup.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        deploy.record_upgrade(data, "r2", record)
+        # Corrupt target release must fail preflight before live state changes.
+        spec_path = previous / "ops" / "spec.json"
+        original_spec = spec_path.read_bytes()
+        spec_path.write_bytes(b"{}\n")
+        corrupt_release = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(corrupt_release.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
+        spec_path.write_bytes(original_spec)
+        # Failure during timer startup after rollback switch compensates.
+        fail_enable.write_text("1")
+        start_failed = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(start_failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
+        fail_enable.unlink()
+        rolled = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "rollback",
+                "--data-dir",
+                str(data),
+                "--release-id",
+                "r1",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rolled.returncode, 0, rolled.stderr + rolled.stdout)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 0)
+        finally:
+            conn.close()
+        self.assertEqual((data / "modes.json").read_text(), '{"observe_only":true}\n')
+        log = systemctl_log.read_text()
+        self.assertIn("disable --now repobeagle-pilot.timer", log)
+
+    def test_upgrade_modes_compensation_quiescence_and_release_root(self):
+        import shutil
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "upgrade-modes"
+        checkout = work / "checkout"
+        shutil.copytree(repo / "rb_service", checkout / "rb_service")
+        shutil.copytree(repo / "ops", checkout / "ops")
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test Operator"], cwd=checkout, check=True)
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture release"], cwd=checkout, check=True)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        data.mkdir(parents=True)
+        backups = work / "backups"
+        backups.mkdir()
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        systemctl_log = work / "systemctl.log"
+        fail_enable = work / "fail-enable"
+        bad_active = work / "bad-active"
+        systemctl = fakebin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            f'echo "$@" >> {systemctl_log}\n'
+            'if [ "$1" = --user ]; then shift; fi\n'
+            "cmd=$1; unit=$2\n"
+            f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
+            'case "$cmd" in\n'
+            "  is-active)\n"
+            f'    if [ -f {bad_active} ]; then case "$unit" in *.service) cat {bad_active}; exit 0;; esac; fi\n'
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
+            "    ;;\n"
+            "  is-enabled)\n"
+            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            "    ;;\n"
+            "esac\n"
+            "exit 0\n"
+        )
+        systemctl.chmod(0o755)
+        db = data / "state.sqlite3"
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """CREATE TABLE repos(repo,last_seen_sha,last_modified,first_seen,updated_at);
+            CREATE TABLE scans(id,repo,sha,scanned_at,ruleset,ruleset_version,scanner_version,profile,verdict,counts_json,complete,tools_ok,report_path,scanned_sha);
+            CREATE TABLE queue(repo,sha,enqueued_at,attempts,available_at);"""
+        )
+        conn.execute("INSERT INTO queue VALUES(?,?,?,0,NULL)", (REPO, A, NOW))
+        conn.commit()
+        conn.close()
+        (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        env["RB_BACKUP_SIGNING_KEY"] = "upgrade-test-key"
+        script = checkout / "ops" / "upgrade.sh"
+        external = work / "external-releases"
+        external.mkdir()
+        sentinel = external / ".r1.tmp"
+        sentinel.write_text("keep")
+        os.symlink(external, data / "releases")
+        symlink_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r1",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(symlink_failed.returncode, 0)
+        self.assertIn("releases root must not be a symlink", symlink_failed.stderr)
+        self.assertEqual(sentinel.read_text(), "keep")
+        self.assertFalse((external / "r1").exists())
+        os.unlink(data / "releases")
+        previous = data / "releases" / "r1"
+        deploy.stage_release(checkout, previous, commit=commit, allow_unverified=True)
+        deploy.switch_release(data, "r1")
+        upgraded = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r2",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upgraded.returncode, 0, upgraded.stderr + upgraded.stdout)
+        self.assertTrue((data / "modes.json").is_file())
+        # A failed rollback restores the modes file created by the upgrade.
+        fail_enable.write_text("1")
+        failed_rollback = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(failed_rollback.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        self.assertTrue((data / "modes.json").is_file())
+        conn = sqlite3.connect(db)
+        try:
+            from rb_service.db import schema_version
+
+            self.assertEqual(schema_version(conn), 4)
+        finally:
+            conn.close()
+        fail_enable.unlink()
+        rolled = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rolled.returncode, 0, rolled.stderr + rolled.stdout)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertFalse((data / "modes.json").exists())
+        # A later failed rollback skips compensation when quiescence is not
+        # positively confirmed.
+        upgraded3 = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r3",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(upgraded3.returncode, 0, upgraded3.stderr + upgraded3.stdout)
+        self.assertTrue((data / "modes.json").is_file())
+        fail_enable.write_text("1")
+        bad_active.write_text("activating")
+        log_before = systemctl_log.read_text()
+        unconfirmed = subprocess.run(
+            ["bash", str(script), "rollback", "--data-dir", str(data), "--release-id", "r1"],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(unconfirmed.returncode, 0)
+        self.assertIn("could not confirm writer quiescence", unconfirmed.stderr)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertFalse((data / "modes.json").exists())
+        new_log = systemctl_log.read_text()[len(log_before) :]
+        self.assertNotIn("start repobeagle-pilot.timer", new_log)
+
+    def test_upgrade_release_root_replacement_during_staging_is_safe(self):
+        import shutil
+        import subprocess
+
+        repo = Path(__file__).resolve().parent.parent
+        work = self.root / "upgrade-root-race"
+        checkout = work / "checkout"
+        shutil.copytree(repo / "rb_service", checkout / "rb_service")
+        shutil.copytree(repo / "ops", checkout / "ops")
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"], cwd=checkout, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "Test Operator"], cwd=checkout, check=True)
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fixture release"], cwd=checkout, check=True)
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=checkout, text=True
+        ).strip()
+        home = work / "home"
+        data = home / ".local/share/repobeagle-service"
+        data.mkdir(parents=True)
+        backups = work / "backups"
+        backups.mkdir()
+        external = work / "external"
+        external.mkdir()
+        sentinel = external / "sentinel"
+        sentinel.write_text("keep")
+        (data / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        sqlite3.connect(data / "state.sqlite3").close()
+        (data / "releases").mkdir()
+        fakebin = work / "bin"
+        fakebin.mkdir()
+        swap_flag = work / "swap"
+        fail_flag = work / "fail"
+        real_python = shutil.which("python3")
+        wrapper = fakebin / "python3"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f'if [ "$1" = "-m" ] && [ "$2" = "rb_service.deploy" ] && [ "$3" = "stage" ] && [ -f "{swap_flag}" ]; then\n'
+            f'  rm -f "{swap_flag}"\n'
+            f'  mv "{data}/releases" "{data}/orig"\n'
+            f'  ln -s "{external}" "{data}/releases"\n'
+            f'  if [ -f "{fail_flag}" ]; then exit 1; fi\n'
+            "fi\n"
+            f'exec "{real_python}" "$@"\n'
+        )
+        wrapper.chmod(0o755)
+        env = dict(os.environ)
+        env["HOME"] = str(home)
+        env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        env["RB_BACKUP_SIGNING_KEY"] = "upgrade-test-key"
+        script = checkout / "ops" / "upgrade.sh"
+        for failing in (True, False):
+            if (data / "releases").is_symlink():
+                (data / "releases").unlink()
+            if (data / "orig").exists():
+                shutil.rmtree(data / "orig")
+            if (data / "releases").exists():
+                shutil.rmtree(data / "releases")
+            (data / "releases").mkdir()
+            swap_flag.write_text("1")
+            if failing:
+                fail_flag.write_text("1")
+            elif fail_flag.exists():
+                fail_flag.unlink()
+            result = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "upgrade",
+                    "--data-dir",
+                    str(data),
+                    "--backup-dir",
+                    str(backups),
+                    "--commit",
+                    commit,
+                    "--release-id",
+                    "r1",
+                ],
+                cwd=checkout,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            if not failing:
+                self.assertIn("releases root changed during validation", result.stderr)
+            self.assertEqual(sentinel.read_text(), "keep")
+            self.assertFalse((external / "r1").exists())
+            self.assertFalse((external / ".r1.tmp").exists())
+            self.assertEqual(list(data.glob(".release-stage-*")), [])
+
+    def test_install_units_transaction_and_symlink_validation(self):
+        ops = self.src / "ops"
+        (ops / "repobeagle-a.service").write_text("A=%h/.local/share/repobeagle-service\n")
+        (ops / "repobeagle-b.timer").write_text("B=%h/.local/share/repobeagle-service\n")
+        units = self.root / "unit-txn"
+        units.mkdir()
+        (units / "repobeagle-old.service").write_text("OLD\n")
+        (units / "repobeagle-a.service").write_text("PREVIOUS\n")
+        backup = self.root / "units-backup.json"
+        calls = []
+        real_replace = os.replace
+
+        def flaky_replace(src, dst):
+            calls.append(dst)
+            if len(calls) == 2:
+                raise OSError("unit install failed")
+            return real_replace(src, dst)
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "unit install failed"):
+                deploy.install_units(ops, units, self.root / "custom", backup_file=backup)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
+        self.assertFalse((units / "repobeagle-b.timer").exists())
+        installed = deploy.install_units(ops, units, self.root / "custom", backup_file=backup)
+        self.assertEqual(installed, ["repobeagle-a.service", "repobeagle-b.timer"])
+        self.assertFalse((units / "repobeagle-old.service").exists())
+        deploy.restore_units(backup, units)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
+        self.assertFalse((units / "repobeagle-b.timer").exists())
+        # Failed unit restore keeps the complete pre-restore set.
+        (units / "repobeagle-b.timer").write_text("CURRENT-B\n")
+        calls.clear()
+        with mock.patch("rb_service.deploy.os.replace", side_effect=flaky_replace):
+            with self.assertRaisesRegex(OSError, "unit install failed"):
+                deploy.restore_units(backup, units)
+        self.assertEqual((units / "repobeagle-a.service").read_text(), "PREVIOUS\n")
+        self.assertEqual((units / "repobeagle-b.timer").read_text(), "CURRENT-B\n")
+        self.assertEqual((units / "repobeagle-old.service").read_text(), "OLD\n")
+        data = self.root / "symlink-data"
+        (data / "releases" / "r1").mkdir(parents=True)
+        os.symlink("/etc", data / "current")
+        with self.assertRaisesRegex(ValueError, "managed release symlink"):
+            deploy.current_release_id(data)
+        os.unlink(data / "current")
+        os.symlink("releases/r1", data / "current")
+        self.assertEqual(deploy.current_release_id(data), "r1")
+        os.symlink(data / "releases" / "r1", data / "releases" / "r-link")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            deploy.switch_release(data, "r-link")
+        os.unlink(data / "current")
+        os.symlink("releases/r-link", data / "current")
+        with self.assertRaisesRegex(ValueError, "not managed"):
+            deploy.current_release_id(data)
+
+    def test_install_units_and_upgrade_records(self):
+        ops = self.src / "ops"
+        (ops / "repobeagle-test.service").write_text(
+            "WorkingDirectory=%h/.local/share/repobeagle-service/current\n"
+        )
+        data = self.root / "custom-data"
+        data.mkdir()
+        units = self.root / "units"
+        installed = deploy.install_units(ops, units, data)
+        self.assertEqual(installed, ["repobeagle-test.service"])
+        text = (units / "repobeagle-test.service").read_text()
+        self.assertIn(str(data.resolve()), text)
+        self.assertNotIn("%h/.local/share/repobeagle-service", text)
+        record = {
+            "schema": "service-upgrade",
+            "schema_version": 1,
+            "release_id": "r2",
+            "previous_release": "r1",
+            "backup": "/private/backup",
+            "backup_signed": True,
+            "schema_before": 1,
+            "schema_after": 2,
+            "modes_before": True,
+        }
+        deploy.record_upgrade(data, "r2", record)
+        self.assertEqual(deploy.read_upgrade_record(data, "r2"), record)
+        with self.assertRaisesRegex(ValueError, "missing upgrade record"):
+            deploy.read_upgrade_record(data, "missing")
+        with self.assertRaisesRegex(ValueError, "invalid release id"):
+            deploy.record_upgrade(data, "../bad", record)
+        self.assertIsNone(deploy.current_release_id(data))
 
 
 class BackupRestoreGcCostTests(unittest.TestCase):
@@ -493,7 +1225,12 @@ class BackupRestoreGcCostTests(unittest.TestCase):
             repo=REPO,
             sha=A,
             scanned_at="2026-12-17T10:00:00Z",
-            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": raw_digest},
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "report_digest": raw_digest,
+            },
             verdict="YELLOW",
             counts={},
             complete=True,
@@ -519,7 +1256,9 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         self.observer.mkdir()
         conn = sqlite3.connect(self.observer / "observations.sqlite3")
         conn.executescript(OBSERVE_SCHEMA)
-        conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (int(NOW_EPOCH), int(NOW_EPOCH)))
+        conn.execute(
+            "INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (int(NOW_EPOCH), int(NOW_EPOCH))
+        )
         conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,NULL,0)", (int(NOW_EPOCH),))
         conn.commit()
         conn.close()
@@ -527,10 +1266,24 @@ class BackupRestoreGcCostTests(unittest.TestCase):
     def test_backup_restore_rehearsal_corruption_and_lock(self):
         dest = self.root / "backups"
         dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": ""}):
+            with self.assertRaisesRegex(ValueError, "signed backup requires"):
+                backup_mod.backup(
+                    self.data,
+                    dest,
+                    observer_dir=self.observer,
+                    reserve_gib=0,
+                    require_signature=True,
+                )
         with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
             result = backup_mod.backup(
-                self.data, dest, observer_dir=self.observer, source_commit="abc1234",
-                now="2026-12-17T12:00:00Z", reserve_gib=0,
+                self.data,
+                dest,
+                observer_dir=self.observer,
+                source_commit="abc1234",
+                now="2026-12-17T12:00:00Z",
+                reserve_gib=0,
+                require_signature=True,
             )
         self.assertTrue(result["observer_included"])
         self.assertTrue(result["signed"])
@@ -539,6 +1292,18 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
             report = restore_mod.rehearse(backup_dir, restored)
         self.assertTrue(report["ok"])
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            inventory = restore_mod.verify_inventory(backup_dir)
+            self.assertEqual(inventory["schema"], "service-backup")
+            target = self.root / "runtime-restore"
+            target.mkdir()
+            (target / "state.sqlite3").write_bytes(b"broken")
+            restored_data = restore_mod.restore_runtime_data(backup_dir, target)
+            self.assertIn("state.sqlite3", restored_data["restored"])
+            self.assertEqual(restore_mod._check_db(target / "state.sqlite3", None)["scans"], 1)
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": ""}):
+            with self.assertRaisesRegex(ValueError, "requires RB_BACKUP_SIGNING_KEY"):
+                restore_mod.verify_inventory(backup_dir)
         self.assertEqual(report["rerender"]["files_written"], 0)
         self.assertEqual(report["synthetic"]["repos_rendered"], 1)
         self.assertEqual(report["queue"]["queued"], 1)
@@ -569,12 +1334,194 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             with self.assertRaisesRegex(RuntimeError, "writer is busy"):
-                backup_mod.backup(
-                    self.data, dest, observer_dir=self.observer, reserve_gib=0
-                )
+                backup_mod.backup(self.data, dest, observer_dir=self.observer, reserve_gib=0)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
+
+    def test_runtime_restore_rolls_back_partial_failure(self):
+        dest = self.root / "txn-backups"
+        dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            backup = backup_mod.backup(self.data, dest, reserve_gib=0)
+            backup_dir = Path(backup["backup"])
+            target = self.root / "txn-target"
+            for rel in ("state.sqlite3", "vault/publisher.sqlite3"):
+                source = sqlite3.connect(
+                    (self.data / rel).resolve().as_uri() + "?mode=ro", uri=True
+                )
+                destination = target / rel
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                copy = sqlite3.connect(destination)
+                try:
+                    source.backup(copy)
+                finally:
+                    copy.close()
+                    source.close()
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','target')")
+            conn.commit()
+            conn.close()
+            result = restore_mod.restore_runtime_data(
+                backup_dir,
+                target,
+                restore_modes=False,
+                keep_rollback=True,
+            )
+            self.assertTrue(Path(result["rollback_dir"]).is_dir())
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertIsNone(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()
+                )
+            finally:
+                conn.close()
+            restore_mod.restore_previous(result["rollback_dir"], target)
+            restore_mod.discard_rollback(result["rollback_dir"])
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "target",
+                )
+            finally:
+                conn.close()
+            calls = []
+            real_copy = restore_mod._atomic_copy
+
+            def flaky(source, destination):
+                calls.append(destination)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+                return real_copy(source, destination)
+
+            with mock.patch.object(restore_mod, "_atomic_copy", side_effect=flaky):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    restore_mod.restore_runtime_data(backup_dir, target, restore_modes=False)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "target",
+                )
+            finally:
+                conn.close()
+            self.assertFalse(list(target.glob(".restore-stage-*")))
+            self.assertFalse(list(target.glob(".restore-rollback-*")))
+            with self.assertRaisesRegex(ValueError, "table set mismatch"):
+                restore_mod._check_db(
+                    target / "state.sqlite3",
+                    {"meta": 1, "missing_table": 0},
+                )
+            with self.assertRaisesRegex(ValueError, "inventory digest mismatch"):
+                restore_mod.restore_runtime_data(
+                    backup_dir,
+                    target,
+                    restore_modes=False,
+                    expected_inventory_digest="0" * 64,
+                )
+            kept = restore_mod.restore_runtime_data(
+                backup_dir, target, restore_modes=False, keep_rollback=True
+            )
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','live')")
+            conn.commit()
+            conn.close()
+            (Path(kept["rollback_dir"]) / "state.sqlite3").unlink()
+            with self.assertRaisesRegex(ValueError, "missing or corrupted"):
+                restore_mod.restore_previous(kept["rollback_dir"], target)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "live",
+                )
+            finally:
+                conn.close()
+            restore_mod.discard_rollback(kept["rollback_dir"])
+            kept2 = restore_mod.restore_runtime_data(
+                backup_dir, target, restore_modes=False, keep_rollback=True
+            )
+            conn = sqlite3.connect(target / "state.sqlite3")
+            conn.execute("INSERT OR REPLACE INTO meta VALUES('marker','live2')")
+            conn.commit()
+            conn.close()
+            manifest_path = Path(kept2["rollback_dir"]) / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            manifest["files"] = [item for item in manifest["files"] if item != "state.sqlite3"]
+            manifest_path.write_text(json.dumps(manifest, sort_keys=True))
+            with self.assertRaisesRegex(ValueError, "digest inventory"):
+                restore_mod.restore_previous(kept2["rollback_dir"], target)
+            conn = sqlite3.connect(target / "state.sqlite3")
+            try:
+                self.assertEqual(
+                    conn.execute("SELECT value FROM meta WHERE key='marker'").fetchone()[0],
+                    "live2",
+                )
+            finally:
+                conn.close()
+            restore_mod.discard_rollback(kept2["rollback_dir"])
+            # Signed inventory with empty database metadata must fail closed.
+            import hmac
+
+            broken = self.root / "broken-db-meta"
+            shutil.copytree(backup_dir, broken)
+            doc = json.loads((broken / "inventory.json").read_bytes())
+            doc["databases"]["state.sqlite3"] = {}
+            raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            (broken / "inventory.json").write_bytes(raw)
+            (broken / "inventory.sig").write_text(
+                hmac.new(b"test-key", raw, hashlib.sha256).hexdigest() + "\n"
+            )
+            with self.assertRaisesRegex(ValueError, "invalid database inventory"):
+                restore_mod.verify_inventory(broken)
+            # A database file present in files must be declared in databases.
+            undeclared = self.root / "undeclared-db"
+            shutil.copytree(backup_dir, undeclared)
+            archive = undeclared / "vault" / "archive.sqlite3"
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            archive.write_bytes(b"archive-bytes")
+            doc = json.loads((undeclared / "inventory.json").read_bytes())
+            doc["files"].append(
+                {
+                    "path": "vault/archive.sqlite3",
+                    "size": len(b"archive-bytes"),
+                    "sha256": hashlib.sha256(b"archive-bytes").hexdigest(),
+                }
+            )
+            raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            (undeclared / "inventory.json").write_bytes(raw)
+            (undeclared / "inventory.sig").write_text(
+                hmac.new(b"test-key", raw, hashlib.sha256).hexdigest() + "\n"
+            )
+            with self.assertRaisesRegex(
+                ValueError, "database file missing from database inventory"
+            ):
+                restore_mod.verify_inventory(undeclared)
+            with self.assertRaisesRegex(
+                ValueError, "database file missing from database inventory"
+            ):
+                restore_mod.restore_runtime_data(
+                    undeclared,
+                    target,
+                    restore_modes=False,
+                    expected_inventory_digest=hashlib.sha256(raw).hexdigest(),
+                )
+            # A pre-existing WAL with no base database survives compensation.
+            side_target = self.root / "txn-sidecar"
+            side_target.mkdir()
+            (side_target / "state.sqlite3-wal").write_bytes(b"prior-wal")
+            side_restore = restore_mod.restore_runtime_data(
+                backup_dir,
+                side_target,
+                restore_modes=False,
+                keep_rollback=True,
+            )
+            self.assertTrue((side_target / "state.sqlite3").is_file())
+            restore_mod.restore_previous(side_restore["rollback_dir"], side_target)
+            self.assertFalse((side_target / "state.sqlite3").exists())
+            self.assertEqual((side_target / "state.sqlite3-wal").read_bytes(), b"prior-wal")
+            restore_mod.discard_rollback(side_restore["rollback_dir"])
 
     def test_gc_dry_run_backup_gate_grace_and_holds(self):
         old = self.site / "evidence" / "old.json"
@@ -637,9 +1584,7 @@ class BackupRestoreGcCostTests(unittest.TestCase):
         estimate = cost.estimate_monthly_cost(usage)
         self.assertGreater(estimate["monthly_total"], 0)
         breakdown = estimate["breakdown"]
-        self.assertAlmostEqual(
-            sum(breakdown.values()), estimate["monthly_total"], places=4
-        )
+        self.assertAlmostEqual(sum(breakdown.values()), estimate["monthly_total"], places=4)
         quota = cost.Quota(
             max_storage_gb=150, max_egress_gb=400, max_cpu_hours=50, max_monthly_cost=1
         )
