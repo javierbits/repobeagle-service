@@ -3171,6 +3171,66 @@ class ReleaseTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "stale_pointer")
 
+    def test_submitted_object_marker_during_final_read_aborts(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-marker-final-read")
+        real_get = origin.get
+        reads = []
+        active = {"on": False}
+        target_suffix = entry["disclosure_digest"] + ".json"
+
+        def get_hook(path):
+            if active["on"] and path.endswith(target_suffix):
+                reads.append(path)
+                if len(reads) == 4:
+                    self.state.set_meta(
+                        f"withdrawal:{REPO}:{A}",
+                        json.dumps(
+                            {
+                                "prepared_at": "2026-12-17T11:00:00Z",
+                                "reason": "inserted",
+                                "manifest_digest": "c" * 64,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+            return real_get(path)
+
+        def before_pointer():
+            active["on"] = True
+            origin.get = get_hook
+
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[entry],
+                before_pointer=before_pointer, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "missing_or_stale_approval")
+        self.assertIsNone(origin.pointer())
+
+    def test_fractional_submitted_head_generation_rejected(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-fractional-generation")
+        changed = dict(entry)
+        changed["head_generation"] = 1.5
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[changed], now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "missing_approval_binding")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[changed], now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])

@@ -1622,8 +1622,12 @@ class State:
                 query += " AND coverage=?"
                 args.append(coverage)
             if head_generation is not None:
+                if not isinstance(head_generation, int) or isinstance(
+                    head_generation, bool
+                ):
+                    return None
                 query += " AND head_generation=?"
-                args.append(int(head_generation))
+                args.append(head_generation)
             row = self.conn.execute(
                 query + " ORDER BY id DESC LIMIT 1", args
             ).fetchone()
