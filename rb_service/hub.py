@@ -113,8 +113,18 @@ def get_model(repo: str, token: str | None = None) -> dict[str, Any]:
         raise HubResponseError(f"invalid Hub response for {repo}") from exc
     if not isinstance(data, dict):
         raise HubResponseError(f"invalid Hub response for {repo}")
+    for field in ("private", "disabled"):
+        if field in data and not isinstance(data[field], bool):
+            raise HubResponseError(f"invalid Hub {field} field for {repo}")
+    if "gated" in data:
+        gated = data["gated"]
+        if not isinstance(gated, bool) and gated not in ("auto", "manual"):
+            raise HubResponseError(f"invalid Hub gated field for {repo}")
     # Visibility is authoritative even when a gated/private payload omits a revision.
-    if data.get("gated") or data.get("private") or data.get("disabled"):
+    if data.get("private") is True or data.get("disabled") is True:
+        return data
+    gated = data.get("gated")
+    if gated is not False and gated is not None:
         return data
     sha = data.get("sha")
     if not isinstance(sha, str) or not sha.strip():

@@ -143,12 +143,13 @@ def _resolve(repo: str) -> str:
             raise MalformedProviderResponse("invalid Hub response") from exc
         if not isinstance(info, dict):
             raise MalformedProviderResponse("invalid Hub response")
-        if info.get("gated"):
-            raise ProviderUnavailable("gated")
-        if info.get("private"):
+        if info.get("private") is True:
             raise ProviderUnavailable("private")
-        if info.get("disabled"):
+        if info.get("disabled") is True:
             raise ProviderUnavailable("disabled")
+        gated = info.get("gated")
+        if gated is not False and gated is not None:
+            raise ProviderUnavailable("gated")
         sha = info.get("sha")
         if not isinstance(sha, str):
             raise MalformedProviderResponse("invalid Hub revision")

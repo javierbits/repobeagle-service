@@ -224,6 +224,20 @@ class CuratedTests(unittest.TestCase):
         with mock.patch("rb_service.hub._get", return_value=response({"sha": 123})):
             with self.assertRaises(curated.MalformedProviderResponse):
                 curated._resolve("a/b")
+        for malformed in (
+            {"private": "false", "sha": A},
+            {"disabled": "false", "sha": A},
+            {"gated": "false", "sha": A},
+            {"gated": 1, "sha": A},
+            {"private": None, "sha": A},
+        ):
+            with mock.patch("rb_service.hub._get", return_value=response(malformed)):
+                with self.assertRaises(curated.MalformedProviderResponse):
+                    curated._resolve("a/b")
+        with mock.patch("rb_service.hub._get", return_value=response({"gated": "auto", "sha": A})):
+            with self.assertRaises(curated.ProviderUnavailable) as gated_auto:
+                curated._resolve("a/b")
+            self.assertEqual(gated_auto.exception.visibility, "gated")
         with mock.patch("rb_service.hub._get", return_value=response({"sha": A})):
             self.assertEqual(curated._resolve("a/b"), A)
         with mock.patch(
@@ -242,6 +256,17 @@ class CuratedTests(unittest.TestCase):
             now=NOW,
         )
         self.assertEqual(result["unavailable"], 1)
+
+    def test_malformed_visibility_preserves_existing_visibility(self):
+        write_lists(self.folder, hf=["hf:owner/model"])
+        curated.import_curated(self.state, self.folder, source_commit="abc1234", now=NOW)
+        self.state.set_visibility("owner/model", "public", source="curated", observed_at=NOW)
+        self.state.mark_curated_checked("owner/model", NOW, now=NOW)
+        payload = json.dumps({"private": "false", "sha": A}).encode()
+        with mock.patch("rb_service.hub._get", return_value=(payload, {})):
+            result = curated.reconcile_curated(self.state, limit=1, now=NOW)
+        self.assertEqual(result["malformed"], 1)
+        self.assertEqual(self.state.repository("owner/model")["visibility"], "public")
 
     def test_real_cli_tools_lists_parse(self):
         tools = Path(__file__).resolve().parent.parent / "ops" / "tools"

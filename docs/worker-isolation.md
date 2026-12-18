@@ -5,8 +5,10 @@
 - `rb_service/isolation.py` validates a digest-pinned image, a dedicated
   internal `rb-restricted-*` network, an explicit credential-free proxy on the
   supported relay port (3128), the profile, an explicit consumer action, and a
-  complete versioned scan specification (`validate_spec` also rejects a
-  declared `action` that disagrees with the executable consumer action).
+  complete versioned scan specification (`validate_spec` accepts the
+  unversioned v1 compatibility document or `schema_version: 2`, rejects other
+  versions and rejects a declared `action` that disagrees with the executable
+  consumer action).
 - Before running, it inspects the local image platform (`docker image inspect`)
   and refuses a mismatch with the spec's `platform`.
 - The worker container keeps the existing bounds: one job, 180 s default
@@ -26,12 +28,13 @@
    split-role worker use the same Python path, so the worker no longer bypasses
    relay setup/cleanup. The relay still cannot inspect TLS contents; full
    egress qualification remains required before raising concurrency.
-   Relay containers use an explicit lifecycle (no `--rm`): cleanup always
-   attempts forced removal, verifies absence when Docker reports an
-   already-removed container, and preserves cleanup failures alongside startup
-   errors. Curated provider lookups classify authoritative 404/gated/private
-   visibility separately from malformed Hub payloads and transient transport
-   errors.
+  Relay containers use an explicit lifecycle (no `--rm`): cleanup always
+  attempts forced removal, accepts only definitive missing-container/object
+  diagnostics as absence, and preserves daemon/socket/context or ambiguous
+  cleanup failures alongside startup errors. Curated provider lookups validate
+  visibility field types, classify authoritative 404/gated/private visibility
+  separately from malformed Hub payloads and transient transport errors, and
+  preserve existing visibility on malformed responses.
 - The service host's 32 GiB free-space floor and 2 GiB pilot data threshold are
   unchanged.
 

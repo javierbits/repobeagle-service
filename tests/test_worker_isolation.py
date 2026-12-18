@@ -372,6 +372,32 @@ class LeaseAndQueueTests(unittest.TestCase):
         second_state.finish(REPO, A, second["lease"], generation=second["lease_generation"])
         self.assertEqual(self.state.queue_size(), 0)
 
+    def test_invalid_worker_spec_is_rejected_before_claim(self):
+        self.state.enqueue(REPO, A)
+        bad = {
+            "schema_version": 3,
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "ruleset": "v1",
+            "toolchain": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "args": ["--consumer", "--action", "load"],
+        }
+        with mock.patch.object(self.state, "claim", wraps=self.state.claim) as claim:
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                poller.process_queue(
+                    self.state,
+                    out_dir=self.root / "out",
+                    spec=bad,
+                    log=lambda _: None,
+                )
+            claim.assert_not_called()
+        self.assertEqual(self.state.queue_size(), 1)
+
     def test_process_queue_late_result_audits_without_moving_pointer(self):
         self.state.enqueue(REPO, A)
         other = State(self.root / "state.sqlite3")
@@ -525,11 +551,17 @@ class IsolationTests(unittest.TestCase):
             "profile": "balanced",
             "platform": "linux/arm64",
             "ruleset": "v1",
+            "toolchain": "v1",
             "policy": "builtin",
             "selection": "repository",
             "args": ["--consumer", "--action", "download"],
         }
         self.assertEqual(isolation.validate_spec(spec), spec)
+        v2_spec = dict(spec, schema_version=2)
+        self.assertEqual(isolation.validate_spec(v2_spec), v2_spec)
+        for bad_version in (3, "2", True):
+            with self.assertRaisesRegex(ValueError, "schema_version"):
+                isolation.validate_spec(dict(spec, schema_version=bad_version))
         with self.assertRaisesRegex(ValueError, "supported relay port"):
             isolation.validate_spec(dict(spec, proxy="http://rb-pilot-relay:99999"))
         with self.assertRaisesRegex(ValueError, "action must match"):
@@ -677,6 +709,23 @@ class IsolationTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=startup_cleanup_failure):
             with self.assertRaisesRegex(RuntimeError, "relay startup failed.*cleanup failed"):
                 isolation.start_relay(spec)
+        for diagnostic in (
+            b"dial unix /var/run/docker.sock: connect: no such file or directory",
+            b'context "default" not found',
+        ):
+
+            def infrastructure_failure(cmd, **kwargs):
+                if cmd[:2] in (
+                    ["docker", "stop"],
+                    ["docker", "rm"],
+                    ["docker", "inspect"],
+                ):
+                    return subprocess.CompletedProcess(cmd, 1, b"", diagnostic)
+                return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+            with mock.patch("subprocess.run", side_effect=infrastructure_failure):
+                with self.assertRaisesRegex(RuntimeError, "relay cleanup failed"):
+                    isolation.stop_relay({"name": "relay-name", "id": "container-id"})
 
     def test_scan_cleanup_runs_when_scanner_raises(self):
         td = tempfile.TemporaryDirectory()

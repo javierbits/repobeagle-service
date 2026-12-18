@@ -136,6 +136,7 @@ class RoleTests(unittest.TestCase):
             "profile": "balanced",
             "platform": "linux/arm64",
             "ruleset": "v1",
+            "toolchain": "v1",
             "policy": "builtin",
             "selection": "repository",
             "args": ["--consumer", "--action", "load"],
@@ -256,6 +257,27 @@ class RoleTests(unittest.TestCase):
                 out_dir=self.root / "raw",
                 process_fn=lambda *a, **k: {"scanned": 1},
             )
+        called = []
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                spec={
+                    "image": "scanner@sha256:" + "a" * 64,
+                    "network": "rb-restricted-test",
+                    "proxy": "http://rb-pilot-relay:3128",
+                    "profile": "balanced",
+                    "platform": "linux/arm64",
+                    "ruleset": "v1",
+                    "policy": "builtin",
+                    "selection": "repository",
+                    "args": ["--consumer", "--action", "load"],
+                    "schema_version": 3,
+                },
+                process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
+            )
+        self.assertEqual(called, [])
 
     def test_discovery_role_emits_candidates_and_health_reads(self):
         class Adapter:

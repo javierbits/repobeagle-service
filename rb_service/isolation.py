@@ -163,9 +163,18 @@ def validate_spec(spec: dict) -> dict:
         raise ValueError("expected an explicit consumer action")
     if "action" in spec and spec.get("action") != args[2]:
         raise ValueError("spec action must match consumer action")
-    from .specs import v2_canonical_document
+    from . import specs
 
-    v2_canonical_document(spec)
+    if "schema_version" in spec:
+        version = spec.get("schema_version")
+        if isinstance(version, bool) or not isinstance(version, int) or version != 2:
+            raise ValueError("unsupported worker specification schema_version")
+        specs.v2_canonical_document(spec)
+    else:
+        toolchain = spec.get("toolchain")
+        if not isinstance(toolchain, str) or not toolchain.strip():
+            raise ValueError("worker specification missing toolchain")
+        specs.fingerprint_v1(spec)
     return spec
 
 
@@ -342,7 +351,7 @@ def _relay_absent(ref: str) -> bool:
     if result.returncode == 0:
         return not result.stdout.strip()
     stderr = (result.stderr or b"").decode("utf-8", "replace").lower()
-    return "no such" in stderr or "not found" in stderr
+    return "no such container" in stderr or "no such object" in stderr
 
 
 def stop_relay(relay: dict) -> None:
