@@ -1,0 +1,9 @@
+{
+  "observe_only": true,
+  "admission_dry_run": true,
+  "admission_enabled": false,
+  "scan_enabled": false,
+  "publish_enabled": false,
+  "webhook_enabled": false,
+  "notify_enabled": false
+}

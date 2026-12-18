@@ -1,0 +1,620 @@
+import hashlib
+import http.client
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from ops import backup as backup_mod
+from ops import gc as gc_mod
+from ops import restore as restore_mod
+from rb_service import alerts, cost, deploy, health, metrics, modes, pilot, publish
+from rb_service.db import State
+from rb_service.observe import SCHEMA as OBSERVE_SCHEMA
+from rb_service.publish import Publisher
+from rb_service.sources import target, legacy
+
+REPO = "owner/model"
+A = "a" * 40
+B = "b" * 40
+NOW = "2026-12-17T12:00:00Z"
+NOW_EPOCH = 1797508800.0  # 2026-12-17T12:00:00Z
+
+
+def raw_report(repo=REPO, sha=A):
+    return json.dumps(
+        {
+            "schema": "report",
+            "schema_version": 2,
+            "verdict": "YELLOW",
+            "risk": "YELLOW",
+            "action": "download",
+            "decision": {"outcome": "REVIEW", "action": "download", "missing_checks": []},
+            "findings": [{"rule": "r", "severity": "medium", "title": "t", "file": "f.py", "line": 1}],
+            "meta": {
+                "target": target(repo),
+                "commit": sha,
+                "scanned_at": "2026-12-17T10:00:00Z",
+                "complete": True,
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "tools": {"agent": {"ok": True}},
+            },
+        }
+    ).encode()
+
+
+class HealthTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def test_components_fresh_stale_queue_and_no_work(self):
+        self.state.set_meta("last_poll:legacy", NOW)
+        self.state.record_observation(REPO, A, observed_at=NOW)
+        self.state.enqueue(REPO, A)
+        result = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            max_age=1500, goal_queue_age=900, disk_reserve_gib=0,
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["components"]["queue"]["ready"], 1)
+        self.assertFalse(result["components"]["discovery"]["no_work"])
+        # Empty queue is no_work, not stale.
+        self.state.conn.execute("DELETE FROM queue")
+        self.state.conn.commit()
+        result2 = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            max_age=1500, disk_reserve_gib=0,
+        )
+        self.assertTrue(result2["components"]["queue"]["no_work"])
+        self.assertTrue(result2["components"]["queue"]["ok"])
+        # Oldest ready work exceeds goal.
+        with self.state.conn:
+            self.state.conn.execute(
+                "INSERT INTO queue(repo,sha,enqueued_at,spec) VALUES(?,?,?,?)",
+                (REPO, A, "2026-12-17T10:00:00Z", "legacy"),
+            )
+        old = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            max_age=1500, goal_queue_age=900, disk_reserve_gib=0,
+        )
+        self.assertIn("oldest_ready_exceeded", old["reasons"])
+        # Failed jobs and expired leases.
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE queue SET failure='boom',lease='x',expires='2026-12-17T10:00:00Z'"
+            )
+        bad = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            max_age=1500, disk_reserve_gib=0,
+        )
+        self.assertIn("failed_jobs", bad["reasons"])
+        # Discovery stale.
+        self.state.set_meta("last_poll:legacy", "2020-01-01T00:00:00Z")
+        stale = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            max_age=1500, disk_reserve_gib=0,
+        )
+        self.assertIn("discovery_stale", stale["reasons"])
+        # Storage hold and image unavailable.
+        hold = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=10**9,
+            image="img@sha256:" + "a" * 64,
+            image_inspector=lambda image: False,
+        )
+        self.assertIn("storage_hold", hold["reasons"])
+        self.assertIn("image_unavailable", hold["reasons"])
+
+    def test_signed_generation_observer_and_alert_state(self):
+        site = self.root / "site" / "v1"
+        site.mkdir(parents=True)
+        manifest = {
+            "schema": "catalog-manifest",
+            "freshness": {
+                "as_of": NOW,
+                "expires_at": "2026-12-17T13:00:00Z",
+                "signed_manifest": "manifests/abc.json",
+            },
+        }
+        (site / "manifest.json").write_text(json.dumps(manifest))
+        self.state.set_meta("last_poll:legacy", NOW)
+        self.state.record_observation(REPO, A, observed_at=NOW)
+        ok = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+        )
+        self.assertTrue(ok["components"]["signed_generation"]["ok"])
+        # Unsigned or expired generations fail when signed is required.
+        manifest["freshness"]["signed_manifest"] = None
+        (site / "manifest.json").write_text(json.dumps(manifest))
+        unsigned = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+        )
+        self.assertIn("unsigned_generation", unsigned["reasons"])
+        manifest["freshness"]["signed_manifest"] = "manifests/abc.json"
+        manifest["freshness"]["expires_at"] = "2026-12-17T11:00:00Z"
+        (site / "manifest.json").write_text(json.dumps(manifest))
+        expired = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, require_signed=True,
+        )
+        self.assertIn("signed_generation_expired", expired["reasons"])
+        # Observer transitions to completed at its planned end.
+        obs = self.root / "observations.sqlite3"
+        conn = sqlite3.connect(obs)
+        conn.executescript(OBSERVE_SCHEMA)
+        started = int(NOW_EPOCH) - 8 * 86400
+        conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (started, started))
+        conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,NULL,0)", (started,))
+        conn.commit()
+        conn.close()
+        done = health.components(
+            self.state.conn, "legacy", root=self.root, observer_db=obs, now=NOW,
+            disk_reserve_gib=0,
+        )
+        self.assertEqual(done["components"]["observer"]["status"], "completed")
+        self.assertTrue(done["components"]["observer"]["ok"])
+        # Alert delivery failure is surfaced.
+        alert_fail = health.components(
+            self.state.conn, "legacy", root=self.root, now=NOW,
+            disk_reserve_gib=0, alert_state={"ok": False, "reason": "delivery_failed"},
+        )
+        self.assertIn("delivery_failed", alert_fail["reasons"])
+
+    def test_pilot_livez_and_readyz_over_http(self):
+        self.state.set_meta("last_poll:legacy", NOW)
+        self.state.record_observation(REPO, A, observed_at=NOW)
+        (self.root / "spec.json").write_text(
+            json.dumps(
+                {
+                    "image": "img@sha256:" + "a" * 64,
+                    "ruleset": "r",
+                    "toolchain": "v1",
+                    "profile": "balanced",
+                    "policy": "builtin",
+                    "selection": "repository",
+                    "platform": "linux/arm64",
+                    "args": ["--consumer", "--action", "download"],
+                }
+            )
+        )
+        # Build a minimal site manifest so readiness can evaluate.
+        site = self.root / "site" / "v1"
+        site.mkdir(parents=True)
+        (site / "manifest.json").write_text(
+            json.dumps({"freshness": {"as_of": NOW, "expires_at": None}})
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), pilot.Handler)
+        server.root = self.root
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        port = server.server_address[1]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/livez", headers={"Host": "127.0.0.1:8787"})
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        self.assertEqual(response.status, 200)
+        self.assertTrue(body["live"])
+        conn.request("GET", "/readyz", headers={"Host": "127.0.0.1:8787"})
+        response = conn.getresponse()
+        body = json.loads(response.read())
+        self.assertIn(response.status, (200, 503))
+        self.assertIn("components", body)
+        # Host restriction remains enforced.
+        conn.request("GET", "/livez", headers={"Host": "evil.example"})
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
+
+class AlertTests(unittest.TestCase):
+    def test_rules_evaluate_and_security_failures_block_promotion(self):
+        status = {
+            "updated": "2026-12-17T10:00:00Z",
+            "discovery_gap_seconds": 2000,
+            "provider_failure_count": 2,
+            "oldest_queue_seconds": 2000,
+            "failed_jobs": 1,
+            "missing_tools": ["osv"],
+            "storage_hold": True,
+            "backup": {"ok": False, "reason": "failed"},
+            "expired_evidence": True,
+            "verifier": {"ok": False, "reason": "bad_signature"},
+            "signing": {"ok": False, "reason": "key_missing"},
+        }
+        found = alerts.evaluate_alerts(status, now=NOW_EPOCH + 5000)
+        rules = {a["rule"] for a in found}
+        self.assertTrue(
+            {
+                "heartbeat_missing",
+                "discovery_gap",
+                "provider_outage",
+                "oldest_ready_exceeded",
+                "retries_exhausted",
+                "missing_mandatory_tool",
+                "disk_below_reserve",
+                "backup_failed",
+                "evidence_expired",
+                "verifier_failure",
+                "signing_failure",
+            }
+            <= rules
+        )
+        blocking = {a["rule"] for a in found if a["stop_promotion"]}
+        self.assertEqual(blocking, {"verifier_failure", "signing_failure"})
+
+    def test_dedupe_quiet_period_recovery_fake_sink_and_disabled(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        manager = alerts.AlertManager(root / "alerts.sqlite3", state_path=root / "alerts.json")
+        self.addCleanup(manager.close)
+        sent = []
+        sink = lambda alert, event: sent.append((alert["rule"], event)) or True
+        status = {
+            "updated": "2026-12-17T10:00:00Z",
+            "verifier": {"ok": False, "reason": "bad"},
+        }
+        found = alerts.evaluate_alerts(status, now=NOW_EPOCH)
+        first = manager.process(found, now=NOW_EPOCH, sink=sink)
+        self.assertTrue(first["promote_blocked"])
+        self.assertEqual(sent, [("heartbeat_missing", "fired"), ("verifier_failure", "fired")])
+        # Same alerts within quiet period are deduplicated.
+        sent.clear()
+        manager.process(found, now=NOW_EPOCH + 10, sink=sink)
+        self.assertEqual(sent, [])
+        # Reminder after quiet period.
+        manager.process(found, now=NOW_EPOCH + 4000, sink=sink)
+        self.assertEqual({e for _, e in sent}, {"reminder"})
+        # Recovery is delivered once.
+        sent.clear()
+        manager.process([], now=NOW_EPOCH + 4010, sink=sink)
+        self.assertEqual({e for _, e in sent}, {"resolved"})
+        state = json.loads((root / "alerts.json").read_bytes())
+        self.assertTrue(state["ok"])
+        self.assertEqual(state["active_alerts"], 0)
+        # Disabled sink records state without sending.
+        sent.clear()
+        summary = manager.process(found, now=NOW_EPOCH + 5000, sink=None)
+        self.assertFalse(summary["sink_enabled"])
+        self.assertEqual(sent, [])
+        # Sink failure is recorded and health state becomes not ok.
+        manager.process([], now=NOW_EPOCH + 5001, sink=sink)
+        failing = lambda alert, event: (_ for _ in ()).throw(RuntimeError("down"))
+        manager.process(found, now=NOW_EPOCH + 6000, sink=failing)
+        state = json.loads((root / "alerts.json").read_bytes())
+        self.assertFalse(state["ok"])
+        self.assertEqual(state["last_failure"], "delivery_failed")
+
+
+class MetricsTests(unittest.TestCase):
+    def test_record_aggregate_percentiles_and_prune(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        for i in range(5):
+            metrics.record_pass(
+                conn,
+                {
+                    "role": "worker",
+                    "provider": "huggingface",
+                    "action": "download",
+                    "started_at": f"2026-12-17T10:0{i}:00Z",
+                    "ended_at": f"2026-12-17T10:0{i}:30Z",
+                    "wall_seconds": 10 + i,
+                    "cpu_seconds": 2,
+                    "memory_peak_bytes": 1024,
+                    "payload_bytes": 1000,
+                    "jobs_completed": 2,
+                    "wait_seconds": float(i * 10),
+                    "publication_lag_seconds": float(i * 5),
+                    "review_age_seconds": 30.0,
+                    "missing_checks": 1,
+                    "catalog_rewrites": 3,
+                    "rate_limits": 1,
+                    "signing_failures": 0,
+                    "transfer_bytes": 500,
+                    "transfer_cost": 0.01,
+                    "tool_gaps": ["osv"],
+                    "failure_class": "transient" if i == 0 else None,
+                },
+            )
+        result = metrics.aggregate(conn)
+        overall = result["overall"]
+        self.assertEqual(overall["passes"], 5)
+        self.assertEqual(overall["jobs_completed"], 10)
+        self.assertEqual(overall["wait_seconds"]["median"], 20.0)
+        self.assertEqual(overall["wait_seconds"]["p95"], 40.0)
+        self.assertEqual(overall["missing_checks_total"], 5)
+        self.assertEqual(overall["tool_gaps"], ["osv"])
+        self.assertEqual(overall["failure_classes"], ["transient"])
+        self.assertIn("huggingface", result["by_provider"])
+        self.assertIn("download", result["by_action"])
+        # Invalid labels/numbers rejected.
+        with self.assertRaises(ValueError):
+            metrics.record_pass(conn, {"role": "bad role with spaces"})
+        with self.assertRaises(ValueError):
+            metrics.record_pass(conn, {"role": "worker", "wall_seconds": -1})
+        # Prune old records.
+        pruned = metrics.prune(conn, 1, now="2026-12-20T00:00:00Z")
+        self.assertEqual(pruned, 5)
+
+
+class DeployTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.src = self.root / "src"
+        (self.src / "rb_service").mkdir(parents=True)
+        (self.src / "ops" / "tools").mkdir(parents=True)
+        (self.src / "rb_service" / "x.py").write_text("VALUE = 1\n")
+        (self.src / "ops" / "spec.json").write_text('{"image":"i"}\n')
+        (self.src / "ops" / "run.sh").write_text("#!/bin/bash\n")
+        (self.src / "ops" / "unit.service").write_text("[Service]\n")
+        (self.src / "ops" / "tools" / "index-repos.txt").write_text("a/b\n")
+
+    def test_stage_verify_switch_rollback_and_refusals(self):
+        data = self.root / "data"
+        data.mkdir()
+        (data / "spec.json").write_text('{"image":"i"}\n')
+        rel1 = data / "releases" / "r1"
+        manifest = deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z")
+        self.assertEqual(manifest["commit"], "abc1234")
+        self.assertEqual(deploy.verify_release(rel1)["commit"], "abc1234")
+        deploy.check_spec(rel1, data / "spec.json")
+        # Spec mismatch refused.
+        (data / "spec.json").write_text('{"image":"other"}\n')
+        with self.assertRaisesRegex(ValueError, "spec mismatch"):
+            deploy.check_spec(rel1, data / "spec.json")
+        (data / "spec.json").write_text('{"image":"i"}\n')
+        # Tampered, missing and unknown files refused.
+        (rel1 / "rb_service" / "x.py").write_text("VALUE = 2\n")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            deploy.verify_release(rel1)
+        (rel1 / "rb_service" / "x.py").write_text("VALUE = 1\n")
+        (rel1 / "unknown.txt").write_text("x")
+        with self.assertRaisesRegex(ValueError, "unknown file"):
+            deploy.verify_release(rel1)
+        (rel1 / "unknown.txt").unlink()
+        (rel1 / "ops" / "run.sh").unlink()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            deploy.verify_release(rel1)
+        # Re-stage clean release and switch/rollback.
+        import shutil
+
+        shutil.rmtree(rel1)
+        deploy.stage_release(self.src, rel1, commit="abc1234", created_at="2026-12-17T00:00:00Z")
+        rel2 = data / "releases" / "r2"
+        deploy.stage_release(self.src, rel2, commit="def5678")
+        (data / "app").mkdir()  # legacy app copy blocks unmanaged switch
+        with self.assertRaisesRegex(ValueError, "legacy app"):
+            deploy.switch_release(data, "r2")
+        (data / "app").rmdir()
+        deploy.switch_release(data, "r2")
+        self.assertTrue((data / "current").is_symlink())
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        deploy.rollback_release(data, "r1")
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+
+    def test_role_units_modes_and_scripts(self):
+        repo = Path(__file__).resolve().parent.parent
+        modes_example = json.loads((repo / "ops" / "modes.example.json").read_bytes())
+        for flag in modes.OUTWARD_FLAGS:
+            self.assertFalse(modes_example[flag])
+        self.assertTrue(modes_example["observe_only"])
+        for role in ("discovery", "admission", "scan", "staging", "health"):
+            service = (repo / "ops" / f"repobeagle-{role}.service").read_text()
+            timer = (repo / "ops" / f"repobeagle-{role}.timer").read_text()
+            self.assertIn("WorkingDirectory=%h/.local/share/repobeagle-service/current", service)
+            self.assertIn("RB_SERVICE_MODE_FILE=", service)
+            self.assertIn("NoNewPrivileges=true", service)
+            self.assertIn("MemoryMax=", service)
+            self.assertIn("UMask=0077", service)
+            self.assertIn("rb_service.roles", service)
+            self.assertIn("[Timer]", timer)
+        import subprocess
+
+        self.assertEqual(subprocess.run(["bash", "-n", str(repo / "ops" / "upgrade.sh")]).returncode, 0)
+        upgrade = (repo / "ops" / "upgrade.sh").read_text()
+        self.assertIn("rb_service.deploy", upgrade)
+        self.assertIn("rb_service.migrate", upgrade)
+        self.assertIn("flock -n 9", upgrade)
+
+
+class BackupRestoreGcCostTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.data = self.root / "data"
+        self.data.mkdir()
+        self.state = State(self.data / "state.sqlite3")
+        self.addCleanup(self.state.close)
+        self.state.record_observation(REPO, A, observed_at="2026-12-17T10:00:00Z")
+        self.state.enqueue(REPO, A)
+        raw = raw_report()
+        raw_digest = hashlib.sha256(raw).hexdigest()
+        self.raw_path = self.data / "raw" / "results" / "owner" / "model" / A / "r.json"
+        self.raw_path.parent.mkdir(parents=True)
+        self.raw_path.write_bytes(raw)
+        self.state.record_scan(
+            repo=REPO,
+            sha=A,
+            scanned_at="2026-12-17T10:00:00Z",
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": raw_digest},
+            verdict="YELLOW",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/owner/model/" + A + "/r.json",
+        )
+        (self.data / "spec.json").write_text(json.dumps({"image": "i"}))
+        # Publisher DB + site.
+        self.site = self.data / "site"
+        self.pub = Publisher(self.data / "vault" / "publisher.sqlite3", self.site)
+        self.pub.observe(REPO, A)
+        path = f"evidence/huggingface.co/owner/model/{A}/{raw_digest}.json"
+        self.pub._add(REPO, A, raw, b"sig", path, alias=legacy(REPO))
+        rid = self.pub.db.execute(
+            "SELECT id FROM evidence WHERE report=?", (raw_digest,)
+        ).fetchone()[0]
+        with self.pub.db:
+            self.pub.db.execute("UPDATE catalog SET chosen=?,dirty=1 WHERE repo=?", (rid, REPO))
+        self.pub.render()
+        self.pub.db.close()
+        # Observer DB.
+        self.observer = self.root / "observer"
+        self.observer.mkdir()
+        conn = sqlite3.connect(self.observer / "observations.sqlite3")
+        conn.executescript(OBSERVE_SCHEMA)
+        conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (int(NOW_EPOCH), int(NOW_EPOCH)))
+        conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,NULL,0)", (int(NOW_EPOCH),))
+        conn.commit()
+        conn.close()
+
+    def test_backup_restore_rehearsal_corruption_and_lock(self):
+        dest = self.root / "backups"
+        dest.mkdir()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            result = backup_mod.backup(
+                self.data, dest, observer_dir=self.observer, source_commit="abc1234",
+                now="2026-12-17T12:00:00Z",
+            )
+        self.assertTrue(result["observer_included"])
+        self.assertTrue(result["signed"])
+        backup_dir = Path(result["backup"])
+        restored = self.root / "restored"
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            report = restore_mod.rehearse(backup_dir, restored)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["rerender"]["files_written"], 0)
+        self.assertEqual(report["synthetic"]["repos_rendered"], 1)
+        self.assertEqual(report["queue"]["queued"], 1)
+        self.assertEqual(report["databases"]["state.sqlite3"]["scans"], 1)
+        # Corrupted file and missing file fail verification.
+        corrupt = self.root / "corrupt"
+        import shutil
+
+        shutil.copytree(backup_dir, corrupt)
+        (corrupt / "spec.json").write_text("{}")
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                restore_mod.rehearse(corrupt, self.root / "restore2")
+        missing = self.root / "missing"
+        shutil.copytree(backup_dir, missing)
+        (missing / "spec.json").unlink()
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "test-key"}):
+            with self.assertRaisesRegex(ValueError, "inventory mismatch"):
+                restore_mod.rehearse(missing, self.root / "restore3")
+        # Wrong signing key fails.
+        with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "wrong"}):
+            with self.assertRaisesRegex(ValueError, "signature mismatch"):
+                restore_mod.rehearse(backup_dir, self.root / "restore4")
+        # Writer lock blocks backup.
+        import fcntl
+
+        lock = (self.data / "writer.lock").open("a+")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "writer is busy"):
+                backup_mod.backup(self.data, dest, observer_dir=self.observer)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+
+    def test_gc_dry_run_backup_gate_grace_and_holds(self):
+        old = self.site / "evidence" / "old.json"
+        new = self.site / "evidence" / "new.json"
+        hold = self.site / "evidence" / "held.json"
+        old.parent.mkdir(parents=True, exist_ok=True)
+        for p in (old, new, hold):
+            p.write_bytes(b"{}")
+        old_time = 1797500000.0 - 10 * 86400
+        for p in (old, hold):
+            os.utime(p, (old_time, old_time))
+        os.utime(new, (1797500000.0, 1797500000.0))
+        report = gc_mod.collect(
+            self.site,
+            pub_db=self.data / "vault" / "publisher.sqlite3",
+            now=1797500000.0,
+            holds=["evidence/held.json"],
+        )
+        paths = {c["path"] for c in report["candidates"]}
+        self.assertIn("evidence/old.json", paths)
+        self.assertNotIn("evidence/new.json", paths)
+        self.assertNotIn("evidence/held.json", paths)
+        self.assertTrue(old.exists())
+        with self.assertRaisesRegex(ValueError, "verified backup"):
+            gc_mod.collect(
+                self.site,
+                pub_db=self.data / "vault" / "publisher.sqlite3",
+                apply=True,
+                backup_verified=False,
+                now=1797500000.0,
+            )
+        applied = gc_mod.collect(
+            self.site,
+            pub_db=self.data / "vault" / "publisher.sqlite3",
+            apply=True,
+            backup_verified=True,
+            now=1797500000.0,
+            holds=["evidence/held.json"],
+        )
+        self.assertEqual(applied["deleted"], ["evidence/old.json"])
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertTrue(hold.exists())
+
+    def test_cost_estimate_and_quota(self):
+        usage = cost.Usage(
+            retained_history_gb=100,
+            replicas=2,
+            backups_gb=50,
+            logs_gb=10,
+            put_requests=1_000_000,
+            get_requests=5_000_000,
+            list_requests=100_000,
+            api_requests=100_000,
+            egress_gb=500,
+            cpu_hours=100,
+            burst_egress_gb=50,
+            abuse_margin=0.1,
+        )
+        estimate = cost.estimate_monthly_cost(usage)
+        self.assertGreater(estimate["monthly_total"], 0)
+        breakdown = estimate["breakdown"]
+        self.assertAlmostEqual(
+            sum(breakdown.values()), estimate["monthly_total"], places=4
+        )
+        quota = cost.Quota(
+            max_storage_gb=150, max_egress_gb=400, max_cpu_hours=50, max_monthly_cost=1
+        )
+        with self.assertRaises(cost.QuotaExceeded) as ctx:
+            cost.enforce_quota(usage, quota)
+        self.assertEqual(ctx.exception.reason, "storage_quota")
+        for reason, q in (
+            ("egress_quota", cost.Quota(max_egress_gb=400)),
+            ("cpu_quota", cost.Quota(max_cpu_hours=50)),
+            ("cost_quota", cost.Quota(max_monthly_cost=1)),
+        ):
+            with self.assertRaises(cost.QuotaExceeded) as ctx:
+                cost.enforce_quota(usage, q)
+            self.assertEqual(ctx.exception.reason, reason)
+
+
+if __name__ == "__main__":
+    unittest.main()

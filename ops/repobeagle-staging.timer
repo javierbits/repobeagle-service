@@ -1,0 +1,11 @@
+[Unit]
+Description=RepoBeagle staging publisher pass
+
+[Timer]
+OnStartupSec=1min
+OnUnitInactiveSec=2min
+AccuracySec=15s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

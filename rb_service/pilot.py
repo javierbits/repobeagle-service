@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
-from .health import measure
+from .health import components_from_path, measure
 from .publish import atomic, encode
 from .scheduler import spec_id
 
@@ -43,6 +43,39 @@ def heartbeat(root):
         return {"ok": False, "reasons": ["heartbeat_missing"]}
 
 
+def readiness(root):
+    root = Path(root).resolve()
+    db_path = root / "state.sqlite3"
+    spec_path = root / "spec.json"
+    if not db_path.is_file() or not spec_path.is_file():
+        return {
+            "ok": False,
+            "ready": False,
+            "live": True,
+            "reasons": ["missing_state_or_spec"],
+        }
+    try:
+        spec = json.loads(spec_path.read_bytes())
+        image = spec.get("image") if isinstance(spec, dict) else None
+        return components_from_path(
+            db_path,
+            spec_id(spec_path),
+            root=root,
+            observer_db=os.getenv("RB_OBSERVER_DB"),
+            alert_state=root / "alerts.json",
+            image=image,
+            require_signed=os.getenv("RB_REQUIRE_SIGNED") == "1",
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return {
+            "ok": False,
+            "ready": False,
+            "live": True,
+            "reasons": ["readiness_error"],
+            "error": type(exc).__name__,
+        }
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
@@ -52,6 +85,23 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/healthz":
             data = heartbeat(self.server.root)
             self.send_response(200 if data["ok"] else 503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(encode(data))
+            return
+        if self.path == "/livez":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if self.command == "GET":
+                self.wfile.write(encode({"ok": True, "live": True}))
+            return
+        if self.path == "/readyz":
+            data = readiness(self.server.root)
+            self.send_response(200 if data.get("ok") else 503)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
