@@ -268,10 +268,13 @@ branches before this handback:
   when a submitted object becomes invalid during late reads; submitted
   `head_generation` must normalize to a non-negative integer (integer strings
   accepted, fractional values rejected) in fresh and recovery paths.
+- **Twenty-eighth Codex review findings:** `record_approval` and
+  `attempt_bindings` require exact positive integer attempt IDs and exact
+  non-negative integer head generations instead of truncating fractions.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **270 tests passed on Python 3.11 and
+- Local full suite after final edits: **271 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline
