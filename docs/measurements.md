@@ -83,6 +83,7 @@ made.
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
 - Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
-  3.12 locally (`python3.11 -m unittest discover -s tests`,
+  3.12 locally; current main after PRs #46–#48: 296 tests passing on both
+  interpreters (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
 - Use `gh pr checks NUMBER` or `gh run list --branch main` for current CI results.

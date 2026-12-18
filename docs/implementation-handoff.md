@@ -1,9 +1,11 @@
 # RepoBeagle Service implementation handoff
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
-Status update: stacked PRs and follow-up docs merges are on main; the repository
-is public under Apache-2.0. No production cutover, DNS/TLS change, paid
-infrastructure or live notification channel was performed; the service host
+Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#48
+(issues #43–#45 closed) are on main; main has 296 offline tests passing on
+Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
+cutover, DNS/TLS change, paid infrastructure or live notification channel was
+performed; the service host
 remains on the baseline deployment. See `docs/progress-checklist.md` and
 `docs/open-source.md` for current state.
 
@@ -52,6 +54,9 @@ original stack):
 | #34 | `feat/read-api-site` | `feat/signed-release` | PR G: incremental read API, prefix search shards and report pages |
 | #35 | `feat/operations` | `feat/read-api-site` | PR H: operating the service 24/7 |
 | #36 | `feat/shadow-gates` | `feat/operations` | PR I: shadow comparison, go/no-go gates and cutover/rollback runbook |
+| #46 | `feat/rehearsal-evidence` | `main` | Release evidence templates, bundle sealing and go/no-go CLI |
+| #47 | `fix/upgrade-recovery` | `main` | Signed backup/upgrade recovery, rollback compensation and descriptor-bound release operations |
+| #48 | `feat/curated-worker-integration` | `main` | Curated bootstrap, managed relay, strict worker spec and provider outcomes |
 
 CI repair commits were propagated to earlier PR branches (migration test uses
 current schema version; publisher creates DB parent; backup reserve override
@@ -316,8 +321,9 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 ### Original offline snapshot
 
-- Local full suite after final edits: **272 tests passed on Python 3.11 and
-  3.12** (`python3.11 -m unittest discover -s tests`,
+- Local full suite after final edits: **296 tests passed on main on Python 3.11
+  and 3.12** after PRs #46–#48 (original stack snapshot: 272 tests;
+  `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. Baseline
   was 25 tests.

@@ -21,15 +21,17 @@ identity, restore/cutover on live state) remains open and is listed below.
 | 11 / PR H | 24/7 operations, monitoring, backup, DR, cost | #26, PR #35 | done (component offline); live channel/deployment open | `/livez` `/readyz` components (checkpoint discovery, verified signed generation), scheduled health role writes heartbeat/metrics/alerts, verified git deploy provenance, release-id validation, writer-fenced migrations, backup/restore signature+required-DB policy, GC dry-run, cost model; 11+ tests; runbooks |
 | 12 / PR I | Shadow comparison and release gates | #27, PR #36 | comparison/gates implemented; real shadow refresh open | `shadow.py` + 13 tests; rehearsal matrix; go/no-go blockers; no production change |
 | 13 | Optional clients, watches, lineage, open-source readiness | #11 / open-source docs | open-source readiness documented; optional clients/watches/lineage not started | LICENSE, NOTICE, SECURITY.md, CONTRIBUTING.md, docs/open-source.md; public repo + branch protection; clients/watches/lineage require stable trust contract |
-| 14 | Test matrix and handback | this doc + handoff | done (offline) | Original 272-test snapshot on Python 3.11 and 3.12, see handoff §3 for CI; edge-case fixtures per area; definition-of-done notes per PR |
+| 14 | Test matrix and handback | this doc + handoff | done (offline) | Original 272-test snapshot; current main 296 tests on Python 3.11 and 3.12 after PRs #46–#48; edge-case fixtures per area; definition-of-done notes per PR |
+| Post-review A–C | Rehearsal evidence/gates, upgrade recovery, curated worker integration | #43–#45, PRs #46–#48 | merged | Independent Codex review approved exact commits after seven rounds; 296 tests on main (3.11/3.12); issues #43–#45 closed |
 | Post-review hardening | Independent review findings H1–H13 / M1–M6 / minors | PR #36 | implemented, check current head | Public projection on new evidence, exact approval bindings/revocation, discovery boundary/CAS, signed-generation verification, scheduled health, backup policy, migration fence, git deploy provenance, pointer rollback, observation completion, verifier cache identity, render/search honesty; tests added |
 | 15 | Copy-ready prompt | — | executed | Work implemented across PRs; see implementation handoff |
 
 ## Explicitly not done / open
 
-- PRs #16/#18/#28–#36 and follow-up docs merges are merged; repository is public
-  under Apache-2.0 with branch protection. No production cutover, DNS/TLS change,
-  paid infrastructure or live alert channel.
+- PRs #16/#18/#28–#36 and follow-up docs merges plus PRs #46–#48 are merged; issues #43–#45 are
+  closed; repository is public
+  under Apache-2.0 with branch protection. No production cutover, DNS/TLS
+  change, paid infrastructure or live alert channel.
 - No live shadow cycle against a scheduled legacy refresh.
 - Production signing identity/rotation/dual-read not approved.
 - OSV/trust gaps in the pilot remain partial until offline advisory snapshot /
