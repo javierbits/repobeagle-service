@@ -390,6 +390,9 @@ See `docs/measurements.md`. Summary:
   932 MiB peak RSS) / 0.195 s (100k, 357 SQL, 341 rows examined, 911 MiB peak
   RSS). A change still loads the affected legacy bucket and search prefix
   (worst-case prefix distributions grow with catalog size; no O(1) claim).
+  Final review hardening added shard-content validation to each render; no-op
+  was re-measured at 1k (0.003 s) and 10k (0.0249 s), while the 100k row above
+  predates that validation and was not re-run.
 
 ## 5. What is actually deployed and running
 
