@@ -1,0 +1,154 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from rb_service import curated
+from rb_service.db import State
+
+A = "a" * 40
+B = "b" * 40
+NOW = "2026-12-17T10:00:00Z"
+LATER = "2026-12-18T10:00:00Z"
+
+
+def write_lists(folder: Path, repos=(), hf=(), ms=()):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "index-repos.txt").write_text("\n".join(repos) + "\n")
+    (folder / "index-huggingface.txt").write_text("\n".join(hf) + "\n")
+    (folder / "index-modelscope.txt").write_text("\n".join(ms) + "\n")
+
+
+class CuratedTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.folder = self.root / "tools"
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def test_parse_provenance_and_require_commit(self):
+        write_lists(
+            self.folder,
+            repos=["owner/repo  # comment", "https://github.com/other/repo"],
+            hf=["hf:owner/model", "owner/model"],
+            ms=["ms:owner/model"],
+        )
+        sources, proposed = curated.parse_lists(self.folder)
+        self.assertEqual(len(sources), 3)
+        self.assertTrue(all(len(s["digest"]) == 64 for s in sources))
+        self.assertIn("owner@github.com/repo", proposed)
+        self.assertIn("other@github.com/repo", proposed)
+        self.assertIn("owner/model", proposed)
+        self.assertIn("owner@modelscope.ai/model", proposed)
+        # Duplicate canonical identity is deduplicated.
+        self.assertEqual(proposed["owner/model"], "huggingface")
+        with self.assertRaises(ValueError):
+            curated.import_curated(self.state, self.folder, source_commit="")
+
+    def test_membership_diff_removal_review_next_due_and_reinstatement(self):
+        write_lists(
+            self.folder,
+            repos=["owner/a", "owner/b"],
+            hf=["hf:owner/model"],
+        )
+        first = curated.import_curated(
+            self.state, self.folder, source_commit="abc1234", now=NOW
+        )
+        self.assertEqual(sorted(first["added"]), sorted([
+            "owner@github.com/a", "owner@github.com/b", "owner/model"
+        ]))
+        self.assertEqual(first["removed"], [])
+        members = {r["repo"]: r for r in self.state.curated_members()}
+        self.assertEqual(members["owner/model"]["state"], "active")
+        self.assertEqual(members["owner/model"]["next_due"], NOW)
+
+        # Mark one member checked in the future; reordering/adding lists must not skip it.
+        self.state.mark_curated_checked("owner/model", LATER, now=NOW)
+        write_lists(
+            self.folder,
+            repos=["owner/new", "owner/a"],
+            hf=["hf:owner/model"],
+        )
+        diff = curated.diff_membership(
+            self.state, curated.parse_lists(self.folder)[1]
+        )
+        self.assertEqual(diff["added"], ["owner@github.com/new"])
+        self.assertEqual(diff["removed"], ["owner@github.com/b"])
+        second = curated.import_curated(
+            self.state, self.folder, source_commit="def5678", now=NOW
+        )
+        self.assertEqual(second["added"], ["owner@github.com/new"])
+        self.assertEqual(second["removed"], ["owner@github.com/b"])
+        members = {r["repo"]: r for r in self.state.curated_members()}
+        # Removed entry enters review, is not deleted, and preserves history.
+        self.assertEqual(members["owner@github.com/b"]["state"], "review_removed")
+        self.assertEqual(members["owner@github.com/b"]["removed_at"], NOW)
+        self.assertIsNone(members["owner@github.com/b"]["next_due"])
+        # Existing checked entry keeps its next_due.
+        self.assertEqual(members["owner/model"]["next_due"], LATER)
+
+        # Re-adding a removed entry reinstates it.
+        write_lists(
+            self.folder,
+            repos=["owner/new", "owner/a", "owner/b"],
+            hf=["hf:owner/model"],
+        )
+        third = curated.import_curated(
+            self.state, self.folder, source_commit="9999999", now=NOW
+        )
+        self.assertEqual(third["reinstated"], ["owner@github.com/b"])
+        members = {r["repo"]: r for r in self.state.curated_members()}
+        self.assertEqual(members["owner@github.com/b"]["state"], "active")
+        self.assertIsNone(members["owner@github.com/b"]["removed_at"])
+
+    def test_reconcile_observes_without_enqueueing_and_round_robins(self):
+        write_lists(
+            self.folder,
+            repos=["owner/a", "owner/b"],
+            hf=["hf:owner/model"],
+        )
+        curated.import_curated(self.state, self.folder, source_commit="abc1234", now=NOW)
+        looked_up = []
+
+        def lookup(repo):
+            looked_up.append(repo)
+            return A if repo != "owner/model" else B
+
+        result = curated.reconcile_curated(
+            self.state, lookup=lookup, limit=2, now=NOW, interval_seconds=3600
+        )
+        self.assertEqual(result["checked"], 2)
+        self.assertEqual(result["observed"], 2)
+        self.assertEqual(len(looked_up), 2)
+        self.assertEqual(self.state.queue_size(), 0)  # discovery never enqueues
+        due = self.state.due_curated_members("2026-12-17T10:00:30Z")
+        # The remaining member is still due immediately; the checked ones are next due at +1h.
+        self.assertEqual([r["repo"] for r in due], ["owner@github.com/b"])
+        # Unavailable lookup marks visibility unavailable without deleting the member.
+        result2 = curated.reconcile_curated(
+            self.state,
+            lookup=lambda repo: (_ for _ in ()).throw(ValueError("unavailable")),
+            limit=1,
+            now="2026-12-17T10:00:30Z",
+            interval_seconds=3600,
+        )
+        self.assertEqual(result2["unavailable"], 1)
+        row = self.state.repository("owner@github.com/b")
+        self.assertEqual(row["visibility"], "unavailable")
+
+    def test_real_cli_tools_lists_parse(self):
+        tools = Path(__file__).resolve().parent.parent / "ops" / "tools"
+        sources, proposed = curated.parse_lists(tools)
+        self.assertEqual(len(sources), 3)
+        self.assertIn("javierbits@github.com/repobeagle", proposed)
+        self.assertIn("0xbyt4/LFM3-1.7B-Apple5-GGUF", proposed)
+        self.assertIn("Qwen@modelscope.ai/Qwen3-0.6B-GGUF", proposed)
+        cli_tools = Path(__file__).resolve().parent.parent.parent / "repobeagle" / "tools"
+        if cli_tools.is_dir():
+            _, full = curated.parse_lists(cli_tools)
+            self.assertGreater(len(full), 100)
+
+
+if __name__ == "__main__":
+    unittest.main()

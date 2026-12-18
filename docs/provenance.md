@@ -2,10 +2,11 @@
 
 ## Schema versions
 
-- `schema_version` lives in `meta`. Current version: **2**.
-- Fresh databases initialise directly at version 2 with `PRAGMA foreign_keys=ON`.
-- Existing version 0 (legacy Hub schema) and version 1 (pilot schema with
-  `spec` columns) are upgraded only by `python3 -m rb_service.migrate DB --apply`.
+- `schema_version` lives in `meta`. Current version: **3** (v3 adds admission/discovery/curated/manual/webhook tables; see docs/admission.md).
+- Fresh databases initialise directly at the latest version with `PRAGMA foreign_keys=ON`.
+- Existing version 0 (legacy Hub schema), version 1 (pilot schema with
+  `spec` columns) and version 2 are upgraded only by
+  `python3 -m rb_service.migrate DB --apply`.
   Opening an unmigrated or newer database fails instead of mutating it.
 - Every `State` connection enables foreign keys and refuses to open when
   `PRAGMA foreign_key_check` reports violations.

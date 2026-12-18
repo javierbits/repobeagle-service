@@ -1,0 +1,318 @@
+import hashlib
+import hmac
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from rb_service import admission, manual, modes, roles, webhook
+from rb_service.db import State
+from rb_service.providers.base import ChangePage, ChangeRecord, RepoRef, utc_iso
+
+A = "a" * 40
+B = "b" * 40
+NOW = 1800000000.0
+TS = "2026-12-17T10:00:00Z"
+
+
+class ModeTests(unittest.TestCase):
+    def test_defaults_disable_outward_actions_and_validate_file(self):
+        default = modes.load_modes()
+        self.assertTrue(default["observe_only"])
+        self.assertTrue(default["admission_dry_run"])
+        for flag in modes.OUTWARD_FLAGS:
+            self.assertFalse(default[flag])
+        self.assertEqual(modes.mode_digest(default), modes.mode_digest(dict(default)))
+        # observe_only overrides any outward flag even if explicitly enabled.
+        effective = modes.effective_modes(
+            {"observe_only": True, "scan_enabled": True, "publish_enabled": True}
+        )
+        self.assertFalse(effective["scan_enabled"])
+        self.assertFalse(effective["publish_enabled"])
+        enabled = modes.effective_modes(
+            {
+                "observe_only": False,
+                "admission_dry_run": False,
+                "admission_enabled": True,
+                "scan_enabled": True,
+            }
+        )
+        self.assertTrue(modes.role_enabled("worker", enabled))
+        self.assertFalse(modes.role_enabled("staging", enabled))
+        self.assertTrue(modes.role_enabled("health", default))
+        self.assertTrue(modes.role_enabled("discovery", default))
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "modes.json"
+            path.write_text(json.dumps({"unknown": True}))
+            with self.assertRaises(ValueError):
+                modes.load_modes(path)
+            path.write_text(json.dumps({"scan_enabled": "yes"}))
+            with self.assertRaises(ValueError):
+                modes.load_modes(path)
+            path.write_text(json.dumps({"observe_only": False, "scan_enabled": True}))
+            loaded = modes.load_modes(path)
+            self.assertTrue(loaded["scan_enabled"])
+            self.assertFalse(loaded["publish_enabled"])
+
+
+class RoleTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.root = Path(self.td.name)
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
+
+    def seed_candidate(self):
+        row = {
+            "provider": "huggingface",
+            "host": "huggingface.co",
+            "repo": "owner/model",
+            "sha": A,
+            "modified_at": utc_iso(NOW - 10),
+            "created_at": utc_iso(NOW - 100),
+            "visibility": "public",
+            "future": False,
+            "first_observed": utc_iso(NOW),
+            "sweep_id": "s1",
+            "cursor_digest": "c1",
+            "row_identity": "r1",
+            "event_key": "e1",
+        }
+        self.state.record_discovery_page(
+            "huggingface", "recent", [row],
+            cursor=None, complete_watermark=None, sweep_id="s1",
+            sweep_started=utc_iso(NOW), status="completed", reason=None,
+            check_expected=False, now=utc_iso(NOW),
+        )
+
+    def test_admission_role_defaults_to_dry_run_then_applies_when_enabled(self):
+        self.seed_candidate()
+        dry = roles.role_admission(self.state, now=NOW)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["processed"], 1)
+        self.assertEqual(dry["enqueued"], 0)
+        self.assertEqual(dry["decisions"], {"enqueue": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(self.state.admission_decisions(), [])
+
+        enabled = modes.effective_modes(
+            {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        )
+        applied = roles.role_admission(self.state, modes=enabled, now=NOW)
+        self.assertFalse(applied["dry_run"])
+        self.assertEqual(applied["enqueued"], 1)
+        self.assertEqual(self.state.queue_size(), 1)
+        self.assertEqual(len(self.state.admission_decisions()), 1)
+        self.assertEqual(self.state.list_discovery_candidates(), [])
+
+    def test_worker_and_staging_roles_are_gated(self):
+        default = modes.load_modes()
+        called = []
+        skipped = roles.role_worker(
+            self.state,
+            modes=default,
+            out_dir=self.root / "raw",
+            process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
+        )
+        self.assertEqual(skipped, {"skipped": "scan_disabled"})
+        self.assertEqual(called, [])
+        enabled = modes.effective_modes(
+            {"observe_only": False, "scan_enabled": True}
+        )
+        ran = roles.role_worker(
+            self.state,
+            modes=enabled,
+            out_dir=self.root / "raw",
+            process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
+        )
+        self.assertEqual(ran, {"scanned": 1})
+        self.assertEqual(len(called), 1)
+
+        self.assertEqual(
+            roles.role_staging(
+                self.state, modes=default, vault=self.root / "vault", out=self.root / "site"
+            ),
+            {"skipped": "publish_disabled"},
+        )
+        publish = modes.effective_modes(
+            {"observe_only": False, "publish_enabled": True}
+        )
+        staged = roles.role_staging(
+            self.state, modes=publish, vault=self.root / "vault", out=self.root / "site"
+        )
+        self.assertIn("rendered", staged)
+        self.assertTrue((self.root / "site" / "manifest.json").is_file())
+
+    def test_discovery_role_emits_candidates_and_health_reads(self):
+        class Adapter:
+            provider = "huggingface"
+            adapter_version = "fake-v1"
+
+            def list_changes(self, cursor, budget, *, limit=500):
+                return ChangePage(
+                    records=[
+                        ChangeRecord(
+                            repo=RepoRef.from_key("owner/model"),
+                            sha=A,
+                            modified_at=utc_iso(NOW - 10),
+                            created_at=utc_iso(NOW - 100),
+                            visibility="public",
+                        )
+                    ],
+                    next_cursor=None,
+                )
+
+        result = roles.role_discovery(self.state, adapter=Adapter(), now=NOW)
+        self.assertEqual(result["recent"]["status"], "completed")
+        self.assertEqual(self.state.queue_size(), 0)
+        health = roles.role_health(self.state, spec="legacy", max_age=1500, now=utc_iso(NOW))
+        self.assertIn("ok", health)
+        self.assertIn("discovery_stale", health["reasons"])
+
+
+class WebhookAndManualTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        self.state = State(Path(self.td.name) / "state.sqlite3")
+        self.addCleanup(self.state.close)
+        self.receiver = webhook.WebhookReceiver(
+            self.state, secrets=["current-secret", "previous-secret"]
+        )
+
+    def sign(self, raw, secret="current-secret"):
+        digest = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        return {"X-Hub-Signature-256": f"sha256={digest}", "X-HF-Event": "repo.update"}
+
+    def test_signature_validation_dedupe_and_hint_only(self):
+        payload = {
+            "event": "repo.update",
+            "repo": {"name": "owner/model", "url": "https://evil.example/x"},
+            "sha": B,
+            "command": "rm -rf /",
+        }
+        raw = json.dumps(payload).encode()
+        headers = self.sign(raw)
+        headers["X-HF-Delivery"] = "delivery-1"
+        status, body = self.receiver.receive(headers, raw, now=TS)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "recorded")
+        self.assertEqual(body["repo_hint"], "owner/model")
+        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(
+            self.state.conn.execute("SELECT count(*) FROM webhook_inbox").fetchone()[0], 1
+        )
+        # Duplicate delivery is acknowledged without a second durable row.
+        status2, body2 = self.receiver.receive(headers, raw, now=TS)
+        self.assertEqual((status2, body2["status"]), (200, "duplicate"))
+        self.assertEqual(
+            self.state.conn.execute("SELECT count(*) FROM webhook_inbox").fetchone()[0], 1
+        )
+        # Secret rotation accepts the previous secret too.
+        rotated = self.sign(raw, "previous-secret")
+        rotated["X-HF-Delivery"] = "delivery-2"
+        self.assertEqual(self.receiver.receive(rotated, raw)[0], 200)
+
+    def test_invalid_requests_and_oversize(self):
+        raw = b'{"event":"repo.update","repo":"owner/model"}'
+        self.assertEqual(
+            self.receiver.receive({"X-Hub-Signature-256": "sha256=" + "0" * 64, "X-HF-Event": "repo.update"}, raw)[0],
+            401,
+        )
+        self.assertEqual(
+            self.receiver.receive({"X-Hub-Signature-256": "md5=abc"}, raw)[0], 401
+        )
+        headers = self.sign(raw)
+        headers["X-HF-Event"] = "unknown.event"
+        self.assertEqual(self.receiver.receive(headers, raw)[0], 400)
+        bad_json = b"not json"
+        self.assertEqual(self.receiver.receive(self.sign(bad_json), bad_json)[0], 400)
+        small = webhook.WebhookReceiver(
+            self.state, secrets=["current-secret"], max_body_bytes=10
+        )
+        self.assertEqual(
+            small.receive(small and self.sign(b"x" * 100), b"x" * 100)[0], 413
+        )
+        # Non-canonical hint is ignored, never treated as a URL or command.
+        evil = json.dumps({"event": "repo.update", "repo": "https://evil.example/a/b"}).encode()
+        status, body = self.receiver.receive(self.sign(evil), evil)
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["repo_hint"])
+
+    def test_manual_requests_and_policy_change_invalidate_and_enqueue(self):
+        self.state.record_observation("owner/model", A, observed_at=TS)
+        self.state.register_spec({"schema_version": 2, "image": "i", "ruleset": "r", "profile": "balanced", "policy": "p", "selection": "repository", "platform": "linux/arm64", "args": ["--consumer", "--action", "download"], "toolchain": "v1"})
+        attempt = self.state.record_scan(
+            repo="owner/model",
+            sha=A,
+            scanned_at=TS,
+            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced"},
+            verdict="GREEN",
+            counts={},
+            complete=True,
+            tools_ok=True,
+            report_path="results/a.json",
+        )
+        self.state.select_assessment(
+            "owner/model",
+            action="download",
+            policy_family="builtin",
+            attempt_id=attempt,
+            spec="old-spec",
+            head_generation=1,
+        )
+        request = manual.record_request(
+            self.state,
+            request_id="req-1",
+            operator="operator",
+            reason="manual check",
+            repo="owner/model",
+            action="download",
+            spec="new-spec",
+            now=TS,
+        )
+        self.assertEqual(request["request_id"], "req-1")
+        with self.assertRaises(ValueError):
+            manual.record_request(
+                self.state,
+                request_id="req-1",
+                operator="operator",
+                reason="duplicate",
+                repo="owner/model",
+            )
+        result = manual.apply_policy_change(
+            self.state,
+            old_spec="old-spec",
+            new_spec="new-spec",
+            reason="ruleset update",
+            action="download",
+            now=TS,
+        )
+        self.assertEqual(result["assessments_marked"], 1)
+        self.assertEqual(result["jobs_enqueued"], 1)
+        assessment = self.state.current_assessment("owner/model", "download", "builtin")
+        self.assertEqual(assessment["state"], "stale")
+        # Previous evidence remains referenced.
+        self.assertEqual(assessment["chosen_evidence_id"], attempt)
+        self.assertIn("policy_changed", assessment["reason"])
+        queued = self.state.conn.execute(
+            "SELECT spec,priority,reason FROM queue WHERE repo='owner/model' AND sha=?",
+            (A,),
+        ).fetchone()
+        self.assertEqual(queued["spec"], "new-spec")
+        self.assertIn("policy_change", queued["reason"])
+        # Running the same policy change again does not duplicate queue work.
+        again = manual.apply_policy_change(
+            self.state,
+            old_spec="old-spec",
+            new_spec="new-spec",
+            reason="ruleset update",
+            action="download",
+            now=TS,
+        )
+        self.assertEqual(again["jobs_enqueued"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
