@@ -90,7 +90,11 @@ and time.
 
 Recent discovery candidates are not treated as authoritative heads: the
 admission role resolves the provider head (or fails closed with a hold) before
-enqueueing. Curated candidates come from authoritative reconciliation.
+enqueueing. Curated candidates come from authoritative reconciliation. The
+admission role carries the configured state/spec digest (including non-legacy
+specs) into every queue row so workers using the same spec can claim it.
+Deferred candidates are persisted as `deferred` with `deferred_until` and are
+reconsidered after a hold/cap clears rather than being consumed.
 
 Priority bands: incident / previously trusted code change 100; watched or
 high-impact 80; ordinary curated 50; untracked discovery/backfill 10. Bounded

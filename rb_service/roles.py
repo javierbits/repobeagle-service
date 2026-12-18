@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import time
 from collections import Counter
@@ -359,8 +360,16 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
     db_path = root / "state.sqlite3"
     spec_path = root / "spec.json"
     spec_id_value = spec_id(spec_path) if spec_path.is_file() else "legacy"
-    state = State(db_path, spec_id_value)
+    # All roles share a writer fence with backup/upgrade (exclusive writer.lock).
+    lock_handle = open(root / "writer.lock", "a+")
     try:
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock_handle.close()
+        raise RuntimeError("writer lock is held; maintenance in progress") from exc
+    state = None
+    try:
+        state = State(db_path, spec_id_value)
         if role == "discovery":
             adapter = kwargs.pop("adapter", None)
             if adapter is None:
@@ -424,7 +433,12 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
             )
         raise ValueError("unknown role")
     finally:
-        state.close()
+        if state is not None:
+            state.close()
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_handle.close()
 
 
 def main(argv: list[str] | None = None) -> int:

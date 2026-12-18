@@ -63,25 +63,37 @@ def _action(doc: dict[str, Any], meta: dict[str, Any]) -> str:
     return "advisory"
 
 
-def load_reports(site_dir: str | Path) -> list[dict[str, Any]]:
-    """Load report documents from a legacy or candidate static site directory."""
+def load_reports_checked(
+    site_dir: str | Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load reports and report every missing root or malformed report file."""
     site = Path(site_dir)
+    if not site.is_dir():
+        raise ValueError("missing site directory: " + str(site))
+    roots = [site / sub for sub in ("results", "evidence", "raw") if (site / sub).is_dir()]
+    if not roots:
+        raise ValueError("missing report directories under: " + str(site))
     paths: list[Path] = []
-    for sub in ("results", "evidence", "raw"):
-        root = site / sub
-        if root.is_dir():
-            for path in sorted(root.rglob("*.json")):
-                if path.name.endswith(".sigstore.json"):
-                    continue
-                paths.append(path)
-    reports = []
+    for root in roots:
+        for path in sorted(root.rglob("*.json")):
+            if path.name.endswith(".sigstore.json"):
+                continue
+            paths.append(path)
+    reports: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
     for path in paths:
+        rel = path.relative_to(site).as_posix()
         try:
             raw = path.read_bytes()
             doc = json.loads(raw)
-        except (OSError, ValueError):
+        except OSError:
+            errors.append({"path": rel, "reason": "unreadable"})
+            continue
+        except ValueError:
+            errors.append({"path": rel, "reason": "invalid_json"})
             continue
         if not isinstance(doc, dict) or not isinstance(doc.get("meta"), dict):
+            errors.append({"path": rel, "reason": "missing_meta"})
             continue
         meta = doc["meta"]
         repo = _repo_from_meta(meta)
@@ -89,10 +101,12 @@ def load_reports(site_dir: str | Path) -> list[dict[str, Any]]:
         if not repo or not isinstance(sha, str) or not re.fullmatch(
             r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha
         ):
+            errors.append({"path": rel, "reason": "invalid_identity"})
             continue
         try:
             host, owner, name = identity(repo)
         except ValueError:
+            errors.append({"path": rel, "reason": "invalid_identity"})
             continue
         provider = HOSTS[host]
         decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
@@ -137,13 +151,18 @@ def load_reports(site_dir: str | Path) -> list[dict[str, Any]]:
                 },
                 "scanned_at": meta.get("scanned_at"),
                 "report_digest": _digest(raw),
-                "path": path.relative_to(site).as_posix(),
+                "path": rel,
                 "signature_present": bundle.is_file(),
                 "pii_redacted": meta.get("pii_redacted") is True,
                 "disclosure_issues": len(issues),
                 "expiry": meta.get("expiry"),
             }
         )
+    return reports, errors
+
+
+def load_reports(site_dir: str | Path) -> list[dict[str, Any]]:
+    reports, _ = load_reports_checked(site_dir)
     return reports
 
 
@@ -198,8 +217,8 @@ def compare_generations(
 ) -> dict[str, Any]:
     baseline_site = Path(baseline_dir)
     candidate_site = Path(candidate_dir)
-    baseline_reports = load_reports(baseline_site)
-    candidate_reports = load_reports(candidate_site)
+    baseline_reports, baseline_errors = load_reports_checked(baseline_site)
+    candidate_reports, candidate_errors = load_reports_checked(candidate_site)
     baseline, baseline_dupes = _index(baseline_reports)
     candidate, candidate_dupes = _index(candidate_reports)
     resolutions = resolutions or {}
@@ -224,6 +243,13 @@ def compare_generations(
                 "status": resolution.get("status", "open"),
             }
         )
+
+    for side, errors in (
+        ("baseline", baseline_errors),
+        ("candidate", candidate_errors),
+    ):
+        for error in errors:
+            add("invalid_report", None, side=side, **error)
 
     # Primary join is provider/repo/exact SHA/action.  Legacy advisory reports
     # may lack a requested consumer action; match them uniquely by exact SHA to
@@ -395,6 +421,11 @@ def compare_generations(
             "rulesets": candidate_policy,
         },
         "summary": {
+            "baseline_reports": len(baseline_reports),
+            "candidate_reports": len(candidate_reports),
+            "parse_errors": len(baseline_errors) + len(candidate_errors),
+            "baseline_parse_errors": len(baseline_errors),
+            "candidate_parse_errors": len(candidate_errors),
             "matched": matched,
             "baseline_only": len(missing_in_candidate),
             "candidate_only": len(extra_in_candidate),
@@ -494,8 +525,30 @@ def go_no_go(
 ) -> dict[str, Any]:
     """Evaluate the go/no-go checklist; any unmet or unknown gate is a blocker."""
     evidence = evidence or {}
-    summary = report.get("summary", {})
+    summary = report.get("summary") if isinstance(report.get("summary"), dict) else {}
     items: list[dict[str, Any]] = []
+
+    def zero_counters(*keys: str) -> bool | None:
+        values = []
+        for key in keys:
+            if key not in summary:
+                return None
+            value = summary[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                return None
+            values.append(value)
+        return all(value == 0 for value in values)
+
+    def positive_counters(*keys: str) -> bool | None:
+        values = []
+        for key in keys:
+            if key not in summary:
+                return None
+            value = summary[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                return None
+            values.append(value)
+        return True
 
     def item(gate_id: str, label: str, passed: bool | None, detail: str = ""):
         items.append(
@@ -515,16 +568,13 @@ def go_no_go(
         return all(value is True for value in values)
 
     historical = gate("historical_accounted", "urls_preserved")
+    historical_counts = zero_counters("broken_links", "signature_failures")
     item(
         "historical_accounted",
         "Historical snapshot accounted for, URLs preserved, zero unresolved public signature/link failures",
-        (
-            historical
-            and summary.get("broken_links", 0) == 0
-            and summary.get("signature_failures", 0) == 0
-        )
-        if historical is not None
-        else None,
+        None
+        if historical is None or historical_counts is None
+        else bool(historical and historical_counts),
         f"broken_links={summary.get('broken_links')} signature_failures={summary.get('signature_failures')}",
     )
     item(
@@ -533,15 +583,22 @@ def go_no_go(
         gate("verifier_released", "trust_migration_tested"),
         "requires verifier_released and trust_migration_tested",
     )
+    difference_counts = zero_counters(
+        "open_discrepancies",
+        "incomplete_favorable",
+        "unresolved_disclosures",
+        "parse_errors",
+    )
+    nonempty = positive_counters("baseline_reports", "candidate_reports")
     item(
         "zero_unexplained_differences",
-        "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields",
-        (
-            summary.get("open_discrepancies", 0) == 0
-            and summary.get("incomplete_favorable", 0) == 0
-            and summary.get("unresolved_disclosures", 0) == 0
-        ),
-        f"open={summary.get('open_discrepancies')} incomplete_favorable={summary.get('incomplete_favorable')} disclosures={summary.get('unresolved_disclosures')}",
+        "Zero unexplained evidence differences, zero stale/incomplete favorable authorizations, zero disallowed public fields, non-empty valid inputs",
+        None
+        if difference_counts is None or nonempty is None
+        else bool(difference_counts and nonempty),
+        f"open={summary.get('open_discrepancies')} incomplete_favorable={summary.get('incomplete_favorable')} "
+        f"disclosures={summary.get('unresolved_disclosures')} parse_errors={summary.get('parse_errors')} "
+        f"baseline_reports={summary.get('baseline_reports')} candidate_reports={summary.get('candidate_reports')}",
     )
     item(
         "isolation_and_budget",
@@ -624,7 +681,12 @@ def main(argv: list[str] | None = None) -> int:
         print(to_markdown(report), end="")
     else:
         print(json.dumps(report, sort_keys=True, indent=2))
-    return 0 if report["summary"]["open_discrepancies"] == 0 else 1
+    return (
+        0
+        if report["summary"]["open_discrepancies"] == 0
+        and report["summary"].get("parse_errors", 0) == 0
+        else 1
+    )
 
 
 if __name__ == "__main__":

@@ -82,7 +82,7 @@ made.
 ## Test suite
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
-- Current after PRs A–I plus hardening: 163 tests passing on Python 3.11 and
+- Current after PRs A–I plus hardening: 166 tests passing on Python 3.11 and
   3.12 locally (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
 - CI: see PR checks for each stacked PR; hardening commits are local until

@@ -13,7 +13,9 @@ requested action and comparable spec/evidence scope.
 - Legacy advisory reports without a requested action are matched uniquely by
   exact commit to a candidate action and counted under `advisory_vs_enforced`;
   they are never treated as equivalent enforced decisions.
-- Outcome/risk differences, spec differences, coverage deltas, incomplete
+- Missing site/report directories, malformed reports, and missing summary
+  counters are blockers; go/no-go requires non-empty valid comparisons and
+  zero parse errors. Outcome/risk differences, spec differences, coverage deltas, incomplete
   favorable authorizations, unresolved disclosures, missing signatures,
   missing/extra reports, unmatched revisions, broken links and signature
   policy differences are recorded separately.

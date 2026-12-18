@@ -109,9 +109,11 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 
 ## Backup, restore rehearsal and GC
 
-- Upgrades stage only from a verified git commit with a clean working tree for
-  release files, validate release IDs, wait for active service units to stop,
-  hold the writer lock, and migrate under a state-database writer fence.
+- Role units and `run_role` hold a shared `writer.lock` around the role lock;
+  backup and upgrade take the same file exclusively. Upgrades stage only from a
+  verified git commit with a clean working tree for release files, validate
+  release IDs, stop and wait for active service units, hold the exclusive
+  writer lock, and migrate under a state-database writer fence.
 - `python3 -m ops.backup --data-dir $DATA --dest $PRIVATE_BACKUP_DIR
   --observer-dir $OBSERVER --commit <sha>` takes the writer lock, refuses if
   less than data size + 32 GiB free, snapshots SQLite databases with the

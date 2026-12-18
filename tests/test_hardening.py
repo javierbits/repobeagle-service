@@ -627,5 +627,104 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual([(r["repo"], r["sha"]) for r in rows], [(REPO, B), (REPO2, B)])
 
 
+    def test_nonlegacy_spec_enqueues_claimable_work(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        spec = "v2:" + "f" * 64
+        state = State(Path(td.name) / "state.sqlite3", spec)
+        self.addCleanup(state.close)
+        row = {
+            "provider": "huggingface",
+            "host": "huggingface.co",
+            "repo": REPO,
+            "sha": A,
+            "modified_at": TS,
+            "created_at": TS,
+            "visibility": "public",
+            "future": False,
+            "first_observed": TS,
+            "sweep_id": "s1",
+            "cursor_digest": "c1",
+            "row_identity": "r1",
+            "event_key": "e1",
+        }
+        state.record_discovery_page(
+            "huggingface", "recent", [row], cursor=None, complete_watermark=None,
+            sweep_id="s1", sweep_started=TS, status="completed", reason=None,
+            check_expected=False, now=TS,
+        )
+        result = roles.role_admission(
+            state,
+            action="load",
+            resolver=lambda repo: {"sha": A, "visibility": "public"},
+            modes={"observe_only": False, "admission_enabled": True, "admission_dry_run": False},
+            now=NOW,
+        )
+        self.assertEqual(result["enqueued"], 1)
+        claimed = state.claim(1)
+        self.assertEqual(len(claimed), 1)
+        self.assertEqual(claimed[0]["repo"], REPO)
+        self.assertEqual(claimed[0]["spec"], spec)
+
+    def test_deferred_candidate_is_reconsidered_after_hold_clears(self):
+        self.seed_recent()
+        modes = {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        self.state.set_meta("storage_hold", "1")
+        first = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"sha": A, "visibility": "public"},
+            modes=modes,
+            now=NOW,
+        )
+        self.assertEqual(first["decisions"], {"defer": 1})
+        self.assertEqual(self.state.queue_size(), 0)
+        deferred = self.state.list_discovery_candidates(state="deferred")
+        self.assertEqual(len(deferred), 1)
+        self.assertIsNotNone(deferred[0]["deferred_until"])
+        self.state.set_meta("storage_hold", "0")
+        second = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=lambda repo: {"sha": A, "visibility": "public"},
+            modes=modes,
+            now=NOW + 1000,
+        )
+        self.assertEqual(second["enqueued"], 1)
+        self.assertEqual(self.state.queue_size(), 1)
+        self.assertEqual(self.state.list_discovery_candidates(state="deferred"), [])
+
+
+class WriterFenceTests(unittest.TestCase):
+    def test_run_role_and_backup_respect_shared_writer_lock(self):
+        import fcntl
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        root = Path(td.name)
+        state = State(root / "state.sqlite3")
+        state.close()
+        lock = (root / "writer.lock").open("a+")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "writer is busy"):
+                backup_mod.backup(root, root.parent, reserve_gib=0)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        # Exclusive maintenance lock blocks roles.
+        lock = (root / "writer.lock").open("a+")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "writer lock is held"):
+                roles.run_role("health", root, now=TS, disk_reserve_gib=0)
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            lock.close()
+        repo_root = Path(__file__).resolve().parent.parent
+        for role in ("discovery", "admission", "scan", "staging", "health"):
+            service = (repo_root / "ops" / f"repobeagle-{role}.service").read_text()
+            self.assertIn("flock -s %h/.local/share/repobeagle-service/writer.lock", service)
+
+
 if __name__ == "__main__":
     unittest.main()

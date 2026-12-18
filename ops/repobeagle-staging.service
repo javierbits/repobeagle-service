@@ -4,7 +4,7 @@ Description=RepoBeagle staging publisher pass
 [Service]
 Type=oneshot
 WorkingDirectory=%h/.local/share/repobeagle-service/current
-ExecStart=/usr/bin/flock -n %h/.local/share/repobeagle-service/staging.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles staging --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json 
+ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/staging.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles staging --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json 
 TimeoutStartSec=10min
 UMask=0077
 NoNewPrivileges=true
