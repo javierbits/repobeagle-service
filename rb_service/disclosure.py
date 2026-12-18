@@ -162,6 +162,16 @@ def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
     return text
 
 
+def coverage_token(value: Any) -> str | None:
+    """Allow only simple check/tool identifiers in projected coverage."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", text):
+        return None
+    return text
+
+
 def _sanitize_finding(finding: Any) -> dict[str, Any]:
     if not isinstance(finding, dict):
         return {}
@@ -202,7 +212,7 @@ def weight_summary(doc: dict[str, Any]) -> dict[str, Any]:
             or "~" in text
             or ("/" in text and not re.fullmatch(r"\d+/\d+", text))
             or re.search(r"(?<![A-Za-z0-9_])(?:file|path|https?|ftp):", text, re.I)
-            or re.match(r"^[A-Za-z]:", text)
+            or re.search(r"(?<![A-Za-z0-9_])[A-Za-z]:", text)
         ):
             return None
         return text
@@ -337,6 +347,11 @@ def project_report(
     expected_subject = "git-sha1:" + commit
     outer_missing = decision.get("missing_checks")
     merged_missing = list(outer_missing) if isinstance(outer_missing, list) else []
+    outer_required = decision.get("required_checks")
+    merged_required = (
+        list(outer_required) if isinstance(outer_required, list) else []
+    )
+    safety_required_present = False
     for decision_action, safety_decision in safety_decisions.items():
         if not isinstance(safety_decision, dict):
             continue
@@ -360,14 +375,42 @@ def project_report(
             if outcomes and next(iter(outcomes)) == "ALLOW" and safety_missing:
                 raise ValueError("conflicting safety decision")
             merged_missing.extend(safety_missing)
+        safety_required = safety_decision.get("required_checks")
+        if safety_required is not None:
+            if not isinstance(safety_required, list) or not all(
+                isinstance(item, str) for item in safety_required
+            ):
+                raise ValueError("conflicting safety decision")
+            safety_required_present = True
+            merged_required.extend(safety_required)
         risk_value = safety_decision.get("risk")
         if risk_value is not None and risk_value != (
             doc.get("risk") or doc.get("verdict")
         ):
             raise ValueError("conflicting safety decision")
+    clean_missing: list[str] = []
+    for item in merged_missing:
+        clean = coverage_token(item)
+        if clean is None:
+            raise ValueError("unsafe coverage metadata")
+        clean_missing.append(clean)
+    clean_required: list[str] = []
+    for item in merged_required:
+        clean = coverage_token(item)
+        if clean is None:
+            raise ValueError("unsafe coverage metadata")
+        clean_required.append(clean)
+    if (
+        safety_required_present
+        and outer_required is not None
+        and not isinstance(outer_required, list)
+    ):
+        raise ValueError("conflicting safety decision")
     effective_decision = dict(decision)
-    if merged_missing:
-        effective_decision["missing_checks"] = sorted(set(merged_missing))
+    if merged_missing or safety_required_present:
+        effective_decision["missing_checks"] = sorted(set(clean_missing))
+    if safety_required_present or isinstance(outer_required, list):
+        effective_decision["required_checks"] = sorted(set(clean_required))
     coverage = coverage_summary(meta, effective_decision)
     findings = doc.get("findings")
     public_findings = []

@@ -181,15 +181,21 @@ branches before this handback:
 - **Twelfth Codex review findings:** post-CAS receipt recovery reconstructs the
   previous pointer digest from the parent manifest and recovers withdrawals as
   well; withdrawal freshness is bound to a persisted prepared/settled marker
-  and approvals are revoked before and after pointer CAS; safety decision
-  subject digest, missing checks and risk must agree with the outer decision;
-  shard filtering removes private repositories entirely and withdrawn
-  `(repo, sha)` refs without suppressing a newer valid SHA; weight schemes such
-  as `file:`/`path:` are rejected.
+  written before and after pointer CAS, with approvals revoked and assessments
+  invalidated only after CAS; safety decision subject digest, missing checks
+  and risk must agree with the outer decision; shard filtering removes private
+  repositories entirely and withdrawn `(repo, sha)` refs without suppressing a
+  newer valid SHA; weight schemes such as `file:`/`path:` are rejected.
+- **Fourteenth Codex review findings:** release receipt recovery refuses to
+  claim withdrawal manifests; withdrawal events are emitted only after the
+  receipt; failed withdrawal CAS restores the prior marker; unresolved markers
+  block carry-forward regardless of fresh approval; private shard reads are
+  followed by state revalidation; safety missing/required coverage is validated
+  as identifiers and merged; drive-letter/loader path schemes are rejected.
 
 ## 3. Test results and CI status
 
-- Local full suite after final edits: **224 tests passed on Python 3.11 and
+- Local full suite after final edits: **230 tests passed on Python 3.11 and
   3.12** (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
   also passed. CI is refreshed when the hardening commits are pushed. Baseline

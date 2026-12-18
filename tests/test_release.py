@@ -1517,6 +1517,254 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(public["coverage"]["missing_checks"], ["osv"])
         self.assertFalse(public["coverage"]["public_allow_eligible"])
 
+    def test_withdrawal_manifest_not_recovered_as_normal_release(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-withdraw-recovery-split")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_release(
+                self.state, origin, self.signer, self.verifier,
+                authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+                expected_previous_digest=pointer1, now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "stale_pointer")
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertIn("withdrawal", receipt)
+
+    def test_withdrawal_event_only_after_receipt(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-withdraw-event")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        real_put = origin.put
+        failed = {"done": False}
+
+        def flaky_put(path, data):
+            if path.startswith("releases/2/") and not failed["done"]:
+                failed["done"] = True
+                raise OSError("receipt failed")
+            return real_put(path, data)
+
+        origin.put = flaky_put
+        with self.assertRaises(OSError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        count = self.state.conn.execute(
+            "SELECT count(*) FROM events_outbox WHERE kind='withdrawal_published'"
+        ).fetchone()[0]
+        self.assertEqual(count, 0)
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        rows = self.state.conn.execute(
+            "SELECT count(*) FROM events_outbox WHERE kind='withdrawal_published'"
+        ).fetchone()[0]
+        self.assertEqual(rows, 1)
+        # An uninterrupted withdrawal emits exactly one event too.
+        origin2 = LocalOrigin(self.root / "origin-withdraw-event-2")
+        entry2 = self.approve_entry(repo=REPO2, sha=B)
+        publish_release(
+            self.state, origin2, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry2], now=NOW,
+        )
+        before = self.state.conn.execute(
+            "SELECT count(*) FROM events_outbox WHERE kind='withdrawal_published'"
+        ).fetchone()[0]
+        publish_withdrawal(
+            self.state, origin2, self.signer, self.verifier,
+            repo=REPO2, sha=B, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=origin2.pointer_digest(),
+            now=NOW,
+        )
+        after = self.state.conn.execute(
+            "SELECT count(*) FROM events_outbox WHERE kind='withdrawal_published'"
+        ).fetchone()[0]
+        self.assertEqual(after, before + 1)
+
+    def test_failed_withdrawal_cas_preserves_settled_marker(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-marker-preserve")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        key = f"withdrawal:{REPO}:{A}"
+        saved_marker = self.state.get_meta(key)
+        real_atomic = origin.atomic_pointer
+        origin.atomic_pointer = lambda data, expected: False
+        with self.assertRaises(ReleaseError) as ctx:
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="second", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=origin.pointer_digest(),
+                now=NOW,
+            )
+        self.assertEqual(ctx.exception.code, "pointer_cas_failed")
+        origin.atomic_pointer = real_atomic
+        self.assertEqual(self.state.get_meta(key), saved_marker)
+        self.approve_entry()
+        receipt = publish_withdrawal(
+            self.state, origin, self.signer, self.verifier,
+            repo=REPO, sha=A, reason="remove", authority=AUTHORITY,
+            fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(receipt["generation"], 2)
+        approved = self.state.conn.execute(
+            "SELECT count(*) FROM approvals WHERE sha=? AND decision='approved'",
+            (A,),
+        ).fetchone()[0]
+        self.assertGreaterEqual(approved, 2)
+
+    def test_interrupted_withdrawal_unresolved_marker_blocks_fresh_carry(self):
+        entry = self.approve_entry()
+        origin = LocalOrigin(self.root / "origin-marker-fresh")
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[entry], now=NOW,
+        )
+        pointer1 = origin.pointer_digest()
+        origin.atomic_pointer = lambda data, expected: (_ for _ in ()).throw(
+            RuntimeError("crash")
+        )
+        with self.assertRaises(RuntimeError):
+            publish_withdrawal(
+                self.state, origin, self.signer, self.verifier,
+                repo=REPO, sha=A, reason="interrupted", authority=AUTHORITY,
+                fencing_token=TOKEN, expected_previous_digest=pointer1, now=NOW,
+            )
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE approvals SET reviewed_at=? WHERE sha=? AND decision='approved'",
+                ("2099-01-01T00:00:00Z", A),
+            )
+        origin.atomic_pointer = LocalOrigin(self.root / "origin-marker-fresh").atomic_pointer
+        carried = publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            expected_previous_digest=pointer1, now=NOW,
+        )
+        self.assertEqual(carried["objects"], [])
+
+    def test_private_shard_race_during_final_shard_read(self):
+        class FlipOnShardGet(LocalOrigin):
+            def __init__(self, root):
+                super().__init__(root)
+                self.flip = False
+                self.shard_gets = 0
+
+            def get(self, path):
+                if path.startswith("v1/search/") and self.flip:
+                    self.shard_gets += 1
+                    if self.shard_gets == 2:
+                        self.state.set_visibility(
+                            REPO, "private", observed_at="2026-12-17T11:00:00Z"
+                        )
+                return super().get(path)
+
+        origin = FlipOnShardGet(self.root / "origin-shard-flip")
+        origin.state = self.state
+        shard = json.dumps(
+            [{"repo": REPO, "head": A}], sort_keys=True, separators=(",", ":")
+        ).encode()
+        digest = hashlib.sha256(shard).hexdigest()
+        path = f"v1/search/{digest}.json"
+        origin.put(path, shard)
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            shards=[{"path": path, "digest": digest}], now=NOW,
+        )
+        origin.flip = True
+        publish_release(
+            self.state, origin, self.signer, self.verifier,
+            authority=AUTHORITY, fencing_token=TOKEN, entries=[],
+            expected_previous_digest=origin.pointer_digest(),
+            shards=[{"path": path, "digest": digest}], now=NOW,
+        )
+        pointer = json.loads(origin.pointer())
+        manifest = verify_manifest(
+            origin.get(pointer["manifest_path"]),
+            origin.get(pointer["bundle_path"]),
+            self.verifier,
+            expected_authority=AUTHORITY,
+            expected_fencing_token=TOKEN,
+            now=NOW,
+        )
+        self.assertEqual(manifest["shards"], [])
+        self.assertEqual(manifest["objects"], [])
+
+    def test_unsafe_or_missing_safety_coverage_is_rejected_or_preserved(self):
+        raw = raw_report()
+        raw["decision"]["outcome"] = "REVIEW"
+        raw["meta"]["outcome"] = "REVIEW"
+        raw["decision"].pop("missing_checks", None)
+        raw["meta"]["safety"] = {
+            "decisions": {
+                "load": {
+                    "action": "load",
+                    "outcome": "REVIEW",
+                    "missing_checks": ["/srv/private/key", "owner@example.org"],
+                }
+            }
+        }
+        with self.assertRaisesRegex(ValueError, "unsafe coverage metadata"):
+            disclosure.disclosure_check(json.dumps(raw).encode())
+        raw2 = raw_report()
+        raw2["decision"]["outcome"] = "ALLOW"
+        raw2["meta"]["outcome"] = "ALLOW"
+        raw2["meta"]["safety"] = {
+            "decisions": {
+                "load": {
+                    "action": "load",
+                    "outcome": "ALLOW",
+                    "required_checks": ["osv"],
+                }
+            }
+        }
+        check = disclosure.disclosure_check(json.dumps(raw2).encode())
+        public = json.loads(check["public_bytes"])
+        self.assertIn("osv", public["coverage"]["required_checks"])
+        self.assertIn("osv", public["coverage"]["required_missing"])
+        self.assertFalse(public["coverage"]["public_allow_eligible"])
+
     def test_operator_rollback_restores_verified_previous_pointer(self):
         entry = self.approve_entry()
         first = self.publish([entry])
