@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -184,7 +185,10 @@ class ShadowTests(unittest.TestCase):
         broken.write_text('<a href="/missing-file.json">broken</a>')
 
     def test_compare_discrepancies_resolutions_and_markdown(self):
-        result = shadow.compare_generations(self.baseline, self.candidate)
+        manifest = self._generated_manifest(self.candidate)
+        result = shadow.compare_generations(
+            self.baseline, self.candidate, generated_manifest=manifest
+        )
         self.assertEqual(result["schema"], "shadow-reconciliation")
         self.assertGreater(result["summary"]["matched"], 5)
         self.assertEqual(
@@ -196,6 +200,7 @@ class ShadowTests(unittest.TestCase):
             {"huggingface": result["summary"]["matched"]},
         )
         self.assertEqual(result["summary"]["matched_imported"], 0)
+        self.assertEqual(result["summary"]["matched_unknown"], 0)
         self.assertGreater(result["summary"]["advisory_vs_enforced"], 0)
         self.assertGreater(result["summary"]["coverage_deltas"], 0)
         self.assertEqual(result["summary"]["incomplete_favorable"], 1)
@@ -253,15 +258,26 @@ class ShadowTests(unittest.TestCase):
                     "modelscope": 1,
                 },
                 "matched_generated": 3,
+                "matched_generated_in_refresh": 3,
                 "matched_imported": 0,
+                "matched_unknown": 0,
                 "matched_provider_counts_generated": {
                     "github": 1,
                     "huggingface": 1,
                     "modelscope": 1,
                 },
+                "matched_provider_counts_generated_in_refresh": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
                 "matched_provider_counts_imported": {},
+                "matched_provider_counts_unknown": {},
                 "candidate_generated": 3,
                 "candidate_imported": 0,
+                "candidate_unknown": 0,
+                "post_refresh_reports": 3,
+                "post_refresh_parse_errors": 0,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -269,7 +285,11 @@ class ShadowTests(unittest.TestCase):
                 "incomplete_favorable": 0,
                 "unresolved_disclosures": 0,
                 "expired_evidence": 0,
-            }
+            },
+            "freshness": {
+                "evaluated_at": "2026-12-17T10:00:00Z",
+                "earliest_expiry": None,
+            },
         }
         evidence = self._all_evidence()
         ready = shadow.go_no_go(clean, evidence)
@@ -334,6 +354,7 @@ class ShadowTests(unittest.TestCase):
                     "zero_unexplained_differences",
                     "three_source_coverage",
                     "refresh_coverage",
+                    "freshness_at_evaluation",
                 )
             )
         )
@@ -342,15 +363,20 @@ class ShadowTests(unittest.TestCase):
             "summary": {
                 **clean["summary"],
                 "matched_generated": 0,
+                "matched_generated_in_refresh": 0,
                 "matched_imported": 3,
+                "matched_unknown": 0,
                 "matched_provider_counts_generated": {},
+                "matched_provider_counts_generated_in_refresh": {},
                 "matched_provider_counts_imported": {
                     "github": 1,
                     "huggingface": 1,
                     "modelscope": 1,
                 },
+                "matched_provider_counts_unknown": {},
                 "candidate_generated": 0,
                 "candidate_imported": 3,
+                "candidate_unknown": 0,
             }
         }
         blocked_imported = shadow.go_no_go(imported_only, evidence)
@@ -376,6 +402,10 @@ class ShadowTests(unittest.TestCase):
     def _full_evidence(self, report):
         evidence = shadow.evidence_template(now="2026-12-17T10:00:00Z")
         evidence["valid_until"] = "2026-12-18T00:00:00Z"
+        manifest = report.get("generated_manifest")
+        if isinstance(manifest, dict):
+            evidence["generated_manifest_sha256"] = manifest["sha256"]
+            evidence["rehearsal_window"] = manifest["rehearsal_window"]
         evidence["commits"] = {"service": "abc1234", "cli": "def5678"}
         evidence["spec"] = {
             "image": "img@sha256:" + "a" * 64,
@@ -437,11 +467,13 @@ class ShadowTests(unittest.TestCase):
                 }
             },
             "post_refresh": {
+                "reports": 3,
+                "parse_errors": 0,
                 "generation": {
                     "sha256": hashlib.sha256(
                         (self.root / "binding-post_refresh" / "v1/manifest.json").read_bytes()
                     ).hexdigest()
-                }
+                },
             },
             "candidate": {
                 "generation": {
@@ -450,6 +482,19 @@ class ShadowTests(unittest.TestCase):
                     ).hexdigest()
                 }
             },
+            "generated_manifest": {
+                "sha256": "c" * 64,
+                "attempts": 3,
+                "rehearsal_window": {
+                    "start": "2026-12-17T09:00:00Z",
+                    "end": "2026-12-17T11:00:00Z",
+                },
+            },
+            "freshness": {
+                "evaluated_at": "2026-12-17T10:00:00Z",
+                "earliest_expiry": None,
+            },
+            "discrepancies": [],
             "summary": {
                 "baseline_reports": 3,
                 "candidate_reports": 3,
@@ -460,15 +505,26 @@ class ShadowTests(unittest.TestCase):
                     "modelscope": 1,
                 },
                 "matched_generated": 3,
+                "matched_generated_in_refresh": 3,
                 "matched_imported": 0,
+                "matched_unknown": 0,
                 "matched_provider_counts_generated": {
                     "github": 1,
                     "huggingface": 1,
                     "modelscope": 1,
                 },
+                "matched_provider_counts_generated_in_refresh": {
+                    "github": 1,
+                    "huggingface": 1,
+                    "modelscope": 1,
+                },
                 "matched_provider_counts_imported": {},
+                "matched_provider_counts_unknown": {},
                 "candidate_generated": 3,
                 "candidate_imported": 0,
+                "candidate_unknown": 0,
+                "post_refresh_reports": 3,
+                "post_refresh_parse_errors": 0,
                 "parse_errors": 0,
                 "broken_links": 0,
                 "signature_failures": 0,
@@ -504,6 +560,66 @@ class ShadowTests(unittest.TestCase):
         self.assertFalse(
             shadow.evaluate_release_gates(report, string_gate, now="2026-12-17T12:00:00Z")["ready"]
         )
+        no_owner = json.loads(json.dumps(evidence))
+        no_owner["drills"]["backup_recovery"].pop("owner")
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, no_owner, now="2026-12-17T12:00:00Z")["ready"]
+        )
+        no_at = json.loads(json.dumps(evidence))
+        no_at["drills"]["backup_recovery"].pop("at")
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, no_at, now="2026-12-17T12:00:00Z")["ready"]
+        )
+        no_resolutions = json.loads(json.dumps(evidence))
+        del no_resolutions["resolutions"]
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, no_resolutions, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        unknown_resolution = json.loads(json.dumps(evidence))
+        unknown_resolution["resolutions"] = [
+            {
+                "id": "not-a-discrepancy",
+                "owner": "operator",
+                "resolution": "reviewed",
+                "status": "resolved",
+            }
+        ]
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, unknown_resolution, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        bad_generated_at = dict(evidence, generated_at="not-a-timestamp")
+        self.assertFalse(
+            shadow.evaluate_release_gates(report, bad_generated_at, now="2026-12-17T12:00:00Z")[
+                "ready"
+            ]
+        )
+        inconsistent = json.loads(json.dumps(report))
+        inconsistent["summary"]["matched_provider_counts_generated"] = {
+            "github": 2,
+            "huggingface": 1,
+            "modelscope": 1,
+        }
+        inconsistent_result = shadow.evaluate_release_gates(
+            inconsistent, evidence, now="2026-12-17T12:00:00Z"
+        )
+        self.assertFalse(inconsistent_result["ready"])
+        self.assertIn("refresh_coverage", inconsistent_result["blockers"])
+        empty_post = json.loads(json.dumps(report))
+        empty_post["post_refresh"]["reports"] = 0
+        self.assertFalse(
+            shadow.evaluate_release_gates(empty_post, evidence, now="2026-12-17T12:00:00Z")["ready"]
+        )
+        expiring = json.loads(json.dumps(report))
+        expiring["freshness"]["earliest_expiry"] = "2026-12-17T11:00:00Z"
+        fresh = shadow.evaluate_release_gates(expiring, evidence, now="2026-12-17T10:30:00Z")
+        self.assertTrue(fresh["ready"], fresh["blockers"])
+        stale_eval = shadow.evaluate_release_gates(expiring, evidence, now="2026-12-17T12:00:00Z")
+        self.assertFalse(stale_eval["ready"])
+        self.assertIn("freshness_at_evaluation", stale_eval["blockers"])
 
         template_path = self.root / "evidence-template.json"
         self.assertEqual(
@@ -673,6 +789,158 @@ class ShadowTests(unittest.TestCase):
             "alerts_tested": True,
             "change_window_recorded": True,
         }
+
+    def _generated_manifest(
+        self, site, *, start="2026-12-17T00:00:00Z", end="2026-12-18T00:00:00Z"
+    ):
+        reports, _errors = shadow.load_reports_checked(site)
+        attempts = []
+        for index, item in enumerate(reports, start=1):
+            attempts.append(
+                {
+                    "attempt_id": index,
+                    "report_digest": item["report_digest"],
+                    "repository": item["repository"],
+                    "sha": item["sha"],
+                    "scanned_at": item.get("scanned_at") or TS,
+                    "spec": "spec-v1",
+                    "action": item.get("action"),
+                    "status": "completed",
+                }
+            )
+        return {
+            "schema": shadow.GENERATED_MANIFEST_SCHEMA,
+            "schema_version": shadow.GENERATED_MANIFEST_SCHEMA_VERSION,
+            "rehearsal_window": {"start": start, "end": end},
+            "attempts": attempts,
+        }
+
+    def test_saved_comparison_freshness_is_rechecked_at_evaluation(self):
+        baseline = self.root / "fresh-base"
+        candidate = self.root / "fresh-cand"
+        write_report(baseline, f"results/owner/model@{A}.json", report(repo=REPO, sha=A))
+        expiring = report(repo=REPO, sha=A)
+        expiring["meta"]["expiry"] = "2026-12-17T10:00:01Z"
+        write_report(candidate, f"evidence/owner/model/{A}/fresh.json", expiring)
+        manifest = self._generated_manifest(candidate)
+        result = shadow.compare_generations(
+            baseline,
+            candidate,
+            now="2026-12-17T10:00:00Z",
+            post_refresh_dir=baseline,
+            generated_manifest=manifest,
+        )
+        self.assertEqual(result["freshness"]["earliest_expiry"], "2026-12-17T10:00:01Z")
+        blocked = shadow.go_no_go(result, self._all_evidence(), now="2026-12-17T10:00:02Z")
+        self.assertFalse(blocked["ready"])
+        self.assertIn("freshness_at_evaluation", blocked["blockers"])
+
+    def test_copied_history_does_not_satisfy_generated_coverage(self):
+        baseline = self.root / "copied-base"
+        candidate = self.root / "copied-cand"
+        doc = report(repo=REPO, sha=A)
+        write_report(baseline, f"results/owner/model@{A}.json", doc)
+        write_report(candidate, f"evidence/owner/model/{A}/copied.json", doc)
+        unrelated = {
+            "schema": shadow.GENERATED_MANIFEST_SCHEMA,
+            "schema_version": shadow.GENERATED_MANIFEST_SCHEMA_VERSION,
+            "rehearsal_window": {
+                "start": "2026-12-17T09:00:00Z",
+                "end": "2026-12-17T11:00:00Z",
+            },
+            "attempts": [
+                {
+                    "attempt_id": 1,
+                    "report_digest": "f" * 64,
+                    "repository": "owner/other",
+                    "sha": B,
+                    "scanned_at": TS,
+                    "spec": "spec-v1",
+                    "status": "completed",
+                }
+            ],
+        }
+        result = shadow.compare_generations(
+            baseline,
+            candidate,
+            post_refresh_dir=baseline,
+            generated_manifest=unrelated,
+        )
+        self.assertEqual(result["summary"]["matched_generated"], 0)
+        self.assertGreater(result["summary"]["matched_unknown"], 0)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        self.assertIn(
+            "refresh_coverage",
+            shadow.go_no_go(result, self._all_evidence())["blockers"],
+        )
+
+    def test_post_refresh_inventory_and_generated_manifest_from_db(self):
+        path = self.root / "manifest-state.sqlite3"
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE scans(id INTEGER PRIMARY KEY, repo TEXT, sha TEXT, "
+            "report_digest TEXT, scanned_at TEXT, spec TEXT, action TEXT, status TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO scans VALUES(1,?,?,?,?,?,?,?)",
+            (REPO, A, "a" * 64, TS, "spec-v1", "download", "completed"),
+        )
+        conn.execute(
+            "INSERT INTO scans VALUES(2,?,?,?,?,?,?,?)",
+            (REPO, B, "b" * 64, TS, "spec-v1", "download", "failed"),
+        )
+        conn.execute(
+            "INSERT INTO scans VALUES(3,?,?,?,?,?,?,?)",
+            (REPO, B, "c" * 64, "2020-01-01T00:00:00Z", "spec-v1", "download", "completed"),
+        )
+        conn.commit()
+        conn.close()
+        manifest = shadow.generated_manifest_from_db(
+            path,
+            since="2026-12-17T09:00:00Z",
+            until="2026-12-17T11:00:00Z",
+        )
+        self.assertEqual(len(manifest["attempts"]), 1)
+        self.assertEqual(manifest["attempts"][0]["report_digest"], "a" * 64)
+        loaded, digest, window = shadow.load_generated_manifest(manifest)
+        self.assertEqual(len(loaded["attempts"]), 1)
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(window["start"], "2026-12-17T09:00:00Z")
+
+        empty_post = self.root / "empty-post"
+        (empty_post / "v1").mkdir(parents=True)
+        (empty_post / "v1" / "manifest.json").write_text(
+            json.dumps({"schema": "catalog-manifest", "generation": 1})
+        )
+        baseline = self.root / "pr-base"
+        candidate = self.root / "pr-cand"
+        write_report(baseline, f"results/owner/model@{A}.json", report(repo=REPO, sha=A))
+        write_report(
+            candidate,
+            f"evidence/owner/model/{A}/new.json",
+            report(repo=REPO, sha=A),
+        )
+        generated = self._generated_manifest(candidate)
+        with self.assertRaisesRegex(ValueError, "missing report directories"):
+            shadow.compare_generations(
+                baseline,
+                candidate,
+                post_refresh_dir=empty_post,
+                generated_manifest=generated,
+            )
+        (empty_post / "results").mkdir()
+        result = shadow.compare_generations(
+            baseline,
+            candidate,
+            post_refresh_dir=empty_post,
+            generated_manifest=generated,
+        )
+        self.assertEqual(result["summary"]["post_refresh_reports"], 0)
+        self.assertFalse(shadow.go_no_go(result, self._all_evidence())["ready"])
+        self.assertIn(
+            "refresh_coverage",
+            shadow.go_no_go(result, self._all_evidence())["blockers"],
+        )
 
     def test_public_assessment_inventory_bypass_is_rejected(self):
         site = self.root / "public-bypass"

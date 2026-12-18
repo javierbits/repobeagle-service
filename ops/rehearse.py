@@ -52,9 +52,14 @@ def make_template(
     trust_policy_path: Path | None = None,
     generations_path: Path | None = None,
     resolutions_path: Path | None = None,
+    generated_manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     template = shadow.evidence_template(now=now)
     template["valid_until"] = valid_until
+    if generated_manifest_path is not None:
+        _manifest, manifest_digest, window = shadow.load_generated_manifest(generated_manifest_path)
+        template["generated_manifest_sha256"] = manifest_digest
+        template["rehearsal_window"] = window
     if service_commit:
         template["commits"]["service"] = service_commit
     if cli_commit:
@@ -123,6 +128,14 @@ def main(argv: list[str] | None = None) -> int:
     sp.add_argument("--trust-policy", type=Path)
     sp.add_argument("--generations", type=Path)
     sp.add_argument("--resolutions", type=Path)
+    sp.add_argument("--generated-manifest", type=Path)
+    sp.add_argument("--force", action="store_true")
+    sp = sub.add_parser("manifest", help="export completed service attempts in a rehearsal window")
+    sp.add_argument("--db", required=True, type=Path)
+    sp.add_argument("--since", required=True)
+    sp.add_argument("--until", required=True)
+    sp.add_argument("--out", required=True, type=Path)
+    sp.add_argument("--now")
     sp.add_argument("--force", action="store_true")
     sp = sub.add_parser("bundle", help="seal a comparison and evidence bundle")
     sp.add_argument("--comparison", required=True, type=Path)
@@ -136,6 +149,23 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(shadow.REHEARSAL_MATRIX, indent=2))
         return 0
     try:
+        if args.cmd == "manifest":
+            doc = shadow.generated_manifest_from_db(
+                args.db, since=args.since, until=args.until, now=args.now
+            )
+            data = json.dumps(doc, sort_keys=True, indent=2).encode() + b"\n"
+            _write_private(args.out, data, force=args.force)
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "out": str(args.out),
+                        "digest": _digest(data),
+                        "attempts": len(doc["attempts"]),
+                    }
+                )
+            )
+            return 0
         if args.cmd == "template":
             doc = make_template(
                 now=args.now,
@@ -146,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                 trust_policy_path=args.trust_policy,
                 generations_path=args.generations,
                 resolutions_path=args.resolutions,
+                generated_manifest_path=args.generated_manifest,
             )
             data = json.dumps(doc, sort_keys=True, indent=2).encode() + b"\n"
             _write_private(args.out, data, force=args.force)

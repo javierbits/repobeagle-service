@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import time
 from collections import Counter
 from datetime import datetime
@@ -22,6 +23,8 @@ ACTION_ORDER = ("download", "load", "open", "execute", "install", "extract", "in
 REQUIRED_PROVIDERS = ("github", "huggingface", "modelscope")
 EVIDENCE_SCHEMA = "rehearsal-evidence"
 EVIDENCE_SCHEMA_VERSION = 1
+GENERATED_MANIFEST_SCHEMA = "service-generated-evidence"
+GENERATED_MANIFEST_SCHEMA_VERSION = 1
 EVIDENCE_GATE_KEYS = (
     "historical_accounted",
     "urls_preserved",
@@ -130,6 +133,151 @@ def _action(doc: dict[str, Any], meta: dict[str, Any]) -> str:
         if isinstance(value, str) and value:
             return value
     return "advisory"
+
+
+def _iso_from_epoch(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _validate_window(window: Any) -> dict[str, str]:
+    if not isinstance(window, dict):
+        raise ValueError("rehearsal_window must be an object")
+    start = _epoch(window.get("start"))
+    end = _epoch(window.get("end"))
+    if start is None or end is None or start >= end:
+        raise ValueError("rehearsal_window requires valid start < end timestamps")
+    return {"start": str(window["start"]), "end": str(window["end"])}
+
+
+def load_generated_manifest(
+    source: dict[str, Any] | str | Path,
+) -> tuple[dict[str, Any], str, dict[str, str]]:
+    """Load and validate an independently produced service-generated manifest."""
+    if isinstance(source, dict):
+        doc = source
+        raw = _canonical(doc)
+    else:
+        path = Path(source)
+        raw = path.read_bytes()
+        try:
+            doc = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError("invalid generated evidence manifest JSON") from exc
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != GENERATED_MANIFEST_SCHEMA
+        or doc.get("schema_version") != GENERATED_MANIFEST_SCHEMA_VERSION
+    ):
+        raise ValueError("unsupported generated evidence manifest")
+    window = _validate_window(doc.get("rehearsal_window"))
+    start = _epoch(window["start"])
+    end = _epoch(window["end"])
+    attempts = doc.get("attempts")
+    if not isinstance(attempts, list) or not attempts:
+        raise ValueError("generated evidence manifest has no attempts")
+    seen_digests = set()
+    seen_attempts = set()
+    for entry in attempts:
+        if not isinstance(entry, dict):
+            raise ValueError("invalid generated evidence attempt")
+        digest = entry.get("report_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid generated evidence report_digest")
+        if digest in seen_digests:
+            raise ValueError("duplicate generated evidence report_digest")
+        seen_digests.add(digest)
+        attempt_id = entry.get("attempt_id")
+        if (
+            not isinstance(attempt_id, int)
+            or isinstance(attempt_id, bool)
+            or attempt_id <= 0
+            or attempt_id in seen_attempts
+        ):
+            raise ValueError("invalid generated evidence attempt_id")
+        seen_attempts.add(attempt_id)
+        if entry.get("status") != "completed":
+            raise ValueError("generated evidence attempt is not completed")
+        scanned = _epoch(entry.get("scanned_at"))
+        if scanned is None or not (start <= scanned <= end):
+            raise ValueError("generated evidence attempt outside rehearsal window")
+        spec = entry.get("spec")
+        if not ((isinstance(spec, str) and spec.strip()) or (isinstance(spec, dict) and spec)):
+            raise ValueError("generated evidence attempt missing scanner spec")
+        if not isinstance(entry.get("repository"), str) or not entry["repository"]:
+            raise ValueError("generated evidence attempt missing repository")
+        if not isinstance(entry.get("sha"), str) or not re.fullmatch(
+            r"[0-9a-f]{40}(?:[0-9a-f]{24})?", entry["sha"]
+        ):
+            raise ValueError("generated evidence attempt missing revision")
+    return doc, _digest(raw), window
+
+
+def generated_manifest_from_db(
+    db_path: str | Path,
+    *,
+    since: str,
+    until: str,
+    now: str | None = None,
+) -> dict[str, Any]:
+    """Export completed service attempts in a rehearsal window from state DB."""
+    window = _validate_window({"start": since, "end": until})
+    start = _epoch(window["start"])
+    end = _epoch(window["end"])
+    path = Path(db_path).resolve()
+    if not path.is_file():
+        raise ValueError("missing state database")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(scans)")}
+        required = {"id", "report_digest", "scanned_at", "status"}
+        if not required <= columns:
+            raise ValueError("state database lacks scan provenance columns")
+        fields = ["id", "report_digest", "scanned_at", "status"]
+        for optional in ("repo", "sha", "spec", "action"):
+            if optional in columns:
+                fields.append(optional)
+        rows = conn.execute("SELECT " + ",".join(fields) + " FROM scans ORDER BY id").fetchall()
+    finally:
+        conn.close()
+    attempts = []
+    for row in rows:
+        item = dict(row)
+        if item.get("status") != "completed":
+            continue
+        scanned = _epoch(item.get("scanned_at"))
+        if scanned is None or not (start <= scanned <= end):
+            continue
+        digest = item.get("report_digest")
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            continue
+        repo = item.get("repo")
+        sha = item.get("sha")
+        if not isinstance(repo, str) or not repo or not isinstance(sha, str):
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", sha):
+            continue
+        attempts.append(
+            {
+                "attempt_id": int(item["id"]),
+                "report_digest": digest,
+                "repository": repo,
+                "sha": sha,
+                "scanned_at": str(item["scanned_at"]),
+                "spec": item.get("spec") or "unknown",
+                "action": item.get("action"),
+                "status": "completed",
+            }
+        )
+    if not attempts:
+        raise ValueError("no completed service attempts in rehearsal window")
+    return {
+        "schema": GENERATED_MANIFEST_SCHEMA,
+        "schema_version": GENERATED_MANIFEST_SCHEMA_VERSION,
+        "generated_at": now or _iso_now(),
+        "rehearsal_window": window,
+        "attempts": attempts,
+    }
 
 
 def _epoch(value: Any) -> float | None:
@@ -476,11 +624,38 @@ def compare_generations(
     operational: dict[str, Any] | None = None,
     now: str | None = None,
     post_refresh_dir: str | Path | None = None,
+    generated_manifest: dict[str, Any] | str | Path | None = None,
 ) -> dict[str, Any]:
     baseline_site = Path(baseline_dir)
     candidate_site = Path(candidate_dir)
     baseline_reports, baseline_errors = load_reports_checked(baseline_site)
     candidate_reports, candidate_errors = load_reports_checked(candidate_site)
+    post_refresh_reports: list[dict[str, Any]] = []
+    post_refresh_errors: list[dict[str, Any]] = []
+    post_refresh_generation = None
+    post_refresh_keys: set[tuple[str, str, str]] = set()
+    if post_refresh_dir is not None:
+        post_site = Path(post_refresh_dir)
+        post_refresh_reports, post_refresh_errors = load_reports_checked(post_site)
+        post_refresh_generation = _site_generation(post_site)
+        post_refresh_keys = {
+            (report["provider"], report["repository"], report["sha"])
+            for report in post_refresh_reports
+        }
+    manifest_doc = None
+    manifest_digest = None
+    manifest_window = None
+    generated_attempts: dict[str, dict[str, Any]] = {}
+    if generated_manifest is not None:
+        manifest_doc, manifest_digest, manifest_window = load_generated_manifest(generated_manifest)
+        generated_attempts = {entry["report_digest"]: entry for entry in manifest_doc["attempts"]}
+    for report in candidate_reports:
+        if report.get("report_digest") in generated_attempts:
+            report["origin"] = "service"
+        elif report.get("origin") == "imported":
+            report["origin"] = "imported"
+        else:
+            report["origin"] = "unknown"
     baseline, baseline_dupes = _index(baseline_reports)
     candidate, candidate_dupes = _index(candidate_reports)
     resolutions = resolutions or {}
@@ -554,9 +729,13 @@ def compare_generations(
     compared_specs = Counter()
     matched_provider_counts: Counter[str] = Counter()
     matched_provider_counts_generated: Counter[str] = Counter()
+    matched_provider_counts_generated_in_refresh: Counter[str] = Counter()
     matched_provider_counts_imported: Counter[str] = Counter()
+    matched_provider_counts_unknown: Counter[str] = Counter()
     matched_generated = 0
+    matched_generated_in_refresh = 0
     matched_imported = 0
+    matched_unknown = 0
     coverage_deltas = []
     advisory_vs_enforced = 0
     stale_or_incomplete_favorable = []
@@ -567,12 +746,19 @@ def compare_generations(
     for key, old, new in pairs:
         matched += 1
         matched_provider_counts[key[0]] += 1
-        if new.get("origin") == "imported":
+        origin = new.get("origin")
+        if origin == "service":
+            matched_generated += 1
+            matched_provider_counts_generated[key[0]] += 1
+            if (new["provider"], new["repository"], new["sha"]) in post_refresh_keys:
+                matched_generated_in_refresh += 1
+                matched_provider_counts_generated_in_refresh[key[0]] += 1
+        elif origin == "imported":
             matched_imported += 1
             matched_provider_counts_imported[key[0]] += 1
         else:
-            matched_generated += 1
-            matched_provider_counts_generated[key[0]] += 1
+            matched_unknown += 1
+            matched_provider_counts_unknown[key[0]] += 1
         old_spec, new_spec = old["spec"], new["spec"]
         comparable = old_spec == new_spec
         compared_specs["comparable" if comparable else "different_spec"] += 1
@@ -720,6 +906,29 @@ def compare_generations(
     open_discrepancies = [d for d in discrepancies if d["status"] != "resolved"]
     candidate_allow = sum(1 for r in candidate.values() if r["outcome"] == "ALLOW")
     baseline_allow = sum(1 for r in baseline.values() if r["outcome"] == "ALLOW")
+    eval_epoch = _epoch(now) if now is not None else time.time()
+    if eval_epoch is None:
+        eval_epoch = time.time()
+    expiring = [r.get("expiry") for r in candidate_reports if r.get("expiry") is not None]
+    earliest_expiry = None
+    for value in expiring:
+        expiry_epoch = _epoch(value)
+        if expiry_epoch is None:
+            expiry_epoch = 0.0
+        if earliest_expiry is None or expiry_epoch < earliest_expiry:
+            earliest_expiry = expiry_epoch
+    post_refresh_info = None
+    if post_refresh_dir is not None:
+        post_site = Path(post_refresh_dir)
+        post_refresh_info = {
+            "site": str(post_site),
+            "reports": len(post_refresh_reports),
+            "unique": len({_key(r) for r in post_refresh_reports}),
+            "parse_errors": len(post_refresh_errors),
+            "files": sum(1 for p in post_site.rglob("*") if p.is_file()),
+            "bytes": sum(p.stat().st_size for p in post_site.rglob("*") if p.is_file()),
+            "generation": post_refresh_generation,
+        }
     report = {
         "schema": "shadow-reconciliation",
         "schema_version": 1,
@@ -746,40 +955,58 @@ def compare_generations(
             "rulesets": candidate_policy,
             "generation": _site_generation(candidate_site),
         },
-        "post_refresh": (
+        "post_refresh": post_refresh_info,
+        "freshness": {
+            "evaluated_at": _iso_from_epoch(eval_epoch),
+            "earliest_expiry": _iso_from_epoch(earliest_expiry)
+            if earliest_expiry is not None
+            else None,
+            "expiring_reports": len(expiring),
+        },
+        "generated_manifest": (
             {
-                "site": str(Path(post_refresh_dir)),
-                "generation": _site_generation(Path(post_refresh_dir)),
+                "sha256": manifest_digest,
+                "attempts": len(generated_attempts),
+                "rehearsal_window": manifest_window,
             }
-            if post_refresh_dir is not None
+            if manifest_doc is not None
             else None
         ),
         "summary": {
             "baseline_reports": len(baseline_reports),
             "candidate_reports": len(candidate_reports),
-            "parse_errors": len(baseline_errors) + len(candidate_errors),
+            "post_refresh_reports": len(post_refresh_reports),
+            "post_refresh_parse_errors": len(post_refresh_errors),
+            "parse_errors": len(baseline_errors) + len(candidate_errors) + len(post_refresh_errors),
             "baseline_parse_errors": len(baseline_errors),
             "candidate_parse_errors": len(candidate_errors),
             "matched": matched,
             "matched_provider_counts": dict(sorted(matched_provider_counts.items())),
             "matched_generated": matched_generated,
+            "matched_generated_in_refresh": matched_generated_in_refresh,
             "matched_imported": matched_imported,
+            "matched_unknown": matched_unknown,
             "matched_provider_counts_generated": dict(
                 sorted(matched_provider_counts_generated.items())
+            ),
+            "matched_provider_counts_generated_in_refresh": dict(
+                sorted(matched_provider_counts_generated_in_refresh.items())
             ),
             "matched_provider_counts_imported": dict(
                 sorted(matched_provider_counts_imported.items())
             ),
-            "baseline_generated": sum(
-                1 for r in baseline.values() if r.get("origin") != "imported"
+            "matched_provider_counts_unknown": dict(
+                sorted(matched_provider_counts_unknown.items())
             ),
+            "baseline_generated": sum(1 for r in baseline.values() if r.get("origin") == "service"),
             "baseline_imported": sum(1 for r in baseline.values() if r.get("origin") == "imported"),
             "candidate_generated": sum(
-                1 for r in candidate.values() if r.get("origin") != "imported"
+                1 for r in candidate.values() if r.get("origin") == "service"
             ),
             "candidate_imported": sum(
                 1 for r in candidate.values() if r.get("origin") == "imported"
             ),
+            "candidate_unknown": sum(1 for r in candidate.values() if r.get("origin") == "unknown"),
             "baseline_only": len(missing_in_candidate),
             "candidate_only": len(extra_in_candidate),
             "comparable_specs": compared_specs.get("comparable", 0),
@@ -843,7 +1070,7 @@ def to_markdown(report: dict[str, Any]) -> str:
         "provider, repository, exact commit, action and spec are compared below.",
         "",
         f"- Matched keys: {s['matched']} · baseline-only: {s['baseline_only']} · candidate-only: {s['candidate_only']}",
-        f"- Matched generated: {s.get('matched_generated', 0)} · imported: {s.get('matched_imported', 0)}",
+        f"- Matched generated: {s.get('matched_generated', 0)} · in refresh: {s.get('matched_generated_in_refresh', 0)} · imported: {s.get('matched_imported', 0)} · unknown: {s.get('matched_unknown', 0)}",
         f"- Comparable specs: {s['comparable_specs']} · different specs: {s['different_specs']}",
         f"- Advisory vs enforced: {s['advisory_vs_enforced']}",
         f"- Coverage deltas: {s['coverage_deltas']} · outcome changes: {s['outcome_changes']}",
@@ -998,43 +1225,122 @@ def go_no_go(
         f"matched_provider_counts={provider_counts}",
     )
     generated_counts = summary.get("matched_provider_counts_generated")
+    generated_in_refresh_counts = summary.get("matched_provider_counts_generated_in_refresh")
+    imported_counts = summary.get("matched_provider_counts_imported")
+    unknown_counts = summary.get("matched_provider_counts_unknown")
     generated_matched = summary.get("matched_generated")
+    generated_in_refresh = summary.get("matched_generated_in_refresh")
+    matched_imported = summary.get("matched_imported")
+    matched_unknown = summary.get("matched_unknown")
+    matched_total = summary.get("matched")
+    candidate_generated = summary.get("candidate_generated")
+    post_refresh_reports = summary.get("post_refresh_reports")
+    post_refresh_parse_errors = summary.get("post_refresh_parse_errors")
     generated_coverage = None
-    if isinstance(generated_counts, dict):
-        generated_coverage = False
-        valid_generated = all(
-            isinstance(value, int) and not isinstance(value, bool) and value >= 0
-            for value in generated_counts.values()
+
+    def valid_count_map(value: Any) -> bool:
+        return isinstance(value, dict) and all(
+            isinstance(item, int) and not isinstance(item, bool) and item >= 0
+            for item in value.values()
         )
-        baseline_reports = summary.get("baseline_reports")
-        candidate_reports = summary.get("candidate_reports")
-        candidate_generated = summary.get("candidate_generated")
-        if (
-            valid_generated
-            and isinstance(generated_matched, int)
-            and not isinstance(generated_matched, bool)
-            and generated_matched > 0
-            and isinstance(baseline_reports, int)
-            and not isinstance(baseline_reports, bool)
-            and baseline_reports > 0
-            and isinstance(candidate_reports, int)
-            and not isinstance(candidate_reports, bool)
-            and candidate_reports > 0
-            and sum(generated_counts.values()) == generated_matched
-            and generated_matched <= baseline_reports
-            and generated_matched <= candidate_reports
-            and isinstance(candidate_generated, int)
-            and not isinstance(candidate_generated, bool)
-            and generated_matched <= candidate_generated
+
+    if (
+        valid_count_map(generated_counts)
+        and valid_count_map(generated_in_refresh_counts)
+        and valid_count_map(imported_counts)
+        and valid_count_map(unknown_counts)
+        and valid_count_map(provider_counts)
+    ):
+        generated_coverage = False
+        ints = (
+            generated_matched,
+            generated_in_refresh,
+            matched_imported,
+            matched_unknown,
+            matched_total,
+            candidate_generated,
+            post_refresh_reports,
+            post_refresh_parse_errors,
+        )
+        if all(
+            isinstance(value, int) and not isinstance(value, bool) and value >= 0 for value in ints
         ):
-            generated_coverage = all(
-                generated_counts.get(provider, 0) > 0 for provider in REQUIRED_PROVIDERS
+            providers = (
+                set(generated_counts)
+                | set(generated_in_refresh_counts)
+                | set(imported_counts)
+                | set(unknown_counts)
+                | set(provider_counts)
             )
+            per_provider_consistent = all(
+                generated_counts.get(provider, 0)
+                + imported_counts.get(provider, 0)
+                + unknown_counts.get(provider, 0)
+                == provider_counts.get(provider, 0)
+                for provider in providers
+            )
+            if (
+                generated_matched > 0
+                and generated_in_refresh > 0
+                and matched_unknown == 0
+                and matched_total > 0
+                and post_refresh_reports > 0
+                and post_refresh_parse_errors == 0
+                and sum(generated_counts.values()) == generated_matched
+                and sum(generated_in_refresh_counts.values()) == generated_in_refresh
+                and sum(imported_counts.values()) == matched_imported
+                and sum(unknown_counts.values()) == matched_unknown
+                and generated_matched + matched_imported + matched_unknown == matched_total
+                and sum(provider_counts.values()) == matched_total
+                and per_provider_consistent
+                and generated_in_refresh <= generated_matched
+                and generated_matched <= candidate_generated
+                and all(
+                    generated_in_refresh_counts.get(provider, 0)
+                    <= generated_counts.get(provider, 0)
+                    for provider in providers
+                )
+            ):
+                generated_coverage = all(
+                    generated_in_refresh_counts.get(provider, 0) > 0
+                    for provider in REQUIRED_PROVIDERS
+                )
     item(
         "refresh_coverage",
-        "Freshly generated service assessments (not imported history) cover all three curated sources",
+        "Freshly generated service assessments (not imported history) cover all three curated sources and reconcile with the post-refresh inventory",
         generated_coverage,
-        f"matched_provider_counts_generated={generated_counts} matched_generated={generated_matched}",
+        f"matched_provider_counts_generated_in_refresh={generated_in_refresh_counts} "
+        f"matched_generated_in_refresh={generated_in_refresh} "
+        f"matched_unknown={matched_unknown} post_refresh_reports={post_refresh_reports} "
+        f"post_refresh_parse_errors={post_refresh_parse_errors}",
+    )
+    freshness = report.get("freshness")
+    freshness_ok = False
+    freshness_detail = "missing freshness metadata"
+    if isinstance(freshness, dict) and _epoch(freshness.get("evaluated_at")) is not None:
+        eval_now = _epoch(now) if now is not None else time.time()
+        if eval_now is None:
+            eval_now = time.time()
+        earliest = freshness.get("earliest_expiry")
+        if earliest is None:
+            freshness_ok = True
+            freshness_detail = "no expiring candidate evidence"
+        else:
+            expiry_epoch = _epoch(earliest)
+            if expiry_epoch is None:
+                freshness_detail = "invalid earliest_expiry"
+            elif expiry_epoch <= eval_now:
+                freshness_detail = f"earliest_expiry {earliest} has passed"
+            else:
+                freshness_ok = True
+                freshness_detail = (
+                    f"earliest_expiry={earliest} evaluated_at={freshness.get('evaluated_at')}"
+                )
+    item(
+        "freshness_at_evaluation",
+        "Saved comparison evidence is still fresh when gates are evaluated",
+        freshness_ok,
+        freshness_detail,
     )
     item(
         "zero_unexplained_differences",
@@ -1114,6 +1420,8 @@ def evidence_template(*, now: str | None = None) -> dict[str, Any]:
         "schema_version": EVIDENCE_SCHEMA_VERSION,
         "generated_at": now or _iso_now(),
         "valid_until": None,
+        "rehearsal_window": {"start": None, "end": None},
+        "generated_manifest_sha256": None,
         "commits": {"service": None, "cli": None},
         "spec": {
             "image": None,
@@ -1169,13 +1477,58 @@ def validate_evidence(
     if now_epoch is None:
         now_epoch = time.time()
 
+    generated_at_epoch = _epoch(evidence.get("generated_at"))
+    if require_template or "generated_at" in evidence:
+        if generated_at_epoch is None:
+            errors.append("evidence generated_at is missing or invalid")
     valid_until = evidence.get("valid_until")
+    until_epoch = None
     if require_template or valid_until is not None:
         until_epoch = _epoch(valid_until)
         if until_epoch is None:
             errors.append("evidence valid_until is missing or invalid")
         elif until_epoch <= now_epoch:
             errors.append("evidence is stale (valid_until has passed)")
+        elif generated_at_epoch is not None and until_epoch <= generated_at_epoch:
+            errors.append("evidence valid_until must be after generated_at")
+
+    evidence_window = None
+    if require_template or "rehearsal_window" in evidence:
+        try:
+            evidence_window = _validate_window(evidence.get("rehearsal_window"))
+        except ValueError as exc:
+            errors.append(f"invalid rehearsal_window: {exc}")
+    report_manifest = report.get("generated_manifest")
+    if not isinstance(report_manifest, dict) or not isinstance(report_manifest.get("sha256"), str):
+        errors.append("report has no generated manifest binding")
+    else:
+        manifest_sha = evidence.get("generated_manifest_sha256")
+        if not isinstance(manifest_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_sha):
+            errors.append("evidence generated_manifest_sha256 is missing or invalid")
+        elif manifest_sha != report_manifest["sha256"]:
+            errors.append("evidence generated_manifest_sha256 does not match report")
+        report_window = report_manifest.get("rehearsal_window")
+        if evidence_window is not None:
+            try:
+                validated_report_window = _validate_window(report_window)
+            except ValueError:
+                errors.append("report generated manifest has invalid rehearsal_window")
+            else:
+                if validated_report_window != evidence_window:
+                    errors.append("evidence rehearsal_window does not match report")
+    post_refresh = report.get("post_refresh")
+    if not isinstance(post_refresh, dict):
+        errors.append("report has no post_refresh inventory")
+    else:
+        reports_count = post_refresh.get("reports")
+        if (
+            not isinstance(reports_count, int)
+            or isinstance(reports_count, bool)
+            or reports_count <= 0
+        ):
+            errors.append("post_refresh inventory is empty or invalid")
+        if post_refresh.get("parse_errors") != 0:
+            errors.append("post_refresh inventory has parse errors")
 
     commits = evidence.get("commits")
     if not isinstance(commits, dict):
@@ -1240,22 +1593,64 @@ def validate_evidence(
                 errors.append(f"drill did not pass: {name}")
             if not isinstance(drill.get("evidence"), str) or not drill["evidence"].strip():
                 errors.append(f"drill evidence missing: {name}")
+            if not isinstance(drill.get("owner"), str) or not drill["owner"].strip():
+                errors.append(f"drill owner missing: {name}")
+            if _epoch(drill.get("at")) is None:
+                errors.append(f"drill timestamp missing or invalid: {name}")
 
-    resolutions = evidence.get("resolutions")
-    if resolutions is not None:
-        entries = list(resolutions.values()) if isinstance(resolutions, dict) else resolutions
-        if not isinstance(entries, list):
-            errors.append("resolutions must be a list or object")
+    if "resolutions" not in evidence:
+        errors.append("missing resolutions list")
+    else:
+        resolutions = evidence.get("resolutions")
+        resolution_map: dict[str, Any] = {}
+        if isinstance(resolutions, dict):
+            entries = list(resolutions.items())
+            is_mapping = True
+        elif isinstance(resolutions, list):
+            entries = [(None, entry) for entry in resolutions]
+            is_mapping = False
         else:
-            for index, entry in enumerate(entries):
+            entries = None
+            is_mapping = False
+            errors.append("resolutions must be a list or object")
+        if entries is not None:
+            for index, (key, entry) in enumerate(entries):
                 if not isinstance(entry, dict):
                     errors.append(f"invalid resolution at index {index}")
                     continue
+                rid = key if is_mapping else entry.get("id")
+                if not isinstance(rid, str) or not rid.strip():
+                    errors.append(f"resolution missing id at index {index}")
+                    continue
+                if rid in resolution_map:
+                    errors.append(f"duplicate resolution id: {rid}")
+                    continue
                 if entry.get("status") != "resolved":
-                    errors.append(f"unresolved resolution at index {index}")
+                    errors.append(f"unresolved resolution: {rid}")
                 for field in ("owner", "resolution"):
                     if not isinstance(entry.get(field), str) or not entry[field].strip():
-                        errors.append(f"resolution missing {field} at index {index}")
+                        errors.append(f"resolution missing {field}: {rid}")
+                resolution_map[rid] = entry
+            report_discrepancies = report.get("discrepancies")
+            if isinstance(report_discrepancies, list):
+                discrepancy_ids = {
+                    d.get("id")
+                    for d in report_discrepancies
+                    if isinstance(d, dict) and isinstance(d.get("id"), str)
+                }
+                for discrepancy in report_discrepancies:
+                    if not isinstance(discrepancy, dict):
+                        continue
+                    if (
+                        discrepancy.get("status") == "resolved"
+                        and discrepancy.get("id") not in resolution_map
+                    ):
+                        errors.append(
+                            f"resolved discrepancy missing resolution: {discrepancy.get('id')}"
+                        )
+                for rid in resolution_map:
+                    if rid not in discrepancy_ids:
+                        errors.append(f"resolution does not match a report discrepancy: {rid}")
 
     approvals = evidence.get("approvals")
     if not isinstance(approvals, dict):
@@ -1334,6 +1729,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--baseline", required=True, type=Path)
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--post-refresh", type=Path)
+    parser.add_argument("--generated-manifest", type=Path)
     parser.add_argument("--resolutions", type=Path)
     parser.add_argument("--operational", type=Path)
     parser.add_argument("--format", choices=["json", "markdown"], default="json")
@@ -1346,6 +1742,7 @@ def main(argv: list[str] | None = None) -> int:
         resolutions=resolutions,
         operational=operational,
         post_refresh_dir=args.post_refresh,
+        generated_manifest=args.generated_manifest,
     )
     if args.format == "markdown":
         print(to_markdown(report), end="")

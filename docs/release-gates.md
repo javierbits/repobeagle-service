@@ -7,13 +7,16 @@ licensing was approved separately under #11.
 
 ## Shadow comparison
 
-`python3 -m rb_service.shadow --baseline LEGACY_SITE --candidate CANDIDATE_SITE
---post-refresh LEGACY_POST --format markdown` joins reports by provider,
-repository, exact commit, requested action and comparable spec/evidence scope.
-The saved comparison records exact manifest digests for baseline, post-refresh
-and candidate generations and separates `origin=imported` legacy reports from
-`origin=service` generated reports. Imported reports never satisfy
-`refresh_coverage`.
+`python3 -m rb_service.shadow --baseline LEGACY_PRE --candidate CANDIDATE_SITE
+--post-refresh LEGACY_POST --generated-manifest private/generated-manifest.json
+--format markdown` joins reports by provider, repository, exact commit,
+requested action and comparable spec/evidence scope. The saved comparison
+records exact manifest digests for baseline, post-refresh and candidate
+generations, parses the actual post-refresh inventory, and binds generated
+coverage to an independent manifest of completed service attempts in the
+rehearsal window. Only manifest-bound reports count as `origin=service`;
+legacy history is `origin=imported`, and anything else is `origin=unknown`.
+Imported/unknown reports never satisfy `refresh_coverage`.
 
 - Legacy advisory reports without a requested action are matched uniquely by
   exact commit to a candidate action and counted under `advisory_vs_enforced`;
@@ -65,9 +68,12 @@ not been performed against production.
    count for each required provider, sum to `summary.matched`, and not exceed
    either baseline or candidate report totals.
 6. Freshly generated service assessments (not imported history) cover all three
-   curated sources; `summary.matched_provider_counts_generated` must be
-   positive for GitHub, Hugging Face and ModelScope and consistent with
-   `matched_generated` and candidate totals.
+   curated sources and reconcile with the post-refresh inventory:
+   `summary.matched_provider_counts_generated_in_refresh` must be positive for
+   GitHub, Hugging Face and ModelScope, consistent with generated/imported/
+   unknown totals and candidate totals, with zero unknown provenance and no
+   post-refresh parse errors. Saved comparison freshness must still be valid at
+   gate evaluation time.
 7. Isolation, budgets, owner-approved freshness targets, sustained throughput
    and backlog recovery demonstrated under measured load.
 8. Signed publication and atomic switch tested with failures at each step;
@@ -85,9 +91,10 @@ template, exact generation bindings, drill results, approval record and
 `valid_until` before evaluating gates. The three-source gate requires
 `summary.matched_provider_counts` in the saved comparison to have a positive
 count for GitHub, Hugging Face and ModelScope; `refresh_coverage` requires the
-same for freshly generated assessments. The current state has open gates
-(production signing identity, shadow refresh cycle, approvals, domain/TLS
-confirmation, live monitoring channel, budget/retention/RPO/RTO).
+same for freshly generated assessments, and `freshness_at_evaluation` rejects
+comparisons whose saved earliest expiry has passed. The current state has open
+gates (production signing identity, shadow refresh cycle, approvals,
+domain/TLS confirmation, live monitoring channel, budget/retention/RPO/RTO).
 
 The comparison CLI reports discrepancies. Its exit status alone cannot
 authorize cutover. Bundle counts check file presence only. Set
