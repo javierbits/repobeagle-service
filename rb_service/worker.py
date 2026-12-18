@@ -64,13 +64,17 @@ def tool_state(result: Any) -> str:
         return "not_applicable"
     if status in ("disabled", "skipped_disabled") or result.get("disabled") is True:
         return "disabled"
-    if status in ("unavailable", "missing", "not_installed") or result.get(
-        "unavailable"
-    ) is True or result.get("available") is False:
+    if (
+        status in ("unavailable", "missing", "not_installed")
+        or result.get("unavailable") is True
+        or result.get("available") is False
+    ):
         return "unavailable"
-    if status in ("budget_limited", "budget-limited") or result.get(
-        "budget_limited"
-    ) is True or result.get("budget_exceeded") is True:
+    if (
+        status in ("budget_limited", "budget-limited")
+        or result.get("budget_limited") is True
+        or result.get("budget_exceeded") is True
+    ):
         return "budget_limited"
     if status in ("failed", "error") or result.get("error"):
         return "failed"
@@ -97,26 +101,25 @@ def tool_gaps(meta):
     if not isinstance(tools, dict) or not tools:
         return ["tool inventory"]
     return sorted(
-        name
-        for name, result in tools.items()
-        if tool_state(result) not in SUCCESS_STATES
+        name for name, result in tools.items() if tool_state(result) not in SUCCESS_STATES
     )
 
 
-def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = None) -> dict[str, Any]:
+def coverage_summary(
+    meta: dict[str, Any], decision: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Keep report completeness, required coverage, risk and outcome separate."""
     states = tool_states(meta)
     gaps = tool_gaps(meta)
     missing_checks = (
         list(decision.get("missing_checks") or []) if isinstance(decision, dict) else []
     )
+
     def required_list(container, key):
         if not isinstance(container, dict) or key not in container:
             return [], False
         value = container[key]
-        if isinstance(value, list) and all(
-            isinstance(item, str) and item for item in value
-        ):
+        if isinstance(value, list) and all(isinstance(item, str) and item for item in value):
             return list(value), False
         return [], True
 
@@ -127,16 +130,8 @@ def coverage_summary(meta: dict[str, Any], decision: dict[str, Any] | None = Non
     required = sorted(set(meta_required) | set(decision_required))
     malformed_required = meta_bad or decision_bad
     required_missing = sorted(
-        {
-            item
-            for item in (missing_checks + gaps)
-            if (not required and item) or item in required
-        }
-        | {
-            str(req)
-            for req in required
-            if states.get(str(req)) not in SUCCESS_STATES
-        }
+        {item for item in (missing_checks + gaps) if (not required and item) or item in required}
+        | {str(req) for req in required if states.get(str(req)) not in SUCCESS_STATES}
         | ({"required_checks_malformed"} if malformed_required else set())
     )
     counts = {state: 0 for state in TOOL_STATES}
@@ -166,18 +161,13 @@ def validate(report, repo, sha, code, action=None):
     if (
         meta.get("target") != target(repo)
         or meta.get("commit") != sha
-        or any(
-            meta.get(k, sha) != sha for k in ("ref", "resolved_revision", "scanned_sha")
-        )
+        or any(meta.get(k, sha) != sha for k in ("ref", "resolved_revision", "scanned_sha"))
     ):
         raise ScanError("pinned source or revision mismatch")
     if report.get("verdict") not in ("GREEN", "YELLOW", "RED"):
         raise ScanError("invalid risk color")
     if not action:
-        if (
-            code not in (0, 1, 2)
-            or (report.get("decision") or {}).get("enforcement") == "enforced"
-        ):
+        if code not in (0, 1, 2) or (report.get("decision") or {}).get("enforcement") == "enforced":
             raise ScanError("unexpected consumer or failure result")
         return None
     d = report.get("decision")
@@ -186,10 +176,7 @@ def validate(report, repo, sha, code, action=None):
     if not (
         isinstance(d, dict)
         and isinstance(safety, dict)
-        and all(
-            isinstance(safety.get(k), dict)
-            for k in ("request", "identity", "decisions")
-        )
+        and all(isinstance(safety.get(k), dict) for k in ("request", "identity", "decisions"))
         and report.get("schema") == "report"
         and report.get("schema_version") == 2
         and d.get("schema") == "decision"
@@ -215,8 +202,7 @@ def validate(report, repo, sha, code, action=None):
         if "required_checks" in container:
             source = container["required_checks"]
             if not (
-                isinstance(source, list)
-                and all(isinstance(item, str) and item for item in source)
+                isinstance(source, list) and all(isinstance(item, str) and item for item in source)
             ):
                 raise ScanError(f"invalid {label} required checks")
     if code == 0 and OUTCOMES[code] == "ALLOW":
@@ -302,9 +288,10 @@ def run_scan(
             raise ScanError("consumer mode requires explicit --action")
         action = extra_args[extra_args.index("--action") + 1]
     if spec:
-        from .isolation import isolated
+        from .isolation import isolated, relay_for
 
-        code, raw = isolated(repo, sha, spec, timeout)
+        with relay_for(spec):
+            code, raw = isolated(repo, sha, spec, timeout)
         if len(raw) > MAX_REPORT_BYTES:
             raise ScanError("oversized report")
         try:
@@ -362,9 +349,7 @@ def run_scan(
                     env=env,
                 )
             except subprocess.TimeoutExpired as ex:
-                raise ScanError(
-                    f"scan timed out after {timeout}s for {repo}@{sha[:12]}"
-                ) from ex
+                raise ScanError(f"scan timed out after {timeout}s for {repo}@{sha[:12]}") from ex
             if proc.returncode not in (0, 1, 2, 3) or not report_tmp.is_file():
                 tail = (proc.stderr or proc.stdout or "").strip()[-400:]
                 raise ScanError(
@@ -374,9 +359,7 @@ def run_scan(
                 raw = _read_report_limited(report_tmp)
                 report = json.loads(raw)
             except (OSError, ValueError) as ex:
-                raise ScanError(
-                    f"unreadable report for {repo}@{sha[:12]}: {ex}"
-                ) from ex
+                raise ScanError(f"unreadable report for {repo}@{sha[:12]}: {ex}") from ex
         code = proc.returncode
         exit_code = proc.returncode
     decision = validate(report, repo, sha, code, action)
@@ -388,11 +371,7 @@ def run_scan(
     coverage = coverage_summary(meta, decision)
     gaps = coverage["missing_tools"]
     tools_ok = not gaps
-    complete = (
-        meta.get("complete") is True
-        and bool(tools_ok)
-        and not coverage["required_missing"]
-    )
+    complete = meta.get("complete") is True and bool(tools_ok) and not coverage["required_missing"]
     meta = dict(meta)
     meta["report_digest"] = fingerprint
     meta["outcome"] = decision["outcome"] if decision else None

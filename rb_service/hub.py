@@ -21,10 +21,16 @@ class HubError(RuntimeError):
     pass
 
 
+class HubNotFound(HubError):
+    """The provider authoritatively reports the model does not exist."""
+
+
+class HubResponseError(HubError):
+    """The provider returned a malformed or incomplete JSON payload."""
+
+
 def token_from_env(token: str | None = None) -> str | None:
-    return (
-        token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
-    )
+    return token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
 
 
 def parse_next_link(link_header: str | None) -> str | None:
@@ -55,23 +61,19 @@ def _get(
                 def redirect_request(self, *args, **kwargs):
                     return None
 
-            with urllib.request.build_opener(NoRedirect()).open(
-                req, timeout=timeout
-            ) as resp:
+            with urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout) as resp:
                 body = resp.read() if max_bytes is None else resp.read(max_bytes + 1)
                 if max_bytes is not None and len(body) > max_bytes:
                     raise HubError("oversized Hub response")
                 return body, resp.headers
         except urllib.error.HTTPError as ex:
             if ex.code == 404:
-                raise HubError(f"404 for {url}") from ex
+                raise HubNotFound(f"404 for {url}") from ex
             if ex.code not in (429, 500, 502, 503, 504) or attempt == retries - 1:
                 raise HubError(f"HTTP {ex.code} for {url}: {str(ex)[:160]}") from ex
             retry_after = ex.headers.get("Retry-After") if ex.headers else None
             pause = (
-                int(retry_after)
-                if retry_after and retry_after.isdigit()
-                else 2 ** (attempt + 1)
+                int(retry_after) if retry_after and retry_after.isdigit() else 2 ** (attempt + 1)
             )
             time.sleep(min(120, pause))
         except Exception as ex:
@@ -94,17 +96,39 @@ def list_models_page(
             "&expand[]=sha&expand[]=lastModified"
         )
     body, headers = _get(url, token=token)
-    data = json.loads(body.decode("utf-8"))
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HubResponseError("invalid Hub listing JSON") from exc
     if not isinstance(data, list):
-        raise HubError("Hub listing did not return a list")
+        raise HubResponseError("Hub listing did not return a list")
     return data, parse_next_link(headers.get("Link"))
 
 
 def get_model(repo: str, token: str | None = None) -> dict[str, Any]:
     body, _ = _get(f"{API}/models/{urllib.parse.quote(repo, safe='/')}", token=token)
-    data = json.loads(body.decode("utf-8"))
-    if not isinstance(data, dict) or not data.get("sha"):
-        raise HubError(f"no sha for {repo}")
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HubResponseError(f"invalid Hub response for {repo}") from exc
+    if not isinstance(data, dict):
+        raise HubResponseError(f"invalid Hub response for {repo}")
+    for field in ("private", "disabled"):
+        if field in data and not isinstance(data[field], bool):
+            raise HubResponseError(f"invalid Hub {field} field for {repo}")
+    if "gated" in data:
+        gated = data["gated"]
+        if not isinstance(gated, bool) and gated not in ("auto", "manual"):
+            raise HubResponseError(f"invalid Hub gated field for {repo}")
+    # Visibility is authoritative even when a gated/private payload omits a revision.
+    if data.get("private") is True or data.get("disabled") is True:
+        return data
+    gated = data.get("gated")
+    if gated is not False and gated is not None:
+        return data
+    sha = data.get("sha")
+    if not isinstance(sha, str) or not sha.strip():
+        raise HubResponseError(f"invalid or missing Hub revision for {repo}")
     return data
 
 

@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -80,18 +81,23 @@ class RoleTests(unittest.TestCase):
             "event_key": "e1",
         }
         self.state.record_discovery_page(
-            "huggingface", "recent", [row],
-            cursor=None, complete_watermark=None, sweep_id="s1",
-            sweep_started=utc_iso(NOW), status="completed", reason=None,
-            check_expected=False, now=utc_iso(NOW),
+            "huggingface",
+            "recent",
+            [row],
+            cursor=None,
+            complete_watermark=None,
+            sweep_id="s1",
+            sweep_started=utc_iso(NOW),
+            status="completed",
+            reason=None,
+            check_expected=False,
+            now=utc_iso(NOW),
         )
 
     def test_admission_role_defaults_to_dry_run_then_applies_when_enabled(self):
         self.seed_candidate()
         resolver = lambda repo: {"sha": A, "visibility": "public"}
-        dry = roles.role_admission(
-            self.state, action="load", resolver=resolver, now=NOW
-        )
+        dry = roles.role_admission(self.state, action="load", resolver=resolver, now=NOW)
         self.assertTrue(dry["dry_run"])
         self.assertEqual(dry["processed"], 1)
         self.assertEqual(dry["enqueued"], 0)
@@ -122,13 +128,24 @@ class RoleTests(unittest.TestCase):
         )
         self.assertEqual(skipped, {"skipped": "scan_disabled"})
         self.assertEqual(called, [])
-        enabled = modes.effective_modes(
-            {"observe_only": False, "scan_enabled": True}
-        )
+        enabled = modes.effective_modes({"observe_only": False, "scan_enabled": True})
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "ruleset": "v1",
+            "toolchain": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "args": ["--consumer", "--action", "load"],
+        }
         ran = roles.role_worker(
             self.state,
             modes=enabled,
             out_dir=self.root / "raw",
+            spec=spec,
             process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
         )
         self.assertEqual(ran, {"scanned": 1})
@@ -140,14 +157,127 @@ class RoleTests(unittest.TestCase):
             ),
             {"skipped": "publish_disabled"},
         )
-        publish = modes.effective_modes(
-            {"observe_only": False, "publish_enabled": True}
-        )
+        publish = modes.effective_modes({"observe_only": False, "publish_enabled": True})
         staged = roles.role_staging(
             self.state, modes=publish, vault=self.root / "vault", out=self.root / "site"
         )
         self.assertIn("rendered", staged)
+        self.assertFalse(staged["signed"])
+        self.assertFalse(staged["promoted"])
         self.assertTrue((self.root / "site" / "manifest.json").is_file())
+
+    def test_discovery_role_bootstraps_curated_lists_from_data_dir(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        (tools / "index-repos.txt").write_text("owner/repo\n")
+        (tools / "index-huggingface.txt").write_text("")
+        (tools / "index-modelscope.txt").write_text("")
+        (self.root / "curated.commit").write_text("abc1234\n")
+
+        class Adapter:
+            provider = "huggingface"
+            adapter_version = "fake-v1"
+
+            def list_changes(self, cursor, budget, *, limit=500):
+                return ChangePage(records=[], next_cursor=None)
+
+        first = roles.run_role(
+            "discovery",
+            self.root,
+            adapter=Adapter(),
+            now=NOW,
+            curated_lookup=lambda repo: A,
+        )
+        self.assertEqual(first["curated_import"]["source_commit"], "abc1234")
+        self.assertEqual(first["curated_import"]["added"], ["owner@github.com/repo"])
+        second = roles.run_role(
+            "discovery",
+            self.root,
+            adapter=Adapter(),
+            now=NOW + 10,
+            curated_lookup=lambda repo: A,
+        )
+        self.assertEqual(second["curated_import"]["skipped"], "unchanged")
+        # A transient Git/provider failure must not abort the recent sweep.
+        tools2 = self.root / "tools2"
+        tools2.mkdir()
+        (tools2 / "index-repos.txt").write_text("owner/other\n")
+        (tools2 / "index-huggingface.txt").write_text("")
+        (tools2 / "index-modelscope.txt").write_text("")
+        failed = roles.role_discovery(
+            self.state,
+            adapter=Adapter(),
+            now=NOW + 20,
+            curated_folder=tools2,
+            curated_commit="def5678",
+            curated_lookup=lambda repo: (_ for _ in ()).throw(
+                subprocess.TimeoutExpired(["git"], 1)
+            ),
+        )
+        self.assertEqual(failed["curated_reconcile"]["transient"], 1)
+        self.assertEqual(failed["recent"]["status"], "completed")
+
+    def test_worker_requires_spec_and_discovery_unit_bootstraps(self):
+        repo = Path(__file__).resolve().parent.parent
+        discovery = (repo / "ops" / "repobeagle-discovery.service").read_text()
+        self.assertIn("--curated-folder", discovery)
+        modes_path = self.root / "modes.json"
+        modes_path.write_text(
+            json.dumps(
+                {
+                    "observe_only": False,
+                    "scan_enabled": True,
+                    "admission_dry_run": True,
+                    "admission_enabled": False,
+                    "publish_enabled": False,
+                    "webhook_enabled": False,
+                    "notify_enabled": False,
+                }
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "requires spec.json"):
+            roles.run_role("worker", self.root, mode_file=modes_path)
+        with self.assertRaisesRegex(ValueError, "isolated scan specification"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+            )
+        with self.assertRaisesRegex(ValueError, "worker specification missing image"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                spec={},
+            )
+        with self.assertRaisesRegex(ValueError, "isolated scan specification"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                process_fn=lambda *a, **k: {"scanned": 1},
+            )
+        called = []
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            roles.role_worker(
+                self.state,
+                modes=modes.effective_modes({"observe_only": False, "scan_enabled": True}),
+                out_dir=self.root / "raw",
+                spec={
+                    "image": "scanner@sha256:" + "a" * 64,
+                    "network": "rb-restricted-test",
+                    "proxy": "http://rb-pilot-relay:3128",
+                    "profile": "balanced",
+                    "platform": "linux/arm64",
+                    "ruleset": "v1",
+                    "policy": "builtin",
+                    "selection": "repository",
+                    "args": ["--consumer", "--action", "load"],
+                    "schema_version": 3,
+                },
+                process_fn=lambda *a, **k: called.append(k) or {"scanned": 1},
+            )
+        self.assertEqual(called, [])
 
     def test_discovery_role_emits_candidates_and_health_reads(self):
         class Adapter:
@@ -223,23 +353,19 @@ class WebhookAndManualTests(unittest.TestCase):
     def test_invalid_requests_and_oversize(self):
         raw = b'{"event":"repo.update","repo":"owner/model"}'
         self.assertEqual(
-            self.receiver.receive({"X-Hub-Signature-256": "sha256=" + "0" * 64, "X-HF-Event": "repo.update"}, raw)[0],
+            self.receiver.receive(
+                {"X-Hub-Signature-256": "sha256=" + "0" * 64, "X-HF-Event": "repo.update"}, raw
+            )[0],
             401,
         )
-        self.assertEqual(
-            self.receiver.receive({"X-Hub-Signature-256": "md5=abc"}, raw)[0], 401
-        )
+        self.assertEqual(self.receiver.receive({"X-Hub-Signature-256": "md5=abc"}, raw)[0], 401)
         headers = self.sign(raw)
         headers["X-HF-Event"] = "unknown.event"
         self.assertEqual(self.receiver.receive(headers, raw)[0], 400)
         bad_json = b"not json"
         self.assertEqual(self.receiver.receive(self.sign(bad_json), bad_json)[0], 400)
-        small = webhook.WebhookReceiver(
-            self.state, secrets=["current-secret"], max_body_bytes=10
-        )
-        self.assertEqual(
-            small.receive(small and self.sign(b"x" * 100), b"x" * 100)[0], 413
-        )
+        small = webhook.WebhookReceiver(self.state, secrets=["current-secret"], max_body_bytes=10)
+        self.assertEqual(small.receive(small and self.sign(b"x" * 100), b"x" * 100)[0], 413)
         # Non-canonical hint is ignored, never treated as a URL or command.
         evil = json.dumps({"event": "repo.update", "repo": "https://evil.example/a/b"}).encode()
         status, body = self.receiver.receive(self.sign(evil), evil)
@@ -248,7 +374,19 @@ class WebhookAndManualTests(unittest.TestCase):
 
     def test_manual_requests_and_policy_change_invalidate_and_enqueue(self):
         self.state.record_observation("owner/model", A, observed_at=TS)
-        self.state.register_spec({"schema_version": 2, "image": "i", "ruleset": "r", "profile": "balanced", "policy": "p", "selection": "repository", "platform": "linux/arm64", "args": ["--consumer", "--action", "download"], "toolchain": "v1"})
+        self.state.register_spec(
+            {
+                "schema_version": 2,
+                "image": "i",
+                "ruleset": "r",
+                "profile": "balanced",
+                "policy": "p",
+                "selection": "repository",
+                "platform": "linux/arm64",
+                "args": ["--consumer", "--action", "download"],
+                "toolchain": "v1",
+            }
+        )
         attempt = self.state.record_scan(
             repo="owner/model",
             sha=A,

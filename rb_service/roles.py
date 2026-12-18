@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import time
 from collections import Counter
 from pathlib import Path
@@ -38,7 +39,7 @@ def role_discovery(
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     result: dict[str, Any] = {}
     if curated_folder is not None and curated_commit:
-        result["curated_import"] = curated.import_curated(
+        result["curated_import"] = curated.import_if_changed(
             state,
             curated_folder,
             source_commit=curated_commit,
@@ -107,9 +108,7 @@ def role_admission(
         if resolver is not None:
             if not dry_run:
                 before = state.repository(event["repo"])
-                expected = (
-                    int(before["head_generation"] or 0) if before is not None else 0
-                )
+                expected = int(before["head_generation"] or 0) if before is not None else 0
                 expected_visibility = before["visibility"] if before is not None else None
                 expected_absent = before is None
             try:
@@ -125,9 +124,7 @@ def role_admission(
             if error or not sha:
                 if isinstance(error, str) and error in withdrawn_errors:
                     visibility = (
-                        error
-                        if error in ("private", "gated", "disabled")
-                        else "unavailable"
+                        error if error in ("private", "gated", "disabled") else "unavailable"
                     )
                     if not dry_run:
                         applied = state.set_visibility(
@@ -225,6 +222,11 @@ def role_worker(
 ) -> dict[str, Any]:
     if not mode_flags.role_enabled("worker", modes):
         return {"skipped": "scan_disabled"}
+    if spec is None:
+        raise ValueError("worker requires an isolated scan specification")
+    from .isolation import validate_spec
+
+    validate_spec(spec)
     if process_fn is None:
         from .poller import process_queue as process_fn
     return process_fn(
@@ -254,7 +256,12 @@ def role_staging(
     try:
         synced = publisher.sync(state)
         rendered = publisher.render(full=full)
-        return {"synced": synced, "rendered": rendered}
+        return {
+            "synced": synced,
+            "rendered": rendered,
+            "signed": False,
+            "promoted": False,
+        }
     finally:
         publisher.db.close()
 
@@ -323,9 +330,7 @@ def role_health(
             else (root_path / "alerts.json" if root_path is not None else None),
         )
         try:
-            alert_summary = manager.process(
-                found, now=now_epoch, config=alert_config, sink=None
-            )
+            alert_summary = manager.process(found, now=now_epoch, config=alert_config, sink=None)
         finally:
             manager.close()
         status["components"]["alerts"] = {
@@ -337,9 +342,7 @@ def role_health(
             "updated": now_iso,
         }
         if alert_summary.get("delivery_failures", 0):
-            status["reasons"] = sorted(
-                set(status.get("reasons", [])) | {"alert_delivery_failed"}
-            )
+            status["reasons"] = sorted(set(status.get("reasons", [])) | {"alert_delivery_failed"})
         else:
             status["reasons"] = [
                 reason
@@ -392,7 +395,9 @@ def provider_resolver(repo: str) -> dict[str, Any]:
     """Resolve an authoritative provider head with one bounded request."""
     ref = RepoRef.from_key(repo)
     adapter = adapter_for(ref)
-    budget = Budget(max_pages=1, max_requests=1, max_total_bytes=2 * 1024 * 1024, deadline_seconds=10)
+    budget = Budget(
+        max_pages=1, max_requests=1, max_total_bytes=2 * 1024 * 1024, deadline_seconds=10
+    )
     try:
         result = adapter.resolve_head(ref, budget)
     except Exception:
@@ -446,11 +451,31 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
             adapter = kwargs.pop("adapter", None)
             if adapter is None:
                 adapter = HuggingFaceAdapter()
-            return role_discovery(state, adapter=adapter, **kwargs)
+            folder = kwargs.pop("curated_folder", None)
+            commit = kwargs.pop("curated_commit", None)
+            if folder is None:
+                candidate = root / "tools"
+                if (candidate / "index-repos.txt").is_file():
+                    folder = candidate
+            if folder is not None and not commit:
+                commit = os.environ.get("RB_CURATED_COMMIT")
+                if not commit:
+                    marker = root / "curated.commit"
+                    if marker.is_file():
+                        commit = marker.read_text(encoding="utf-8").strip()
+            return role_discovery(
+                state,
+                adapter=adapter,
+                curated_folder=folder,
+                curated_commit=commit,
+                **kwargs,
+            )
         if role == "admission":
-            action = kwargs.pop("action", None) or __import__("os").environ.get(
-                "RB_ADMISSION_ACTION"
-            ) or _spec_action(spec_path)
+            action = (
+                kwargs.pop("action", None)
+                or __import__("os").environ.get("RB_ADMISSION_ACTION")
+                or _spec_action(spec_path)
+            )
             resolver = kwargs.pop("resolver", None) or provider_resolver
             return role_admission(
                 state,
@@ -461,9 +486,14 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 **kwargs,
             )
         if role == "worker":
-            spec_doc = (
-                json.loads(spec_path.read_bytes()) if spec_path.is_file() else None
-            )
+            if not spec_path.is_file():
+                raise ValueError("worker requires spec.json for isolated scanning")
+            try:
+                spec_doc = json.loads(spec_path.read_bytes())
+            except ValueError as exc:
+                raise ValueError("worker spec.json is invalid") from exc
+            if not isinstance(spec_doc, dict):
+                raise ValueError("worker spec.json must be an object")
             return role_worker(
                 state,
                 modes=modes,
@@ -480,9 +510,7 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 **kwargs,
             )
         if role == "health":
-            spec_doc = (
-                json.loads(spec_path.read_bytes()) if spec_path.is_file() else {}
-            )
+            spec_doc = json.loads(spec_path.read_bytes()) if spec_path.is_file() else {}
             image = spec_doc.get("image") if isinstance(spec_doc, dict) else None
             return role_health(
                 state,

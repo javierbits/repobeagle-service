@@ -73,9 +73,7 @@ def poll_once(
             if not newest or ts > parse_ts(newest):
                 newest = modified
             state.upsert_repo(repo, sha, modified)
-            if state.should_enqueue(repo, sha) and state.enqueue(
-                repo, sha, reason="discovery"
-            ):
+            if state.should_enqueue(repo, sha) and state.enqueue(repo, sha, reason="discovery"):
                 queued += 1
         # The checkpoint follows durable writes. A crash can replay a page safely.
         if reached_old or not next_url:
@@ -87,9 +85,7 @@ def poll_once(
             raise hub.HubError("repeated pagination cursor")
         state.set_meta(
             "hub_cursor",
-            json.dumps(
-                {"full": full, "newest": newest, "next": next_url, "spec": state.spec}
-            ),
+            json.dumps({"full": full, "newest": newest, "next": next_url, "spec": state.spec}),
         )
         if max_pages and pages >= max_pages:
             break
@@ -139,6 +135,10 @@ def process_queue(
     log = log or (lambda msg: print(msg, file=sys.stderr))
     from .scheduler import fingerprint
 
+    if spec is not None:
+        from .isolation import validate_spec
+
+        validate_spec(spec)
     if state.spec != (fingerprint(spec) if spec else "legacy"):
         raise ValueError("scan configuration changed, restart the worker")
     batch_size = max(1, int(limit or workers * 2))

@@ -16,10 +16,15 @@ exec 9>"$d/writer.lock"
 flock -n 9
 if [[ -f "$d/spec.json" ]]; then cmp ops/spec.json "$d/spec.json"; fi
 install -m600 ops/spec.json "$d/"
-for file in ops/tools/index*.txt; do
-    test -e "$d/tools/${file##*/}" || install -m600 "$file" "$d/tools/"
-done
-install -m600 rb_service/*.py "$d/app/rb_service/"
+ for file in ops/tools/index*.txt; do
+     test -e "$d/tools/${file##*/}" || install -m600 "$file" "$d/tools/"
+ done
+ commit=$(git -C "$(dirname "$0")/.." rev-parse HEAD)
+ if [[ ! -s "$d/curated.commit" ]]; then
+     printf '%s\n' "$commit" > "$d/curated.commit"
+     chmod 600 "$d/curated.commit"
+ fi
+ install -m600 rb_service/*.py "$d/app/rb_service/"
 install -m600 ops/relay.py ops/scan.sh "$d/app/ops/"
 install -m600 ops/repobeagle-local.service ops/repobeagle-pilot.{service,timer} "$units/"
 systemctl --user daemon-reload
