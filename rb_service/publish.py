@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 11
+RENDERER_VERSION = 12
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "6"
@@ -1760,7 +1760,13 @@ class Publisher:
                 "pages": history_pages,
             }
             self._write(f"v1/repos/{slug_repo}/latest.json", encode(view))
-            self._write(f"v1/repos/{slug_repo}/history/index.json", encode(history_index))
+            history_path = f"v1/repos/{slug_repo}/history/index.json"
+            if history_pages:
+                self._write(history_path, encode(history_index))
+            else:
+                stale = self.out / history_path
+                if stale.is_file() and not stale.is_symlink():
+                    stale.unlink()
             if selected and selected["report"]:
                 self._write_assessment(
                     repo=repo,
