@@ -6,6 +6,7 @@
   "selection": "repository",
   "ruleset": "92559dde022f",
   "toolchain": "1b2b556",
+  "scanner_version": "1.205.1",
   "policy": "builtin",
   "profile": "balanced",
   "args": [
