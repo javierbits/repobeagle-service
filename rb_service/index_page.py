@@ -1,5 +1,15 @@
 """Public catalog index page, styled after the standalone RepoBeagle index."""
 
+HEADERS = """/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'
+  Cache-Control: public, max-age=0, must-revalidate
+/og.png
+  Cache-Control: public, max-age=86400
+"""
+
 INDEX = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RepoBeagle index: repository and model verdicts</title>
