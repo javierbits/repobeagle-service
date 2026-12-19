@@ -51,8 +51,6 @@ def _validate_site_file(path: Path, root: Path) -> dict[str, Any]:
     if path.is_symlink() or not path.is_file():
         raise ValueError("site contains a symlink or non-regular file")
     size = path.stat().st_size
-    if size > MAX_ASSET_SIZE:
-        raise ValueError(f"site asset exceeds 25 MiB: {path.relative_to(root)}")
     raw = path.read_bytes()
     extension = path.suffix[1:] if path.suffix else ""
     # Pages asset hashes are opaque keys; keep the same 32-hex shape as the
@@ -67,13 +65,16 @@ def _validate_site_file(path: Path, root: Path) -> dict[str, Any]:
     }
 
 
-def collect_site(out_dir: str | Path) -> tuple[list[dict[str, Any]], bytes | None, bytes | None]:
+def collect_site(
+    out_dir: str | Path,
+) -> tuple[list[dict[str, Any]], bytes | None, bytes | None, list[str]]:
     root = Path(out_dir)
     if root.is_symlink() or not root.is_dir():
         raise ValueError("site output must be a real directory")
     files: list[dict[str, Any]] = []
     headers: bytes | None = None
     redirects: bytes | None = None
+    oversized: list[str] = []
     for current, dirs, names in os.walk(root, followlinks=False):
         current_path = Path(current)
         for name in list(dirs):
@@ -93,6 +94,11 @@ def collect_site(out_dir: str | Path) -> tuple[list[dict[str, Any]], bytes | Non
                 continue
             if name in IGNORED_FILES or name == ".DS_Store":
                 continue
+            if child.is_symlink() or not child.is_file():
+                raise ValueError("site contains a symlink or non-regular file")
+            if child.stat().st_size > MAX_ASSET_SIZE:
+                oversized.append(rel)
+                continue
             files.append(_validate_site_file(child, root))
             if len(files) > MAX_ASSET_COUNT:
                 raise ValueError("site exceeds the 20,000-file Cloudflare Pages limit")
@@ -100,7 +106,7 @@ def collect_site(out_dir: str | Path) -> tuple[list[dict[str, Any]], bytes | Non
         raise ValueError("site has no deployable files")
     if not any(item["path"] == "index.html" for item in files):
         raise ValueError("site is missing index.html")
-    return sorted(files, key=lambda item: item["path"]), headers, redirects
+    return sorted(files, key=lambda item: item["path"]), headers, redirects, oversized
 
 
 def site_manifest(
@@ -263,7 +269,16 @@ def deploy_pages(
         raise ValueError("invalid Cloudflare Pages project")
     if not re.fullmatch(r"[A-Za-z0-9._/-]{1,128}", branch):
         raise ValueError("invalid deployment branch")
-    files, headers, redirects = collect_site(out_dir)
+    files, headers, redirects, oversized = collect_site(out_dir)
+    if oversized:
+        base = (redirects or b"").decode("utf-8", errors="strict").splitlines()
+        existing = set(base)
+        for rel in oversized:
+            line = f"/{rel} https://repobeagle.javierbits.com/{rel} 301"
+            if line not in existing:
+                base.append(line)
+                existing.add(line)
+        redirects = ("\n".join(base) + "\n").encode()
     manifest_json, digest = site_manifest(files, headers, redirects)
     state_path = Path(state_file) if state_file is not None else None
     if state_path is not None and not force and state_path.is_file():
@@ -278,6 +293,7 @@ def deploy_pages(
                 "deployment_id": previous.get("deployment_id"),
                 "url": previous.get("url"),
                 "files": len(files),
+                "oversized": oversized,
             }
 
     project_path = f"/accounts/{account_id}/pages/projects/{project}"
@@ -382,6 +398,7 @@ def deploy_pages(
         "url": url,
         "branch": branch,
         "files": len(files),
+        "oversized": oversized,
         "uploaded": uploaded,
         "skipped": 0,
         "stage_status": stage_status,

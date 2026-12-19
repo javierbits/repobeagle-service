@@ -120,7 +120,8 @@ class CloudflareDeployTests(unittest.TestCase):
 
         # Make check-missing report only the first file as missing, so the
         # uploader exercises both upload and already-uploaded paths.
-        files, _, _ = cfdeploy.collect_site(self.site)
+        files, _, _, oversized = cfdeploy.collect_site(self.site)
+        self.assertEqual(oversized, [])
         first_hash = files[0]["hash"]
 
         def fake_missing(method, path, *, token, body=None, content_type=None, timeout=90):
@@ -157,7 +158,7 @@ class CloudflareDeployTests(unittest.TestCase):
         self.assertEqual(skipped["skipped"], "unchanged")
         self.assertEqual(len(calls), count)
 
-    def test_site_validation_rejects_symlinks_and_oversized_assets(self):
+    def test_site_validation_rejects_symlinks_and_skips_oversized_assets(self):
         link = self.site / "link.txt"
         link.symlink_to(self.site / "index.html")
         with self.assertRaisesRegex(ValueError, "symlink"):
@@ -166,8 +167,9 @@ class CloudflareDeployTests(unittest.TestCase):
         big = self.site / "big.bin"
         with big.open("wb") as handle:
             handle.truncate(25 * 1024 * 1024 + 1)
-        with self.assertRaisesRegex(ValueError, "25 MiB"):
-            cfdeploy.collect_site(self.site)
+        files, _, _, oversized = cfdeploy.collect_site(self.site)
+        self.assertEqual(oversized, ["big.bin"])
+        self.assertNotIn("big.bin", {item["path"] for item in files})
 
     def test_deploy_role_is_gated_by_mode(self):
         token = self.root / "token"

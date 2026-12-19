@@ -19,7 +19,7 @@ from typing import Any
 from . import disclosure
 from .archive import digest, inspect, store
 from .db import parse_ts
-from .index_page import INDEX
+from .index_page import HEADERS, INDEX
 from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
@@ -1585,6 +1585,7 @@ class Publisher:
         if not icon_path.is_file():
             raise ValueError("missing index logo")
         self._write("icon.png", icon_path.read_bytes())
+        self._write("_headers", HEADERS.encode())
         pipeline_path = self.out / "v1/pipeline.json"
         if not pipeline_path.exists():
             self._write(
