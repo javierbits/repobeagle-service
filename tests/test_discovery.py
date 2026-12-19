@@ -137,6 +137,27 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(changed["candidates"], 2)
         self.assertEqual(len(self.state.list_discovery_candidates(limit=10)), 4)
 
+    def test_admission_prefers_new_candidates_before_due_deferred_work(self):
+        first = self.state.add_candidate(
+            provider="huggingface",
+            host="huggingface.co",
+            repo="owner/deferred",
+            sha=A,
+            source="catalog",
+            observed_at=utc_iso(NOW),
+        )
+        second = self.state.add_candidate(
+            provider="huggingface",
+            host="huggingface.co",
+            repo="owner/new",
+            sha=B,
+            source="catalog",
+            observed_at=utc_iso(NOW),
+        )
+        self.state.mark_candidate_state(first, "deferred", deferred_until=utc_iso(NOW - 1))
+        rows = self.state.list_admission_candidates(now=utc_iso(NOW), limit=10)
+        self.assertEqual([row["id"] for row in rows], [second, first])
+
     def test_page_cap_resume_and_replay_idempotence(self):
         pages = {
             None: ChangePage(records=[record(sha=A, modified=NOW - 10)], next_cursor="page2"),
