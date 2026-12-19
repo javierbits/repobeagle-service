@@ -103,6 +103,14 @@ def role_admission(
         action=action,
         now=now_iso,
     )
+    effective_config = config or admission.AdmissionConfig()
+    pending_jobs = int(
+        state.conn.execute("SELECT COUNT(*) FROM queue WHERE failure IS NULL").fetchone()[0]
+    )
+    curated_reserved = min(
+        max(0, effective_config.curated_reserve_slots),
+        max(0, effective_config.max_queue_jobs // 4),
+    )
     withdrawn_errors = {
         "inaccessible",
         "gated",
@@ -116,6 +124,27 @@ def role_admission(
         expected = 0
         expected_visibility = None
         expected_absent = False
+        if resolver is not None and not dry_run:
+            priority, _ = admission.compute_priority(event, effective_config, now)
+            if priority >= effective_config.reserve_priority:
+                capacity_blocked = (
+                    pending_jobs >= effective_config.max_queue_jobs + effective_config.reserve_slots
+                )
+            else:
+                capacity_blocked = pending_jobs >= effective_config.max_queue_jobs or (
+                    priority < effective_config.priority_curated
+                    and pending_jobs >= max(0, effective_config.max_queue_jobs - curated_reserved)
+                )
+            if capacity_blocked:
+                counts["defer"] += 1
+                candidate_id = event.get("candidate_id")
+                if candidate_id:
+                    until = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now + effective_config.defer_seconds),
+                    )
+                    state.mark_candidate_state(candidate_id, "deferred", deferred_until=until)
+                continue
         if resolver is not None:
             if not dry_run:
                 before = state.repository(event["repo"])
@@ -193,6 +222,7 @@ def role_admission(
         counts[decision["decision"]] += 1
         if decision.get("enqueued"):
             enqueued += 1
+            pending_jobs += 1
         candidate_id = event.get("candidate_id")
         if not dry_run and candidate_id:
             if decision["decision"] == "defer":
