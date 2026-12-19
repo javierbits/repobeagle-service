@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 14
+RENDERER_VERSION = 15
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "8"
@@ -1296,46 +1296,18 @@ class Publisher:
 
     # -- rendering --------------------------------------------------------
     def _history_chunks(self, repo):
-        sealed = self.db.execute(
-            "SELECT last_id,path,count FROM chunks WHERE repo=? ORDER BY first_id",
+        rows = self.db.execute(
+            "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 ORDER BY id",
             (repo,),
         ).fetchall()
         chunks = []
-        for entry in sealed:
-            count = entry["count"]
-            if count is None:
-                count = int(
-                    self.db.execute(
-                        "SELECT count(*) FROM evidence WHERE repo=? AND id<=?",
-                        (repo, entry["last_id"]),
-                    ).fetchone()[0]
-                )
-            chunks.append({"path": entry["path"], "count": count})
-        after = sealed[-1]["last_id"] if sealed else 0
-        while True:
-            block = self.db.execute(
-                "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 AND id>? ORDER BY id LIMIT ?",
-                (repo, after, HISTORY_PAGE_SIZE),
-            ).fetchall()
-            if not block:
-                break
-            data = encode([dict(e) for e in block])
-            name = f"history/{slug(repo)}/{digest(data)}.json"
-            self._store(name, data)
-            chunks.append({"path": name, "count": len(block)})
-            if len(block) < HISTORY_PAGE_SIZE:
-                break
-            after = block[-1]["id"]
-            self.db.execute(
-                "INSERT INTO chunks(repo,first_id,last_id,path,count) VALUES(?,?,?,?,?)",
-                (repo, block[0]["id"], after, name, len(block)),
-            )
-        active = {chunk["path"] for chunk in chunks}
+        for start in range(0, len(rows), HISTORY_PAGE_SIZE):
+            block = rows[start : start + HISTORY_PAGE_SIZE]
+            chunks.append({"entries": [dict(e) for e in block], "count": len(block)})
         chunk_dir = self.out / "history" / slug(repo)
         if chunk_dir.is_dir():
             for path in chunk_dir.glob("*.json"):
-                rel = path.relative_to(self.out).as_posix()
-                if rel not in active and path.is_file() and not path.is_symlink():
+                if path.is_file() and not path.is_symlink():
                     path.unlink()
         return chunks
 
@@ -1738,14 +1710,15 @@ class Publisher:
                 ).fetchone()
                 previous = dict(prev_row) if prev_row else None
             chunks = self._history_chunks(repo)
-            # Bounded v1 history index points to immutable chunk objects.
+            # Keep history entries inline so the Cloudflare Pages deployment
+            # does not need a separate immutable chunk file per repository.
             history_pages = []
             for number, chunk in enumerate(reversed(chunks), start=1):
                 history_pages.append(
                     {
                         "page": number,
-                        "path": chunk["path"],
                         "count": chunk["count"],
+                        "entries": chunk["entries"],
                     }
                 )
             history_index = {
@@ -1789,7 +1762,7 @@ class Publisher:
             content = page(
                 view,
                 [dict(r) for r in records],
-                [c["path"] for c in chunks],
+                [history_path] if history_pages else [],
                 public_report=public_report,
                 previous=previous,
                 weight=weight,
