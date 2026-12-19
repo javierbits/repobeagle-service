@@ -96,11 +96,11 @@ def _valid_search_index_doc(doc: Any) -> bool:
         isinstance(key, str)
         and bool(key)
         and isinstance(paths, list)
-        and len(paths) == len(set(paths))
         and all(
             isinstance(path, str) and re.fullmatch(r"v1/search/[0-9a-f]{64}\.json", path)
             for path in paths
         )
+        and len(paths) == len(set(paths))
         for key, paths in prefix_map.items()
     ):
         return False
@@ -155,6 +155,20 @@ def _valid_search_index_doc(doc: Any) -> bool:
     )
 
 
+def _evidence_expected_digest(row: Any) -> str | None:
+    try:
+        path = row["path"]
+        public_digest = (
+            row["public_digest"] if "public_digest" in row.keys() and row["public_digest"] else None
+        )
+        report = row["report"]
+    except (KeyError, IndexError):
+        return None
+    if isinstance(path, str) and path.startswith("evidence/") and public_digest:
+        return public_digest
+    return report if isinstance(report, str) and report else None
+
+
 def _valid_shard_entries(entries: Any, prefix: str) -> bool:
     if not isinstance(entries, list):
         return False
@@ -166,22 +180,55 @@ def _valid_shard_entries(entries: Any, prefix: str) -> bool:
         "freshness",
         "availability",
         "observed_at",
+        "provider",
+        "host",
     }
+    statuses = {
+        "verified_current",
+        "pending",
+        "stale",
+        "never_resolved",
+        "unavailable",
+        "withdrawn",
+    }
+    fresh = {"current", "pending", "stale", "never_resolved", "unavailable", "withdrawn"}
+    availability = {"available", "unavailable", "withdrawn"}
     for entry in entries:
         if not isinstance(entry, dict) or not required <= entry.keys():
             return False
         repo = entry.get("repo")
-        if not isinstance(repo, str) or repo_prefix(repo) != prefix:
+        if not isinstance(repo, str) or not repo or repo_prefix(repo) != prefix:
             return False
-        if entry.get("status") not in (
-            "verified_current",
-            "pending",
-            "stale",
-            "never_resolved",
-            "unavailable",
-            "withdrawn",
+        if not isinstance(entry.get("page"), str) or not entry["page"].startswith("repo/"):
+            return False
+        head = entry.get("head")
+        if head is not None and (
+            not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
         ):
             return False
+        status = entry.get("status")
+        if status not in statuses:
+            return False
+        if entry.get("freshness") not in fresh:
+            return False
+        if entry.get("availability") not in availability:
+            return False
+        observed = entry.get("observed_at")
+        if observed is not None and not isinstance(observed, str):
+            return False
+        if not isinstance(entry.get("provider"), str) or not isinstance(entry.get("host"), str):
+            return False
+        if status == "verified_current":
+            if not isinstance(entry.get("assessment"), dict):
+                return False
+            if not isinstance(entry.get("complete"), bool):
+                return False
+            for key in ("risk", "outcome", "action"):
+                if key not in entry or (entry[key] is not None and not isinstance(entry[key], str)):
+                    return False
+        else:
+            if any(key in entry for key in ("assessment", "risk", "outcome", "action", "complete")):
+                return False
     return True
 
 
@@ -920,6 +967,20 @@ class Publisher:
                         return False
                     seen.add(entry["repo"])
                     entries_all.append(entry)
+        catalog = {
+            row["repo"]: (row["head"], row["provider"] or "unknown", row["host"] or "unknown")
+            for row in self.db.execute("SELECT repo,head,provider,host FROM catalog").fetchall()
+        }
+        if seen != set(catalog):
+            return False
+        for entry in entries_all:
+            head, provider, host = catalog[entry["repo"]]
+            if (
+                entry.get("head") != head
+                or entry.get("provider") != provider
+                or entry.get("host") != host
+            ):
+                return False
         expected = self._empty_counts()
         self._adjust_counts(expected, entries_all, 1)
         return expected == doc["counts"]
@@ -1105,12 +1166,19 @@ class Publisher:
         try:
             path = (self.out / evidence_row["path"]).resolve()
             if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                self._quarantine_evidence(evidence_row)
                 return None, None
             raw = path.read_bytes()
             self.last_stats["raw_reports_read"] = self.last_stats.get("raw_reports_read", 0) + 1
             self.last_stats["files_read"] = self.last_stats.get("files_read", 0) + 1
             self.last_stats["bytes_read"] = self.last_stats.get("bytes_read", 0) + len(raw)
+            expected = _evidence_expected_digest(evidence_row)
+            if not expected or digest(raw) != expected:
+                self._quarantine_evidence(evidence_row)
+                return None, None
             doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError("invalid report object")
             if doc.get("schema") == disclosure.PUBLIC_SCHEMA:
                 weight = doc.get("weight") if isinstance(doc.get("weight"), dict) else {}
                 clean = disclosure.sanitize_public_document(doc)
@@ -1126,6 +1194,7 @@ class Publisher:
             weight = weight_summary(doc)
             return public, weight
         except (OSError, ValueError):
+            self._quarantine_evidence(evidence_row)
             return None, None
 
     def _quarantine_evidence(self, row) -> None:
@@ -1148,7 +1217,20 @@ class Publisher:
                 if dest.read_bytes() == source.read_bytes():
                     source.unlink()
                 else:
-                    source.unlink()
+                    source_digest = digest(source.read_bytes())
+                    alt = dest.with_name(dest.name + "." + source_digest[:16] + ".conflict")
+                    counter = 1
+                    while alt.exists():
+                        if alt.read_bytes() == source.read_bytes():
+                            source.unlink()
+                            alt = None
+                            break
+                        alt = dest.with_name(
+                            dest.name + f".{source_digest[:16]}.conflict.{counter}"
+                        )
+                        counter += 1
+                    if alt is not None:
+                        shutil.move(str(source), str(alt))
             else:
                 shutil.move(str(source), str(dest))
         with self.db:
@@ -1167,11 +1249,19 @@ class Publisher:
             try:
                 path = (self.out / row["path"]).resolve()
                 if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                    self._quarantine_evidence(row)
                     continue
-                doc = json.loads(path.read_bytes())
+                raw = path.read_bytes()
+                expected = _evidence_expected_digest(row)
+                if not expected or digest(raw) != expected:
+                    self._quarantine_evidence(row)
+                    continue
+                doc = json.loads(raw)
             except (OSError, ValueError):
+                self._quarantine_evidence(row)
                 continue
             if not isinstance(doc, dict) or doc.get("schema") != disclosure.PUBLIC_SCHEMA:
+                self._quarantine_evidence(row)
                 continue
             clean = disclosure.sanitize_public_document(doc)
             if (

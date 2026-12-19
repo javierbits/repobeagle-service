@@ -40,8 +40,9 @@
   `<path>`, redact emails and secret patterns (including generic credential
   assignments) and are length-bounded. The allowlist now
   also carries the sanitized weight summary; previously projected public
-  evidence that fails the current disclosure policy is quarantined outside the
-  public tree with digest verification and renderer invalidation; nested parsed
+  evidence is digest-checked before display and, when unsafe or tampered, is
+  quarantined outside the public tree with digest verification, conflict
+  preservation and renderer invalidation; nested parsed
   metadata is filtered to an allowlist of safe scalar model metadata
   keys/values, never arbitrary
   dictionaries, JSON-object strings, lists or unknown `key=value` pairs. The

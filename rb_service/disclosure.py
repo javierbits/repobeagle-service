@@ -34,7 +34,7 @@ FORBIDDEN_KEYS = {
 CREDENTIAL_KEY = (
     r"(?:[A-Za-z0-9]+[_.-])*"
     r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|credential)[A-Za-z0-9_.-]*"
+    r"private[_-]?key|credential|authorization)[A-Za-z0-9_.-]*"
 )
 SECRET_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
@@ -49,17 +49,17 @@ SECRET_PATTERNS = [
         + CREDENTIAL_KEY
         + r')(?P=q)\s*:\s*(?:"[^"]*"|\'[^\']*\')'
     ),
-    re.compile(r"(?i)(?<![A-Za-z0-9_])authorization\s*[:=]\s*[^\n,;}]+"),
+    re.compile(r'(?i)(?<![A-Za-z0-9_])["\']?authorization["\']?\s*[:=]\s*[^\n,;}]+'),
     re.compile(
-        r"(?i)(?<![A-Za-z0-9_])(?P<key>"
+        r'(?i)(?P<q>["\']?)(?<![A-Za-z0-9_])(?P<key>'
         + CREDENTIAL_KEY
-        + r')\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;}\]]+)'
+        + r')(?P=q)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;}\]]+)'
     ),
 ]
 ABSOLUTE_PATH = re.compile(
     r"(?:file://[^\s\"'`]+|"
-    r"(?<![A-Za-z0-9:/<>&])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+|"
-    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\\/\s\"'`]+[\\/])*[^\\/\s\"'`]*|"
+    r"(?<![A-Za-z0-9/<>&])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+|"
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\\/\r\n\"'`<>|?*]+[\\/])*[^\\/\s\r\n\"'`<>|?*]*|"
     r"\\\\[^\\\s\"'`]+\\[^\\\s\"'`]+(?:\\[^\\\s\"'`]*)*)",
     re.IGNORECASE,
 )

@@ -575,6 +575,113 @@ class DeployTests(unittest.TestCase):
             )
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
 
+    def test_activation_binding_detects_manifest_and_directory_changes(self):
+        data = self.root / "activation-data"
+        data.mkdir()
+        (data / "spec.json").write_text('{"image":"i"}\n')
+        releases = data / "releases"
+        releases.mkdir()
+        rel1 = releases / "r1"
+        rel2 = releases / "r2"
+        rel3 = releases / "r3"
+        rel4 = releases / "r4"
+        for path, commit in ((rel1, "a"), (rel2, "b"), (rel3, "c"), (rel4, "d")):
+            deploy.stage_release(self.src, path, commit=commit * 40, allow_unverified=True)
+        deploy.switch_release(data, "r1")
+        digest1 = hashlib.sha256((rel1 / "release.json").read_bytes()).hexdigest()
+        digest2 = hashlib.sha256((rel2 / "release.json").read_bytes()).hexdigest()
+        fd1 = os.open(rel1, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd1)
+        fd2 = os.open(rel2, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd2)
+        original_replace = os.replace
+        original_manifest2 = (rel2 / "release.json").read_bytes()
+        original_manifest1 = (rel1 / "release.json").read_bytes()
+
+        def patch_once(action):
+            state = {"done": False}
+
+            def replace(src, dst):
+                if Path(dst) == data / "current" and not state["done"]:
+                    state["done"] = True
+                    action()
+                return original_replace(src, dst)
+
+            return replace
+
+        def swap_r2():
+            rel2.rename(releases / "r2-orig")
+            rel3.rename(rel2)
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=patch_once(swap_r2)):
+            with self.assertRaisesRegex(ValueError, "activation changed"):
+                deploy.switch_release(
+                    data,
+                    "r2",
+                    expected_manifest_digest=digest2,
+                    expected_fd=fd2,
+                )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        rel2.rename(rel3)
+        (releases / "r2-orig").rename(rel2)
+
+        def tamper_r2():
+            doc = json.loads(original_manifest2)
+            doc["commit"] = "f" * 40
+            (rel2 / "release.json").write_bytes(
+                json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            )
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=patch_once(tamper_r2)):
+            with self.assertRaisesRegex(ValueError, "activation changed"):
+                deploy.switch_release(
+                    data,
+                    "r2",
+                    expected_manifest_digest=digest2,
+                    expected_fd=fd2,
+                )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        (rel2 / "release.json").write_bytes(original_manifest2)
+        deploy.switch_release(
+            data,
+            "r2",
+            expected_manifest_digest=digest2,
+            expected_fd=fd2,
+        )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+
+        def tamper_r1():
+            doc = json.loads(original_manifest1)
+            doc["commit"] = "e" * 40
+            (rel1 / "release.json").write_bytes(
+                json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            )
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=patch_once(tamper_r1)):
+            with self.assertRaisesRegex(ValueError, "activation changed"):
+                deploy.rollback_release(
+                    data,
+                    "r1",
+                    expected_manifest_digest=digest1,
+                    expected_fd=fd1,
+                )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        (rel1 / "release.json").write_bytes(original_manifest1)
+
+        def swap_r1():
+            rel1.rename(releases / "r1-orig")
+            rel4.rename(rel1)
+
+        with mock.patch("rb_service.deploy.os.replace", side_effect=patch_once(swap_r1)):
+            with self.assertRaisesRegex(ValueError, "activation changed"):
+                deploy.rollback_release(
+                    data,
+                    "r1",
+                    expected_manifest_digest=digest1,
+                    expected_fd=fd1,
+                )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+
     def test_role_units_modes_and_scripts(self):
         repo = Path(__file__).resolve().parent.parent
         modes_example = json.loads((repo / "ops" / "modes.example.json").read_bytes())
@@ -1088,6 +1195,7 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((data / "tools" / "index-modelscope.txt").exists())
         self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
         (data / "curated.commit").write_text("")
+        (data / "curated.commit").chmod(0o640)
         fail_switch.write_text("1")
         empty_marker_failed = subprocess.run(
             [
@@ -1112,6 +1220,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
         self.assertTrue((data / "curated.commit").is_file())
         self.assertEqual((data / "curated.commit").read_bytes(), b"")
+        self.assertEqual((data / "curated.commit").stat().st_mode & 0o777, 0o640)
         fail_switch.unlink()
         upgraded = subprocess.run(
             [
@@ -1237,6 +1346,37 @@ class DeployTests(unittest.TestCase):
         self.assertTrue((data / "curated.commit").is_file())
         self.assertTrue((data / "tools" / "index-huggingface.txt").is_file())
         self.assertTrue((data / "tools" / "index-modelscope.txt").is_file())
+        fresh = work / "first-data"
+        fresh.mkdir()
+        (fresh / "spec.json").write_bytes((checkout / "ops" / "spec.json").read_bytes())
+        State(fresh / "state.sqlite3").close()
+        fresh_backups = work / "first-backups"
+        fresh_backups.mkdir()
+        first_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(fresh),
+                "--backup-dir",
+                str(fresh_backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-first",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(first_failed.returncode, 0)
+        self.assertIn("recovery incomplete", first_failed.stderr)
+        self.assertEqual(os.readlink(fresh / "current"), os.path.join("releases", "r-first"))
+        self.assertTrue((fresh / "modes.json").is_file())
+        self.assertTrue((fresh / "curated.commit").is_file())
+        self.assertTrue((fresh / "tools" / "index-huggingface.txt").is_file())
 
     def test_install_script_copies_providers_and_missing_curated_lists(self):
         import subprocess
