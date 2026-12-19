@@ -1195,7 +1195,7 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((data / "tools" / "index-modelscope.txt").exists())
         self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
         (data / "curated.commit").write_text("")
-        (data / "curated.commit").chmod(0o640)
+        (data / "curated.commit").chmod(0o4640)
         os.utime(
             data / "curated.commit",
             ns=(1600000000000000000, 1700000000000000000),
@@ -1225,8 +1225,8 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
         self.assertTrue((data / "curated.commit").is_file())
         marker_after = (data / "curated.commit").stat()
-        self.assertEqual(marker_after.st_mode & 0o777, 0o640)
-        self.assertEqual(marker_after.st_mode & 0o777, marker_before.st_mode & 0o777)
+        self.assertEqual(marker_after.st_mode & 0o7777, 0o4640)
+        self.assertEqual(marker_after.st_mode & 0o7777, marker_before.st_mode & 0o7777)
         self.assertEqual(marker_after.st_uid, marker_before.st_uid)
         self.assertEqual(marker_after.st_gid, marker_before.st_gid)
         self.assertEqual(marker_after.st_atime_ns, marker_before.st_atime_ns)

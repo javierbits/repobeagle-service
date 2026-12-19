@@ -489,19 +489,33 @@ class ReadModelTests(unittest.TestCase):
         from rb_service.sources import legacy
 
         cases = {
-            'password="Canary42"': ("Canary42", "<redacted>", False),
-            '{"token":"Canary42"}': ("Canary42", "<redacted>", False),
-            "DB_PASSWORD=Canary42": ("Canary42", "<redacted>", False),
-            '{"authorization":"Basic Canary42"}': ("Canary42", "<redacted>", False),
-            '{"token":123456789}': ("123456789", "<redacted>", False),
-            "/workspace/alice/project/key": ("/workspace/alice", "<path>", True),
-            "path:/workspace/alice/key": ("/workspace/alice", "<path>", True),
-            r"C:\Users\alice\key": ("alice", "<path>", True),
-            r"C:\Program Files\alice\key": ("Program Files", "<path>", True),
-            r"C:\Program Files\alice\my file.txt": ("my file.txt", "<path>", True),
-            "alice@example.com": ("alice@example.com", "<email>", True),
+            'password="Canary42"': ("<redacted>", ["Canary42"], False),
+            '{"token":"Canary42"}': ("{<redacted>}", ["Canary42"], False),
+            "DB_PASSWORD=Canary42": ("<redacted>", ["Canary42"], False),
+            '{"authorization":"Basic Canary42"}': ("{<redacted>}", ["Canary42"], False),
+            '{"token":123456789}': ("{<redacted>}", ["123456789"], False),
+            "/workspace/alice/project/key": ("<path>", ["/workspace/alice"], True),
+            "path:/workspace/alice/key": ("path:<path>", ["/workspace/alice"], True),
+            r"C:\Users\alice\key": ("<path>", ["alice"], True),
+            r"C:\Program Files\alice\key": ("<path>", ["Program Files"], True),
+            r"C:\Program Files\alice\my file.txt": (
+                "<path>",
+                ["my file.txt", "file.txt"],
+                True,
+            ),
+            r"\\fileserver\share\my file.txt": (
+                "<path>",
+                ["my file.txt", "file.txt"],
+                True,
+            ),
+            r"C:\Program Files\alice\my (private) file.txt": (
+                "<path>",
+                ["my (private) file.txt", "(private)", "file.txt"],
+                True,
+            ),
+            "alice@example.com": ("<email>", ["alice@example.com"], True),
         }
-        for snippet, (leak, marker, publishable) in cases.items():
+        for snippet, (expected, leaks, publishable) in cases.items():
             with self.subTest(snippet=snippet), tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 out = root / "site"
@@ -522,9 +536,12 @@ class ReadModelTests(unittest.TestCase):
                     raw = json.dumps(doc).encode()
                     check = disclosure.disclosure_check(raw)
                     self.assertEqual(check["public_issues"], [])
-                    public_values = json.dumps(check["public_document"])
-                    self.assertNotIn(leak, public_values)
-                    self.assertIn(marker, public_values)
+                    public_doc = check["public_document"]
+                    public_values = json.dumps(public_doc)
+                    for key in ("snippet", "message", "evidence", "owner"):
+                        self.assertEqual(public_doc["findings"][0][key], expected)
+                    for leak in leaks:
+                        self.assertNotIn(leak, public_values)
                     pub.observe(REPO, A)
                     report_digest = hashlib.sha256(raw).hexdigest()
                     path = f"evidence/huggingface.co/owner/model/{A}/{report_digest}.json"
@@ -539,9 +556,12 @@ class ReadModelTests(unittest.TestCase):
                                 "withdrawn_reason=NULL,dirty=1,generation=generation+1 WHERE repo=?",
                                 (row["id"], A, REPO),
                             )
-                        stored_values = json.dumps(json.loads((out / row["path"]).read_bytes()))
-                        self.assertNotIn(leak, stored_values)
-                        self.assertIn(marker, stored_values)
+                        stored_doc = json.loads((out / row["path"]).read_bytes())
+                        stored_values = json.dumps(stored_doc)
+                        for key in ("snippet", "message", "evidence", "owner"):
+                            self.assertEqual(stored_doc["findings"][0][key], expected)
+                        for leak in leaks:
+                            self.assertNotIn(leak, stored_values)
                     else:
                         with self.assertRaisesRegex(
                             ValueError,
@@ -550,7 +570,13 @@ class ReadModelTests(unittest.TestCase):
                             pub._add(REPO, A, raw, b"sig", path, alias=legacy(REPO))
                     pub.render(full=True)
                     html_text = (out / "repo/huggingface.co/owner/model.html").read_text()
-                    self.assertNotIn(leak, html_text)
+                    for leak in leaks:
+                        self.assertNotIn(leak, html_text)
+                    if publishable:
+                        escaped = (
+                            expected.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        )
+                        self.assertIn(escaped, html_text)
                 finally:
                     pub.db.close()
 
@@ -682,11 +708,51 @@ class ReadModelTests(unittest.TestCase):
                         "SELECT * FROM evidence WHERE id=?", (row["id"],)
                     ).fetchone()
                     self.assertEqual(current["quarantined"], 1)
+                    dirty = pub.db.execute(
+                        "SELECT dirty FROM catalog WHERE repo=?", (REPO,)
+                    ).fetchone()[0]
+                    self.assertEqual(dirty, 0)
                     html_text = (out / "repo/huggingface.co/owner/model.html").read_text()
                     self.assertIn("Awaiting an assessment", html_text)
                     self.assertNotIn("Current assessment", html_text)
                 finally:
                     pub.db.close()
+
+    def test_render_does_not_acknowledge_concurrent_observation(self):
+        self.add_evidence(REPO, A)
+        self.pub.render(full=True)
+        other = Publisher(self.root / "publisher.sqlite3", self.out)
+        self.addCleanup(other.db.close)
+        original_write = self.pub._write
+        injected = {"done": False}
+
+        def during_write(path, *args, **kwargs):
+            result = original_write(path, *args, **kwargs)
+            if not injected["done"] and path.endswith("/latest.json"):
+                injected["done"] = True
+                other.observe(REPO, B)
+            return result
+
+        self.add_evidence(REPO, A, raw_doc(verdict="RED"))
+        with mock.patch.object(self.pub, "_write", side_effect=during_write):
+            self.assertEqual(self.pub.render(), 1)
+        catalog = self.pub.db.execute(
+            "SELECT head,dirty,generation FROM catalog WHERE repo=?", (REPO,)
+        ).fetchone()
+        self.assertEqual(catalog["head"], B)
+        self.assertEqual(catalog["dirty"], 1)
+        view = json.loads(
+            (self.out / "v1/repos/huggingface.co/owner/model/latest.json").read_bytes()
+        )
+        self.assertEqual(view["observed"]["sha"], A)
+        self.assertEqual(view["status"], "verified_current")
+        self.assertEqual(self.pub.render(), 1)
+        view = json.loads(
+            (self.out / "v1/repos/huggingface.co/owner/model/latest.json").read_bytes()
+        )
+        self.assertEqual(view["observed"]["sha"], B)
+        self.assertEqual(view["status"], "pending")
+        self.assertEqual(view["assessments"], [])
 
     def test_tampered_and_conflicting_evidence_fail_closed_without_loss(self):
         from rb_service import disclosure
@@ -731,27 +797,40 @@ class ReadModelTests(unittest.TestCase):
     def test_rehashed_malformed_search_entries_and_empty_index_rebuilt(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)
-        mutations = (
-            "page",
-            "provider",
-            "status",
-            "freshness",
-            "availability",
-            "prefix_dict",
-            "empty",
-        )
-        for mutation in mutations:
-            with self.subTest(mutation=mutation):
+        mutations = [
+            ("page", []),
+            ("provider", ["test"]),
+            ("status", []),
+            ("status", {}),
+            ("freshness", []),
+            ("freshness", {}),
+            ("availability", []),
+            ("availability", {}),
+            ("prefix_dict", None),
+            ("empty", None),
+        ]
+        expected_fields = {
+            "repo": REPO,
+            "page": "repo/huggingface.co/owner/model.html",
+            "provider": "huggingface",
+            "host": "huggingface.co",
+            "status": "verified_current",
+            "freshness": "current",
+            "availability": "available",
+        }
+        for mutation, value in mutations:
+            with self.subTest(mutation=mutation, value=value):
                 index = json.loads((self.out / "v1/search/index.json").read_bytes())
                 shard_path = index["prefix_map"]["ow"][0]
-                if mutation in ("page", "provider", "status", "freshness", "availability"):
+                if mutation in (
+                    "page",
+                    "provider",
+                    "status",
+                    "freshness",
+                    "availability",
+                ):
                     entries = json.loads((self.out / shard_path).read_bytes())
-                    if mutation == "page":
-                        entries[0]["page"] = []
-                    elif mutation == "provider":
-                        entries[0]["provider"] = ["test"]
-                    else:
-                        entries[0][mutation] = {"invalid": True}
+                    entries[0][mutation] = value
                     data = publish.encode(entries)
                     new_path = f"v1/search/{hashlib.sha256(data).hexdigest()}.json"
                     (self.out / new_path).write_bytes(data)
@@ -773,6 +852,14 @@ class ReadModelTests(unittest.TestCase):
                 self.assertIn("ow", repaired["prefix_map"])
                 self.assertEqual(repaired["counts"]["repos"], 1)
                 self.assertEqual(repaired["counts"]["verified_current"], 1)
+                entries = [
+                    entry
+                    for path in repaired["prefix_map"]["ow"]
+                    for entry in json.loads((self.out / path).read_bytes())
+                ]
+                self.assertEqual(len(entries), 1)
+                for key, expected in expected_fields.items():
+                    self.assertEqual(entries[0][key], expected)
 
     def test_search_shard_digest_counts_and_prefix_tampering_rebuilt(self):
         mutations = ("shard_list", "shard_null", "counts_providers", "prefix_map")

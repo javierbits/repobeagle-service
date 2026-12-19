@@ -1596,9 +1596,11 @@ class Publisher:
             public_report, weight = self._public_report(
                 selected if selected and selected["sha"] == row["head"] else None
             )
+            quarantined_selected = False
             if selected is not None and self._evidence_row(row["chosen"]) is None:
                 selected = None
                 public_report, weight = None, None
+                quarantined_selected = True
             view = self.repo_view(row, now=now)
             previous = None
             if selected:
@@ -1664,10 +1666,9 @@ class Publisher:
                 self._write("repo/" + row["alias"] + ".html", content)
             affected_buckets.add(row["bucket"])
             affected_prefixes.add(repo_prefix(repo))
-            generation_row = self.db.execute(
-                "SELECT generation FROM catalog WHERE repo=?", (repo,)
-            ).fetchone()
-            processed.append((repo, int(generation_row["generation"] or 0)))
+            processed.append(
+                (repo, int(row["generation"] or 0) + (1 if quarantined_selected else 0))
+            )
         if (
             processed
             or full

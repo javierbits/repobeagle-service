@@ -100,7 +100,7 @@ to schema 1 with the same counts.
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
 - Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
-  3.12 locally; current branch after PRs #46–#53 and final review hardening: 314 tests passing on both
+  3.12 locally; current branch after PRs #46–#53 and final review hardening: 315 tests passing on both
   interpreters (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
 - Use `gh pr checks NUMBER` or `gh run list --branch main` for current CI results.

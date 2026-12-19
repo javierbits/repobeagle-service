@@ -534,12 +534,14 @@ parent = os.path.dirname(os.path.abspath(path))
 fd, tmp = tempfile.mkstemp(prefix=".curated-", dir=parent)
 try:
     os.close(fd)
-    os.chmod(tmp, mode)
     if uid is not None and gid is not None:
-        try:
-            os.chown(tmp, uid, gid)
-        except PermissionError:
-            pass
+        os.chown(tmp, uid, gid)
+        restored = os.stat(tmp)
+        if restored.st_uid != uid or restored.st_gid != gid:
+            raise SystemExit("curated.commit ownership restoration failed")
+    os.chmod(tmp, mode)
+    if os.stat(tmp).st_mode & 0o7777 != mode:
+        raise SystemExit("curated.commit mode restoration failed")
     if atime_ns is not None and mtime_ns is not None:
         os.utime(tmp, ns=(atime_ns, mtime_ns))
     os.replace(tmp, path)
