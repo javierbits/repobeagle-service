@@ -516,6 +516,26 @@ class ReadModelTests(unittest.TestCase):
                 ["my file.txt", "file.txt"],
                 True,
             ),
+            "/root/report|confidential.csv": (
+                "<path>",
+                ["/root/report", "|confidential.csv", "confidential.csv"],
+                True,
+            ),
+            "/home/alice//private.txt": (
+                "<path>",
+                ["/home/alice", "//private.txt", "private.txt"],
+                True,
+            ),
+            "//home/alice/private.txt": (
+                "<path>",
+                ["//home/alice", "/home/alice", "private.txt"],
+                True,
+            ),
+            "file:///home/alice/Sam's-private.txt": (
+                "<path>",
+                ["file:///home", "Sam's-private.txt", "private.txt"],
+                True,
+            ),
             r"C:\Users\alice\key": ("<path>", ["alice"], True),
             r"C:\Program Files\alice\key": ("<path>", ["Program Files"], True),
             r"C:\Program Files\alice\my file.txt": (
