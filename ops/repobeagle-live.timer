@@ -1,0 +1,11 @@
+[Unit]
+Description=RepoBeagle live pipeline push every few seconds
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=5s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

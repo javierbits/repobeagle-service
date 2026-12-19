@@ -4,7 +4,7 @@ HEADERS = """/*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
-  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'
+  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self' https://repobeagle-live.pages.dev; base-uri 'none'; form-action 'none'
   Cache-Control: public, max-age=0, must-revalidate
 /og.png
   Cache-Control: public, max-age=86400
@@ -74,21 +74,88 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .n.YELLOW { color: var(--yellow); }
 .n.RED { color: var(--red); }
 .n.pending { color: var(--muted); }
-.pipeline { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 1rem 1.25rem; margin: 1.25rem 0 1.5rem; }
-.pipeline h2 { margin-top: 0; }
-.pipeline-meta { margin: -.25rem 0 .75rem; color: var(--muted); font-size: .85rem; }
-.pipeline-stats { margin: .75rem 0 1rem; grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr)); }
-.pipeline-grid { display: grid; gap: 1rem; grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr)); }
+.pipeline { position: relative; overflow: hidden; margin: 1.5rem 0; padding: 1.1rem 1.25rem 1.25rem;
+  border-radius: 14px; border: 1px solid rgba(34,230,216,.28); background: #05090d; color: #eaf7f7;
+  box-shadow: 0 0 0 1px rgba(255,79,216,.08), 0 18px 50px rgba(0,0,0,.35); }
+.pipeline::before { content: ""; position: absolute; inset: 0; pointer-events: none;
+  background-image: linear-gradient(rgba(34,230,216,.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(34,230,216,.055) 1px, transparent 1px);
+  background-size: 32px 32px; mask-image: linear-gradient(to bottom, rgba(0,0,0,.9), transparent 88%); }
+.pipeline > * { position: relative; z-index: 1; }
+.pipeline h2 { margin: 0; font-size: 1.08rem; letter-spacing: .09em; text-transform: uppercase; color: #eaf7f7; }
+.pipeline-head { display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
+  justify-content: space-between; padding-bottom: .75rem; border-bottom: 1px solid rgba(34,230,216,.18); }
+.pipeline-brand { display: flex; align-items: center; gap: .7rem; min-width: 0; }
+.pipeline-brand .mark { display: inline-flex; gap: 3px; flex: none; }
+.pipeline-brand .mark i { display: block; width: 6px; height: 18px; background: #22e6d8;
+  transform: skewY(-18deg); opacity: .92; }
+.pipeline-brand .mark i:last-child { opacity: .42; }
+.pipeline .eyebrow { margin: 0 0 .12rem; color: #22e6d8; font: 600 .68rem/1.2 ui-monospace, monospace;
+  letter-spacing: .14em; text-transform: uppercase; }
+.pipeline-live { display: flex; align-items: center; gap: .45rem; color: #9fb5c4;
+  font: .7rem/1.3 ui-monospace, monospace; text-align: right; }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: #22e6d8; flex: none;
+  box-shadow: 0 0 12px #22e6d8; animation: live-pulse 1.8s ease-in-out infinite; }
+.pipeline-live.offline .live-dot { background: #ff4fd8; box-shadow: 0 0 12px #ff4fd8; animation: none; }
+#pipeline-live-state { color: #22e6d8; font-weight: 700; letter-spacing: .12em; }
+.pipeline-live.offline #pipeline-live-state { color: #ff4fd8; }
+.live-metrics { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
+  margin: .9rem 0 1rem; }
+.live-metric { border: 1px solid rgba(34,230,216,.16); background: rgba(8,16,24,.78);
+  padding: .65rem .8rem; }
+.live-metric .n { display: block; font: 800 1.45rem/1 ui-monospace, monospace; color: #eaf7f7;
+  font-variant-numeric: tabular-nums; }
+.live-metric .l { color: #8ea6b5; font: .67rem/1.35 ui-monospace, monospace; letter-spacing: .1em;
+  text-transform: uppercase; }
+.live-metric.hot .n { color: #22e6d8; }
+.live-metric.warn .n { color: #ff4fd8; }
+.live-grid { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); }
+.live-panel { min-width: 0; border: 1px solid rgba(34,230,216,.16); background: rgba(7,13,20,.84);
+  padding: .8rem .9rem; }
+.panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem;
+  padding-bottom: .45rem; border-bottom: 1px solid rgba(34,230,216,.14);
+  color: #8ea6b5; font: .67rem/1.3 ui-monospace, monospace; letter-spacing: .12em;
+  text-transform: uppercase; }
+.panel-title { color: #22e6d8; font-weight: 700; }
+.rail-stage { position: relative; overflow: hidden; margin: .65rem 0 .85rem; padding: .2rem 0; }
+.rail-stage::before { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px;
+  background: repeating-linear-gradient(90deg, rgba(34,230,216,.32) 0 12px, transparent 12px 24px); }
+.rail-sweep { position: absolute; top: 0; bottom: 0; width: 90px; left: -120px; pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(34,230,216,.13), transparent);
+  animation: rail-sweep 3.2s linear infinite; }
 .pipeline-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column;
-  gap: .35rem; max-height: 15rem; overflow: auto; }
-.pipeline-list li { display: flex; justify-content: space-between; gap: .6rem; align-items: baseline;
-  padding: .35rem .5rem; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
-  font-size: .84rem; }
-.pipeline-list code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: .82em; overflow-wrap: anywhere; }
-.pipeline-list .when { color: var(--muted); font-size: .78rem; white-space: nowrap; }
-.pipeline-empty { color: var(--muted); font-size: .85rem; margin: .25rem 0; }
+  gap: .35rem; max-height: 13rem; overflow: auto; scrollbar-width: thin; }
+.pipeline-list li { display: flex; justify-content: space-between; align-items: center; gap: .6rem;
+  padding: .4rem .55rem; background: rgba(5,9,13,.9); border: 1px solid rgba(34,230,216,.14);
+  border-left: 2px solid rgba(34,230,216,.45); font-size: .82rem; }
+.pipeline-list code { color: #eaf7f7; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .78em; overflow-wrap: anywhere; }
+.pipeline-list .when { color: #7e96a6; font: .68rem ui-monospace, monospace; white-space: nowrap; }
+.pipeline-list .meta { color: #ff4fd8; font: .66rem ui-monospace, monospace; white-space: nowrap; }
+.pipeline-empty { color: #7e96a6; font-size: .8rem; margin: .3rem 0; }
+.lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin: .65rem 0 .75rem; }
+.lane { min-width: 0; padding: .5rem .55rem; border: 1px solid rgba(34,230,216,.16);
+  background: rgba(5,9,13,.72); }
+.lane.ALLOW { border-color: rgba(234,247,247,.24); }
+.lane.REVIEW { border-color: rgba(34,230,216,.35); }
+.lane.BLOCK { border-color: rgba(255,79,216,.5); }
+.lane-head { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem;
+  color: #9fb5c4; font: .66rem ui-monospace, monospace; letter-spacing: .1em; }
+.lane-head b { color: #eaf7f7; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
+.lane.REVIEW .lane-head b { color: #22e6d8; }
+.lane.BLOCK .lane-head b { color: #ff4fd8; }
+.lane-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: .35rem; }
+.lane-cell { height: 8px; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.06); }
+.lane-cell.on.ALLOW { background: #eaf7f7; }
+.lane-cell.on.REVIEW { background: #22e6d8; }
+.lane-cell.on.BLOCK { background: #ff4fd8; }
+.spark-wrap { border-top: 1px solid rgba(34,230,216,.12); margin-top: .25rem; padding-top: .55rem; }
+#pipeline-spark { display: block; width: 100%; height: 44px; }
+.live-recent .pill { font-size: .66rem; padding: .06rem .35rem; }
+@keyframes live-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.82); } }
+@keyframes rail-sweep { to { left: 110%; } }
+@media (max-width: 820px) { .live-grid { grid-template-columns: 1fr; } }
+@media (prefers-reduced-motion: reduce) { .live-dot, .rail-sweep { animation: none; } }
 .toolbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-end;
   justify-content: space-between; margin: 1rem 0; }
 .search { flex: 1 1 18rem; }
@@ -192,18 +259,35 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 </section>
 <p class="note" id="catalog-summary" role="status">Loading catalog summary…</p>
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
-<h2 id="pipeline-h">Live scanning pipeline</h2>
-<p class="pipeline-meta" id="pipeline-meta">Loading pipeline status…</p>
-<div class="stats pipeline-stats">
-<div class="stat"><span class="n" id="pipeline-inprogress">—</span><span class="l">scanning now</span></div>
-<div class="stat"><span class="n" id="pipeline-queued">—</span><span class="l">queued</span></div>
-<div class="stat"><span class="n" id="pipeline-candidates">—</span><span class="l">catalog candidates</span></div>
-<div class="stat"><span class="n" id="pipeline-failed">—</span><span class="l">failed</span></div>
+<div class="pipeline-head">
+<div class="pipeline-brand"><span class="mark" aria-hidden="true"><i></i><i></i></span><div><p class="eyebrow">REPOBEAGLE // LIVE SCAN PIPELINE</p><h2 id="pipeline-h">Live scanning pipeline</h2></div></div>
+<div class="pipeline-live" id="pipeline-live"><span class="live-dot"></span><span id="pipeline-live-state">CONNECTING</span><span id="pipeline-meta">Waiting for Faraday…</span></div>
 </div>
-<div class="pipeline-grid">
-<div><h3>Scanning now</h3><ul class="pipeline-list" id="pipeline-active"></ul><p class="pipeline-empty" id="pipeline-active-empty">No active scans at the last refresh.</p></div>
-<div><h3>Next in queue</h3><ul class="pipeline-list" id="pipeline-queue"></ul><p class="pipeline-empty" id="pipeline-queue-empty">Queue is empty.</p></div>
-<div><h3>Recently completed</h3><ul class="pipeline-list" id="pipeline-recent"></ul><p class="pipeline-empty" id="pipeline-recent-empty">No completed scans yet.</p></div>
+<div class="live-metrics">
+<div class="live-metric hot"><span class="n" id="pipeline-inprogress">—</span><span class="l">scanning now</span></div>
+<div class="live-metric"><span class="n" id="pipeline-queued">—</span><span class="l">queued</span></div>
+<div class="live-metric"><span class="n" id="pipeline-candidates">—</span><span class="l">catalog candidates</span></div>
+<div class="live-metric"><span class="n" id="pipeline-scans">—</span><span class="l">scans completed</span></div>
+<div class="live-metric warn"><span class="n" id="pipeline-failed">—</span><span class="l">failed jobs</span></div>
+</div>
+<div class="live-grid">
+<div class="live-panel">
+<div class="panel-head"><span class="panel-title">Scanning now</span><span id="pipeline-active-count">—</span></div>
+<div class="rail-stage"><div class="rail-sweep"></div><ul class="pipeline-list" id="pipeline-active"></ul><p class="pipeline-empty" id="pipeline-active-empty">No active scans at the last refresh.</p></div>
+<div class="panel-head"><span>Next in queue</span><span id="pipeline-queue-count">—</span></div>
+<ul class="pipeline-list" id="pipeline-queue"></ul><p class="pipeline-empty" id="pipeline-queue-empty">Queue is empty.</p>
+</div>
+<div class="live-panel">
+<div class="panel-head"><span class="panel-title">Recent verdicts</span><span>Last 50</span></div>
+<div class="lanes">
+<div class="lane ALLOW"><div class="lane-head"><span>ALLOW</span><b id="lane-allow">0</b></div><div class="lane-grid" id="lane-allow-grid"></div></div>
+<div class="lane REVIEW"><div class="lane-head"><span>REVIEW</span><b id="lane-review">0</b></div><div class="lane-grid" id="lane-review-grid"></div></div>
+<div class="lane BLOCK"><div class="lane-head"><span>BLOCK</span><b id="lane-block">0</b></div><div class="lane-grid" id="lane-block-grid"></div></div>
+</div>
+<div class="spark-wrap"><canvas id="pipeline-spark" height="44" aria-label="Recent scan activity"></canvas></div>
+<div class="panel-head"><span>Recent completions</span><span>Newest first</span></div>
+<ul class="pipeline-list live-recent" id="pipeline-recent"></ul><p class="pipeline-empty" id="pipeline-recent-empty">No completed scans yet.</p>
+</div>
 </div>
 </section>
 <div class="toolbar">
@@ -249,7 +333,7 @@ GREEN is evidence, not proof.
     list = byId('rows'), catalog = byId('catalog-summary'), msg = catalog,
     prev = byId('prev'), next = byId('next'), info = byId('pageinfo'), empty = byId('empty');
   const PER_PAGE = 40;
-  let items = [], filtered = [], start = 0, counts = {}, asOf = '';
+  let items = [], filtered = [], start = 0, counts = {}, asOf = '', pipelineDoc = null;
   const read = async p => {
     const r = await fetch(p, {cache: 'no-store'});
     if (!r.ok) throw Error(p);
@@ -299,19 +383,75 @@ GREEN is evidence, not proof.
       (historicalCount() ? ' · ' + historicalCount() + ' historical reports' : '') +
       ' · Static analysis only; GREEN is evidence, not proof of safety.';
   }
-  function renderPipeline(doc) {
+  const LIVE_URL = 'https://repobeagle-live.pages.dev/pipeline.json';
+  let pipelineTimer = null;
+  function outcomeFor(row) {
+    if (['ALLOW', 'REVIEW', 'BLOCK'].includes(row.outcome)) return row.outcome;
+    if (row.verdict === 'GREEN') return 'ALLOW';
+    if (row.verdict === 'RED') return 'BLOCK';
+    return 'REVIEW';
+  }
+  function drawSpark(rows) {
+    const canvas = byId('pipeline-spark');
+    if (!canvas || !canvas.getContext) return;
+    const width = Math.max(240, Math.round(canvas.getBoundingClientRect().width || 300));
+    const height = 44;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = 'rgba(255,255,255,.05)';
+    ctx.fillRect(0, height - 1, width, 1);
+    const ordered = (rows || []).slice().reverse();
+    if (!ordered.length) return;
+    const gap = 2;
+    const bar = Math.max(2, (width - gap * (ordered.length - 1)) / ordered.length);
+    ordered.forEach((row, index) => {
+      const outcome = outcomeFor(row);
+      const color = outcome === 'ALLOW' ? '#eaf7f7' : outcome === 'BLOCK' ? '#ff4fd8' : '#22e6d8';
+      const heightValue = outcome === 'BLOCK' ? 0.95 : outcome === 'REVIEW' ? 0.68 : 0.42;
+      ctx.fillStyle = color;
+      ctx.fillRect(index * (bar + gap), height - height * heightValue, Math.max(1, bar - 0.5), height * heightValue);
+    });
+  }
+  function renderLanes(rows) {
+    const buckets = {ALLOW: [], REVIEW: [], BLOCK: []};
+    (rows || []).forEach(row => buckets[outcomeFor(row)].push(row));
+    ['ALLOW', 'REVIEW', 'BLOCK'].forEach(name => {
+      const key = name.toLowerCase();
+      setText('lane-' + key, buckets[name].length);
+      const grid = byId('lane-' + key + '-grid');
+      if (!grid) return;
+      grid.replaceChildren();
+      for (let i = 0; i < 18; i += 1) {
+        const cell = document.createElement('span');
+        cell.className = 'lane-cell' + (i < Math.min(18, buckets[name].length) ? ' on ' + name : '');
+        grid.appendChild(cell);
+      }
+    });
+  }
+  function renderPipeline(doc, source) {
     if (!doc) return;
+    pipelineDoc = doc;
     const c = doc.counts || {};
     setText('pipeline-inprogress', c.in_progress || 0);
     setText('pipeline-queued', c.queued || 0);
     setText('pipeline-candidates', c.catalog_candidates || 0);
+    setText('pipeline-scans', c.scans_completed || 0);
     setText('pipeline-failed', c.failed || 0);
-    byId('pipeline-meta').textContent = 'Updated ' + (doc.as_of || '—') +
-      ' · public discovery and scan queue. Scans are evidence for the exact revision, not proof of safety.';
-    const fill = (id, rows, emptyId, formatter) => {
+    setText('pipeline-active-count', (doc.in_progress || []).length);
+    setText('pipeline-queue-count', (doc.queued || []).length);
+    const live = byId('pipeline-live');
+    if (live) live.classList.remove('offline');
+    setText('pipeline-live-state', 'LIVE');
+    byId('pipeline-meta').textContent = 'Faraday · ' + (source || 'live push') + ' · ' + (doc.as_of || '—');
+    const fill = (id, rows, emptyId, formatter, limit) => {
       const el = byId(id), emptyEl = byId(emptyId);
       el.replaceChildren();
-      (rows || []).forEach(row => {
+      const visible = limit ? (rows || []).slice(0, limit) : (rows || []);
+      visible.forEach(row => {
         const li = document.createElement('li');
         const left = document.createElement('span');
         left.appendChild(formatter(row));
@@ -321,23 +461,30 @@ GREEN is evidence, not proof.
         li.append(left, when);
         el.appendChild(li);
       });
-      emptyEl.style.display = (rows && rows.length) ? 'none' : 'block';
+      emptyEl.style.display = visible.length ? 'none' : 'block';
     };
     fill('pipeline-active', doc.in_progress, 'pipeline-active-empty', row => {
       const code = document.createElement('code');
       code.textContent = row.repo + '@' + String(row.sha || '').slice(0, 12);
       return code;
-    });
+    }, 12);
     fill('pipeline-queue', doc.queued, 'pipeline-queue-empty', row => {
       const code = document.createElement('code');
       code.textContent = row.repo + '@' + String(row.sha || '').slice(0, 12);
       return code;
-    });
+    }, 12);
     fill('pipeline-recent', doc.recent, 'pipeline-recent-empty', row => {
+      const wrap = document.createElement('span');
+      const pill = document.createElement('span');
+      pill.className = 'pill ' + (row.verdict || 'pending');
+      pill.textContent = row.verdict || '?';
       const code = document.createElement('code');
-      code.textContent = row.repo + ' · ' + (row.verdict || '?');
-      return code;
-    });
+      code.textContent = ' ' + row.repo + (row.outcome ? ' · ' + row.outcome : '');
+      wrap.append(pill, code);
+      return wrap;
+    }, 12);
+    renderLanes(doc.recent || []);
+    drawSpark(doc.recent || []);
   }
   function render() {
     const needle = input.value.trim().toLowerCase();
@@ -426,9 +573,11 @@ GREEN is evidence, not proof.
   function syncUrl() {
     const p = new URLSearchParams();
     for (const [k, el] of [['q', input], ['provider', provider], ['risk', risk], ['status', status], ['coverage', coverage], ['sort', sort]]) {
-      if (el.value) p.set(k, el.value);
+      if (!el.value) continue;
+      if (k === 'sort' && el.value === 'repo') continue;
+      p.set(k, el.value);
     }
-    history.replaceState(null, '', p.toString() ? '?' + p : './');
+    history.replaceState(null, '', p.toString() ? '?' + p : location.pathname);
   }
   function fromUrl() {
     const p = new URLSearchParams(location.search);
@@ -455,8 +604,24 @@ GREEN is evidence, not proof.
   next.addEventListener('click', () => { if (start + PER_PAGE < filtered.length) { start += PER_PAGE; render(); syncUrl(); } });
   window.addEventListener('popstate', () => { fromUrl(); apply(false); });
   async function refreshPipeline() {
-    try { renderPipeline(await read('v1/pipeline.json')); }
-    catch (err) { byId('pipeline-meta').textContent = 'Pipeline status unavailable.'; }
+    let doc = null, live = false;
+    try {
+      const response = await fetch(LIVE_URL, {cache: 'no-store', mode: 'cors'});
+      if (response.ok) { doc = await response.json(); live = true; }
+    } catch (err) {}
+    if (!doc) {
+      try { doc = await read('v1/pipeline.json'); } catch (err) {}
+    }
+    if (doc) {
+      renderPipeline(doc, live ? 'live push' : 'static fallback');
+    } else {
+      const liveEl = byId('pipeline-live');
+      if (liveEl) liveEl.classList.add('offline');
+      setText('pipeline-live-state', 'OFFLINE');
+      byId('pipeline-meta').textContent = 'Pipeline status unavailable; retrying.';
+    }
+    clearTimeout(pipelineTimer);
+    pipelineTimer = setTimeout(refreshPipeline, 2000);
   }
   (async () => {
     try {
@@ -475,7 +640,10 @@ GREEN is evidence, not proof.
       renderStats();
       apply(false);
       refreshPipeline();
-      setInterval(refreshPipeline, 15000);
+      window.addEventListener('resize', () => { if (pipelineDoc) drawSpark(pipelineDoc.recent || []); });
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) { clearTimeout(pipelineTimer); refreshPipeline(); }
+      });
     } catch (err) {
       catalog.textContent = 'Catalog unavailable. Retry later or run the CLI locally.';
       msg.textContent = 'Catalog unavailable. Retry later or run the CLI locally.';

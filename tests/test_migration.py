@@ -227,7 +227,11 @@ class Migration(unittest.TestCase):
             self.pub.restore(vault, good["manifest"])
             self.assertEqual(self.pub.render(), 0)
             self.assertEqual((self.out / rel).read_bytes(), file.read_bytes())
-            self.assertTrue((self.out / "repo/owner/model.html").is_file())
+            self.assertFalse((self.out / "repo/owner/model.html").exists())
+            self.assertIn(
+                "/repo/owner/model.html /repo/huggingface.co/owner/model 301",
+                (self.out / "_redirects").read_text(),
+            )
             with self.assertRaises(ValueError):
                 archive.store(self.out / rel, b"overwrite")
             file.write_text("{}")

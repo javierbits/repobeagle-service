@@ -14,6 +14,7 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 60 jobs per pass across 4 workers; requires isolated spec and manages a per-job relay |
  | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging and writes the public pipeline snapshot (never signs or promotes) |
  | Deploy | `repobeagle-deploy.service/.timer` | 5 min after completion | Runs only when `deploy_enabled`; uploads the staged site to the Cloudflare Pages project through the API, skipping unchanged manifests |
+ | Live push | `repobeagle-live.service/.timer` | 5 seconds after completion | Runs only when `live_enabled`; pushes a small CORS-enabled pipeline snapshot to the `repobeagle-live` Pages project when operational state changes |
  | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
 Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
@@ -29,7 +30,7 @@ missing and wrong signatures. Never supply a signing key to health checks.
  Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
  **Every outward action defaults off** (`observe_only: true`,
  `admission_dry_run: true`, `admission_enabled/scan_enabled/publish_enabled/
- deploy_enabled/webhook_enabled/notify_enabled: false`). Effective mode digests
+deploy_enabled/live_enabled/webhook_enabled/notify_enabled: false`). Effective mode digests
  are logged without secrets. `ops/upgrade.sh` installs the example if no mode
  file exists and only enables discovery/admission/health timers; enable
  scan/staging/deploy timers explicitly after reviewing the mode file.

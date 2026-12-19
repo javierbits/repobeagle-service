@@ -5,6 +5,7 @@
   "scan_enabled": false,
   "publish_enabled": false,
   "deploy_enabled": false,
+  "live_enabled": false,
   "webhook_enabled": false,
   "notify_enabled": false
 }

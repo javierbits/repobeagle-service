@@ -14,6 +14,7 @@ DEFAULT_MODES = {
     "scan_enabled": False,
     "publish_enabled": False,
     "deploy_enabled": False,
+    "live_enabled": False,
     "webhook_enabled": False,
     "notify_enabled": False,
 }
@@ -23,6 +24,7 @@ OUTWARD_FLAGS = (
     "scan_enabled",
     "publish_enabled",
     "deploy_enabled",
+    "live_enabled",
     "webhook_enabled",
     "notify_enabled",
 )
@@ -76,6 +78,8 @@ def role_enabled(role: str, modes: dict[str, bool]) -> bool:
         return modes["publish_enabled"]
     if role == "deploy":
         return modes["deploy_enabled"]
+    if role == "live":
+        return modes["live_enabled"]
     if role == "webhook":
         return modes["webhook_enabled"]
     if role == "notify":

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from rb_service import cfdeploy, modes, roles
+from rb_service import cfdeploy, live, modes, roles
 from rb_service.db import State
 from rb_service.pipeline import pipeline_snapshot, write_pipeline
 
@@ -64,6 +64,8 @@ class CloudflareDeployTests(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.root = Path(self.td.name)
+        self.state = State(self.root / "state.sqlite3")
+        self.addCleanup(self.state.close)
         self.site = self.root / "site"
         (self.site / "v1").mkdir(parents=True)
         (self.site / "index.html").write_text("<!doctype html><title>RepoBeagle</title>")
@@ -186,6 +188,83 @@ class CloudflareDeployTests(unittest.TestCase):
         self.assertIn("v1/search/shard.json", paths)
         self.assertNotIn("manifest.json", paths)
         self.assertFalse(any(path.startswith(("search/", "manifests/")) for path in paths))
+
+    def test_live_push_skips_unchanged_and_publishes_cors_headers(self):
+        token = self.root / "token"
+        token.write_text("secret\n")
+        token.chmod(0o600)
+        calls = []
+
+        def fake(method, path, *, token, body=None, content_type=None, timeout=90):
+            calls.append((method, path))
+            if path.endswith("/upload-token"):
+                return {"success": True, "result": {"jwt": "upload-jwt"}}
+            if path == "/pages/assets/check-missing":
+                return {"success": True, "result": []}
+            if path.endswith("/deployments"):
+                return {
+                    "success": True,
+                    "result": {
+                        "id": "live-dep-1",
+                        "url": "https://live-dep-1.repobeagle-live.pages.dev",
+                        "latest_stage": {"status": "success"},
+                    },
+                }
+            if path.endswith("/deployments/live-dep-1"):
+                return {
+                    "success": True,
+                    "result": {
+                        "id": "live-dep-1",
+                        "url": "https://live-dep-1.repobeagle-live.pages.dev",
+                        "latest_stage": {"status": "success"},
+                    },
+                }
+            return {"success": True, "result": {}}
+
+        state_file = self.root / "live-state.json"
+        result = live.push_live(
+            self.state,
+            out=self.root / "live-site",
+            token_file=token,
+            account_id="332bd6a6682fd01b3da0a003681eb7fc",
+            state_file=state_file,
+            request=fake,
+            now=1797680000,
+        )
+        self.assertEqual(result["deployment_id"], "live-dep-1")
+        self.assertEqual(result["live_url"], live.LIVE_URL)
+        headers = (self.root / "live-site/_headers").read_text()
+        self.assertIn("Access-Control-Allow-Origin: *", headers)
+        self.assertIn("Cache-Control: no-store", headers)
+        self.assertEqual(state_file.stat().st_mode & 0o077, 0)
+        count = len(calls)
+        skipped = live.push_live(
+            self.state,
+            out=self.root / "live-site",
+            token_file=token,
+            account_id="332bd6a6682fd01b3da0a003681eb7fc",
+            state_file=state_file,
+            request=fake,
+            now=1797680010,
+        )
+        self.assertEqual(skipped["skipped"], "unchanged")
+        self.assertEqual(len(calls), count)
+
+    def test_live_role_is_gated_by_mode(self):
+        token = self.root / "token"
+        token.write_text("secret\n")
+        token.chmod(0o600)
+        disabled = modes.effective_modes({})
+        self.assertEqual(
+            roles.role_live(
+                self.state,
+                modes=disabled,
+                out=self.root / "live-site",
+                token_file=token,
+                account_id="332bd6a6682fd01b3da0a003681eb7fc",
+            ),
+            {"skipped": "live_disabled"},
+        )
 
     def test_deploy_role_is_gated_by_mode(self):
         token = self.root / "token"
