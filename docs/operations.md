@@ -11,7 +11,7 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | --- | --- | --- | --- |
 | Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members + bounded recent sweep; emits candidates only |
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled |
-| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 1 job; requires isolated spec and manages a per-job relay |
+| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 5 jobs per pass; requires isolated spec and manages a per-job relay |
 | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging only (never signs or promotes) |
 | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
