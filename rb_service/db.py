@@ -2238,7 +2238,7 @@ class State:
                 "OR (state='deferred' AND (deferred_until IS NULL OR deferred_until<=?)) "
                 "ORDER BY CASE source WHEN 'curated' THEN 0 WHEN 'recent' THEN 1 "
                 "WHEN 'catalog' THEN 2 ELSE 3 END, "
-                "CASE WHEN state='deferred' THEN 0 ELSE 1 END, id LIMIT ?",
+                "CASE WHEN state='candidate' THEN 0 ELSE 1 END, id LIMIT ?",
                 (now, int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
