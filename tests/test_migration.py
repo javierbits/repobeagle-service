@@ -319,7 +319,9 @@ class Migration(unittest.TestCase):
         self.assertEqual(result["failed_count"], 0)
         self.pub.render()
         page = self.out / "repo/huggingface.co/owner/model.html"
-        self.assertIn("Current assessment GREEN", page.read_text())
+        self.assertIn(
+            'Current assessment <span class="risk-pill GREEN">GREEN</span>', page.read_text()
+        )
         with patch.dict(os.environ, COSIGN_PASSWORD=""):
             again = promote_current(
                 self.db,
@@ -350,7 +352,10 @@ class Migration(unittest.TestCase):
             self.pub.approve(*args)
             self.pub.render()
             page = self.out / "repo/huggingface.co/owner/model.html"
-            self.assertIn("Current assessment GREEN · load · INSUFFICIENT", page.read_text())
+            self.assertIn(
+                'Current assessment <span class="risk-pill GREEN">GREEN</span> · load · INSUFFICIENT',
+                page.read_text(),
+            )
             with self.assertRaisesRegex(ValueError, "already published"):
                 self.pub.approve(*args)
             self.scan(2)

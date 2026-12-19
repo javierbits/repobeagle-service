@@ -401,7 +401,10 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("Provider <strong>huggingface</strong>", html_text)
         self.assertNotIn("host <code>huggingface.co</code>", html_text)
         self.assertIn(A, html_text)
-        self.assertIn("Current assessment YELLOW · download · REVIEW", html_text)
+        self.assertIn(
+            'Current assessment <span class="risk-pill YELLOW">YELLOW</span> · download · REVIEW',
+            html_text,
+        )
         self.assertIn("high", html_text)
         self.assertIn("use https://example.org/bad", html_text)
         self.assertIn("gguf", html_text)
