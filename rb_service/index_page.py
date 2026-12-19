@@ -106,9 +106,9 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
   font: .7rem/1.3 ui-monospace, monospace; text-align: right; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #22e6d8; flex: none;
   box-shadow: 0 0 12px #22e6d8; animation: live-pulse 1.8s ease-in-out infinite; }
-.pipeline-live.offline .live-dot { background: #ff4fd8; box-shadow: 0 0 12px #ff4fd8; animation: none; }
+.pipeline-live.offline .live-dot { background: var(--red); box-shadow: 0 0 12px var(--red); animation: none; }
 #pipeline-live-state { color: #22e6d8; font-weight: 700; letter-spacing: .12em; }
-.pipeline-live.offline #pipeline-live-state { color: #ff4fd8; }
+.pipeline-live.offline #pipeline-live-state { color: var(--red); }
 .live-metrics { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
   margin: .9rem 0 1rem; }
 .live-metric { border: 1px solid rgba(34,230,216,.16); background: rgba(8,16,24,.78);
@@ -118,7 +118,7 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .live-metric .l { color: #8ea6b5; font: .67rem/1.35 ui-monospace, monospace; letter-spacing: .1em;
   text-transform: uppercase; }
 .live-metric.hot .n { color: #22e6d8; }
-.live-metric.warn .n { color: #ff4fd8; }
+.live-metric.warn .n { color: var(--red); }
 .live-grid { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); }
 .live-panel { min-width: 0; border: 1px solid rgba(34,230,216,.16); background: rgba(7,13,20,.84);
   padding: .8rem .9rem; }
@@ -141,24 +141,24 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .pipeline-list code { color: #eaf7f7; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: .78em; overflow-wrap: anywhere; }
 .pipeline-list .when { color: #7e96a6; font: .68rem ui-monospace, monospace; white-space: nowrap; }
-.pipeline-list .meta { color: #ff4fd8; font: .66rem ui-monospace, monospace; white-space: nowrap; }
+.pipeline-list .meta { color: var(--red); font: .66rem ui-monospace, monospace; white-space: nowrap; }
 .pipeline-empty { color: #7e96a6; font-size: .8rem; margin: .3rem 0; }
 .lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin: .65rem 0 .75rem; }
 .lane { min-width: 0; padding: .5rem .55rem; border: 1px solid rgba(34,230,216,.16);
   background: rgba(5,9,13,.72); }
 .lane.ALLOW { border-color: rgba(234,247,247,.24); }
 .lane.REVIEW { border-color: rgba(34,230,216,.35); }
-.lane.BLOCK { border-color: rgba(255,79,216,.5); }
+.lane.BLOCK { border-color: rgba(255,59,79,.5); }
 .lane-head { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem;
   color: #9fb5c4; font: .66rem ui-monospace, monospace; letter-spacing: .1em; }
 .lane-head b { color: #eaf7f7; font-size: 1.3rem; font-variant-numeric: tabular-nums; }
 .lane.REVIEW .lane-head b { color: #22e6d8; }
-.lane.BLOCK .lane-head b { color: #ff4fd8; }
+.lane.BLOCK .lane-head b { color: var(--red); }
 .lane-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: .35rem; }
 .lane-cell { height: 8px; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.06); }
 .lane-cell.on.ALLOW { background: #eaf7f7; }
 .lane-cell.on.REVIEW { background: #22e6d8; }
-.lane-cell.on.BLOCK { background: #ff4fd8; }
+.lane-cell.on.BLOCK { background: var(--red); }
 .spark-wrap { border-top: 1px solid rgba(34,230,216,.12); margin-top: .25rem; padding-top: .55rem; }
 #pipeline-spark { display: block; width: 100%; height: 44px; }
 .live-recent .pill { font-size: .66rem; padding: .06rem .35rem; }
@@ -236,7 +236,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 /* Match the live pipeline's cypherpunk command-gate styling across the page. */
 :root { color-scheme: dark; --fg: #eaf7f7; --muted: #8ea6b5; --bg: #04080d;
   --surface: rgba(8, 16, 24, .82); --border: rgba(34, 230, 216, .18);
-  --accent: #22e6d8; --green: #3ef2a4; --yellow: #f7c95c; --red: #ff4fd8;
+  --accent: #22e6d8; --green: #3ef2a4; --yellow: #f7c95c; --red: #ff3b4f;
   --radius: 14px; }
 body { margin: 0; color: var(--fg); background-color: var(--bg);
   background-image:
@@ -306,7 +306,7 @@ td a { color: #22e6d8; }
 .pill { border-radius: var(--radius); font-family: inherit; font-size: .7rem; }
 .pill.GREEN { color: #3ef2a4; }
 .pill.YELLOW { color: #f7c95c; }
-.pill.RED { color: #ff4fd8; }
+.pill.RED { color: var(--red); }
 .src, small, .muted { color: #8ea6b5; }
 footer { color: #8ea6b5; font-size: .78rem; }
 footer .links a { color: #8ea6b5; }
@@ -359,7 +359,6 @@ footer .links a:hover { color: #22e6d8; }
 <div class="stat"><span class="n" id="stat-repos">—</span><span class="l">repositories</span></div>
 <div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
 <div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending</span></div>
-<div class="stat"><span class="n" id="stat-historical">—</span><span class="l">historical reports</span></div>
 <div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">GREEN</span></div>
 <div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">YELLOW</span></div>
 <div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">RED</span></div>
@@ -490,7 +489,6 @@ GREEN is evidence, not proof.
     setText('stat-repos', counts.repos);
     setText('stat-current', counts.verified_current);
     setText('stat-pending', counts.pending);
-    setText('stat-historical', historicalCount());
     setText('stat-green', risks.GREEN || 0);
     setText('stat-yellow', risks.YELLOW || 0);
     setText('stat-red', risks.RED || 0);
@@ -526,7 +524,7 @@ GREEN is evidence, not proof.
     const bar = Math.max(2, (width - gap * (ordered.length - 1)) / ordered.length);
     ordered.forEach((row, index) => {
       const outcome = outcomeFor(row);
-      const color = outcome === 'ALLOW' ? '#eaf7f7' : outcome === 'BLOCK' ? '#ff4fd8' : '#22e6d8';
+      const color = outcome === 'ALLOW' ? '#eaf7f7' : outcome === 'BLOCK' ? '#ff3b4f' : '#22e6d8';
       const heightValue = outcome === 'BLOCK' ? 0.95 : outcome === 'REVIEW' ? 0.68 : 0.42;
       ctx.fillStyle = color;
       ctx.fillRect(index * (bar + gap), height - height * heightValue, Math.max(1, bar - 0.5), height * heightValue);
