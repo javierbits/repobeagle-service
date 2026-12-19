@@ -247,7 +247,7 @@ body { margin: 0; color: var(--fg); background-color: var(--bg);
   background-size: 32px 32px, 32px 32px, auto, auto; background-attachment: fixed;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 a { color: var(--accent); }
-header { max-width: 72rem; margin: 1.5rem auto 0; padding: 1rem 1.25rem;
+header { max-width: calc(72rem - 2.5rem); margin: 1.5rem auto 0; padding: 1rem 1.25rem;
   border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius);
   background: rgba(5, 9, 13, .82);
   box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
