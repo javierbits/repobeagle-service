@@ -349,6 +349,21 @@ class ReadModelTests(unittest.TestCase):
         self.assertNotIn("http://", index)
         self.assertIn("https://github.com/javierbits/repobeagle", index)
 
+    def test_index_includes_historical_reports_for_pending_heads(self):
+        self.add_evidence(REPO, A)
+        self.pub.observe(REPO, B)
+        self.pub.render()
+        doc = json.loads((self.out / "v1/index.json").read_bytes())
+        item = next(entry for entry in doc["items"] if entry["repo"] == REPO)
+        self.assertEqual(item["status"], "pending")
+        self.assertEqual(item["historical"]["sha"], A)
+        self.assertEqual(item["historical"]["risk"], "YELLOW")
+        self.assertTrue(item["historical"]["path"].endswith(".json"))
+        index = (self.out / "index.html").read_text()
+        self.assertIn("historical reports", index)
+        self.assertIn("has historical report", index)
+        self.assertIn("x.historical", index)
+
     def test_report_page_escaping_weights_links_and_crawl(self):
         findings = [
             {

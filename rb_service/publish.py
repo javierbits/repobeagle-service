@@ -1520,9 +1520,29 @@ class Publisher:
 
     def _write_index_v1(self, now: float | None = None):
         rows = self.db.execute("SELECT * FROM catalog ORDER BY repo").fetchall()
+        historical = {
+            row["repo"]: row
+            for row in self.db.execute(
+                "SELECT * FROM evidence WHERE COALESCE(quarantined,0)=0 "
+                "AND id IN (SELECT MAX(id) FROM evidence "
+                "WHERE COALESCE(quarantined,0)=0 GROUP BY repo)"
+            ).fetchall()
+        }
         entries = []
         for row in rows:
             summary = self.summary(row, now=now)
+            prior = historical.get(row["repo"])
+            prior_doc = None
+            if prior is not None:
+                prior_doc = {
+                    "sha": prior["sha"],
+                    "risk": prior["risk"],
+                    "action": prior["action"],
+                    "outcome": prior["outcome"],
+                    "scanned": prior["scanned"],
+                    "complete": bool(prior["complete"]),
+                    "path": prior["path"],
+                }
             entries.append(
                 {
                     "repo": summary.get("repo"),
@@ -1537,6 +1557,7 @@ class Publisher:
                     "outcome": summary.get("outcome"),
                     "action": summary.get("action"),
                     "complete": summary.get("complete"),
+                    "historical": prior_doc,
                 }
             )
         self._write(
