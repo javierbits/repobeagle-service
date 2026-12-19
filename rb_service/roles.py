@@ -290,6 +290,11 @@ def role_staging(
     vault: str | Path,
     out: str | Path,
     full: bool = False,
+    promote_key: str | Path | None = None,
+    promote_pub: str | Path | None = None,
+    promote_limit: int = 100,
+    expiry_days: int = 30,
+    raw_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     if not mode_flags.role_enabled("staging", modes):
         return {"skipped": "publish_disabled"}
@@ -298,14 +303,28 @@ def role_staging(
     publisher = Publisher(vault / "publisher.sqlite3", out)
     try:
         synced = publisher.sync(state)
+        promoted: dict[str, Any] = {"promoted": 0, "failed_count": 0}
+        if modes.get("promote_enabled") and promote_key and promote_pub:
+            from .promote import promote_current
+
+            promoted = promote_current(
+                state,
+                publisher,
+                raw_dir or Path(state.path).parent / "raw",
+                promote_key,
+                promote_pub,
+                expiry_days=expiry_days,
+                limit=promote_limit,
+            )
         rendered = publisher.render(full=full)
         pipeline = write_pipeline(state, out)
         return {
             "synced": synced,
             "rendered": rendered,
             "pipeline": pipeline["counts"],
-            "signed": False,
-            "promoted": False,
+            "signed": bool(promoted.get("promoted")),
+            "promoted": bool(promoted.get("promoted")),
+            "promotion": promoted,
         }
     finally:
         publisher.db.close()
@@ -610,6 +629,17 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 modes=modes,
                 vault=kwargs.pop("vault", root / "vault"),
                 out=kwargs.pop("out", root / "site"),
+                promote_key=kwargs.pop("promote_key", None) or os.environ.get("RB_EVIDENCE_KEY"),
+                promote_pub=kwargs.pop("promote_pub", None) or os.environ.get("RB_EVIDENCE_PUB"),
+                promote_limit=int(
+                    kwargs.pop("promote_limit", None) or os.environ.get("RB_PROMOTE_LIMIT") or 100
+                ),
+                expiry_days=int(
+                    kwargs.pop("expiry_days", None)
+                    or os.environ.get("RB_EVIDENCE_EXPIRY_DAYS")
+                    or 30
+                ),
+                raw_dir=kwargs.pop("raw_dir", root / "raw"),
                 **kwargs,
             )
         if role == "deploy":
@@ -691,10 +721,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project")
     parser.add_argument("--branch", default="main")
     parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--signing-key", type=Path)
+    parser.add_argument("--public-key", type=Path)
+    parser.add_argument("--promote-limit", type=int)
+    parser.add_argument("--expiry-days", type=int)
     parser.add_argument("--deploy-state", type=Path)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
+    if args.signing_key:
+        kwargs["promote_key"] = args.signing_key
+    if args.public_key:
+        kwargs["promote_pub"] = args.public_key
+    if args.promote_limit is not None:
+        kwargs["promote_limit"] = args.promote_limit
+    if args.expiry_days is not None:
+        kwargs["expiry_days"] = args.expiry_days
     if args.role == "discovery":
         if args.catalog_pages < 0:
             parser.error("--catalog-pages must not be negative")

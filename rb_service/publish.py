@@ -894,6 +894,7 @@ class Publisher:
                 ],
                 check=True,
                 timeout=60,
+                env={**os.environ, "COSIGN_PASSWORD": os.environ.get("COSIGN_PASSWORD", "")},
             )
             subprocess.run(
                 [
