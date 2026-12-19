@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 10
+RENDERER_VERSION = 11
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "6"
@@ -1330,6 +1330,13 @@ class Publisher:
                 "INSERT INTO chunks(repo,first_id,last_id,path,count) VALUES(?,?,?,?,?)",
                 (repo, block[0]["id"], after, name, len(block)),
             )
+        active = {chunk["path"] for chunk in chunks}
+        chunk_dir = self.out / "history" / slug(repo)
+        if chunk_dir.is_dir():
+            for path in chunk_dir.glob("*.json"):
+                rel = path.relative_to(self.out).as_posix()
+                if rel not in active and path.is_file() and not path.is_symlink():
+                    path.unlink()
         return chunks
 
     @staticmethod
@@ -1473,6 +1480,15 @@ class Publisher:
             "counts": counts,
         }
         self._write("v1/search/index.json", encode(doc))
+        referenced = set(shards)
+        search_dir = self.out / "v1/search"
+        if search_dir.is_dir():
+            for path in search_dir.glob("*.json"):
+                if path.name == "index.json":
+                    continue
+                rel = f"v1/search/{path.name}"
+                if rel not in referenced and path.is_file() and not path.is_symlink():
+                    path.unlink()
         return doc
 
     def _search_counts(self, now: float | None = None) -> dict[str, Any]:
