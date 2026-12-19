@@ -69,6 +69,7 @@ def run_sweep(
     max_pages: int = 3,
     limit: int = 500,
     overlap_seconds: int = 300,
+    initial_window_seconds: int = 0,
     sweep_id: str | None = None,
 ) -> dict[str, Any]:
     """Advance one bounded sweep and persist candidates; never enqueue scans."""
@@ -133,13 +134,14 @@ def run_sweep(
             }
     catalog = stream == "catalog"
     watermark_epoch = _epoch(complete_watermark)
-    stop_before = (
-        None
-        if catalog
-        else (
-            watermark_epoch - max(0, int(overlap_seconds)) if watermark_epoch is not None else None
-        )
-    )
+    if catalog:
+        stop_before = None
+    elif watermark_epoch is not None:
+        stop_before = watermark_epoch - max(0, int(overlap_seconds))
+    elif initial_window_seconds > 0:
+        stop_before = now - max(0, int(initial_window_seconds))
+    else:
+        stop_before = None
     pages = rows_seen = candidates = duplicates = skipped = future = 0
     last_modified: float | None = (
         _epoch(checkpoint.get("last_modified")) if resumed and checkpoint else None
