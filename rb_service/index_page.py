@@ -47,7 +47,7 @@ h2 { font-size: 1.15rem; margin: 1.5rem 0 .5rem; }
 h3 { font-size: .92rem; margin: 0 0 .4rem; color: var(--muted); }
 .tag { margin: .15rem 0 0; color: var(--muted); font-size: .92rem; }
 .tag-quote { margin: .35rem 0 0; color: var(--accent); font-size: .9rem; font-weight: 650; }
-.intro { margin: 1.25rem 0 0; color: var(--muted); font-size: .95rem; max-width: 60rem; }
+.intro { margin: 1.25rem 0 0; color: var(--muted); font-size: .95rem; max-width: none; }
 header .actions { margin-left: auto; display: flex; align-items: center; }
 .install-btn { display: inline-flex; align-items: center; gap: .45rem; padding: .55rem 1rem;
   border-radius: 999px; font-weight: 650; font-size: .92rem; color: #061018; text-decoration: none;
@@ -107,7 +107,7 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .pipeline-live.offline .live-dot { background: var(--red); box-shadow: 0 0 12px var(--red); animation: none; }
 .live-metrics { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
   margin: .9rem 0 1rem; }
-.live-metric { border: 1px solid rgba(34,230,216,.16); background: rgba(8,16,24,.78);
+.live-metric { border: 1px solid rgba(34,230,216,.16); border-radius: var(--radius); background: rgba(8,16,24,.78);
   padding: .65rem .8rem; }
 .live-metric .n { display: block; font: 800 1.45rem/1 ui-monospace, monospace; color: #eaf7f7;
   font-variant-numeric: tabular-nums; }
@@ -116,7 +116,7 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .live-metric.hot .n { color: #22e6d8; }
 .live-metric.warn .n { color: var(--red); }
 .live-grid { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1.08fr) minmax(0, .92fr); }
-.live-panel { min-width: 0; border: 1px solid rgba(34,230,216,.16); background: rgba(7,13,20,.84);
+.live-panel { min-width: 0; border: 1px solid rgba(34,230,216,.16); border-radius: var(--radius); background: rgba(7,13,20,.84);
   padding: .8rem .9rem; }
 .panel-head { display: flex; justify-content: space-between; align-items: baseline; gap: .75rem;
   padding-bottom: .45rem; border-bottom: 1px solid rgba(34,230,216,.14);
@@ -133,14 +133,14 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
   gap: .35rem; max-height: 13rem; overflow: auto; scrollbar-width: thin; }
 .pipeline-list li { display: flex; justify-content: space-between; align-items: center; gap: .6rem;
   padding: .4rem .55rem; background: rgba(5,9,13,.9); border: 1px solid rgba(34,230,216,.14);
-  border-left: 2px solid rgba(34,230,216,.45); font-size: .82rem; }
+  border-left: 2px solid rgba(34,230,216,.45); border-radius: var(--radius); font-size: .82rem; }
 .pipeline-list code { color: #eaf7f7; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: .78em; overflow-wrap: anywhere; }
 .pipeline-list .when { color: #7e96a6; font: .68rem ui-monospace, monospace; white-space: nowrap; }
 .pipeline-list .meta { color: var(--red); font: .66rem ui-monospace, monospace; white-space: nowrap; }
 .pipeline-empty { color: #7e96a6; font-size: .8rem; margin: .3rem 0; }
 .lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .5rem; margin: .65rem 0 .75rem; }
-.lane { min-width: 0; padding: .5rem .55rem; border: 1px solid rgba(34,230,216,.16);
+.lane { min-width: 0; padding: .5rem .55rem; border: 1px solid rgba(34,230,216,.16); border-radius: var(--radius);
   background: rgba(5,9,13,.72); }
 .lane.ALLOW { border-color: rgba(234,247,247,.24); }
 .lane.REVIEW { border-color: rgba(34,230,216,.35); }
@@ -151,7 +151,7 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .lane.REVIEW .lane-head b { color: #22e6d8; }
 .lane.BLOCK .lane-head b { color: var(--red); }
 .lane-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 2px; margin-top: .35rem; }
-.lane-cell { height: 8px; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.06); }
+.lane-cell { height: 8px; background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.06); border-radius: 3px; }
 .lane-cell.on.ALLOW { background: #eaf7f7; }
 .lane-cell.on.REVIEW { background: #22e6d8; }
 .lane-cell.on.BLOCK { background: var(--red); }
@@ -243,7 +243,7 @@ body { margin: 0; color: var(--fg); background-color: var(--bg);
   background-size: 32px 32px, 32px 32px, auto, auto; background-attachment: fixed;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 a { color: var(--accent); }
-header { max-width: calc(72rem - 2.5rem); margin: 1.5rem auto 0; padding: 1rem 1.25rem;
+header { max-width: calc(72rem - 2.5rem); width: calc(100% - 2.5rem); margin: 1.5rem auto 0; padding: 1rem 1.25rem;
   border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius);
   background: rgba(5, 9, 13, .82);
   box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
@@ -310,7 +310,7 @@ footer .links a:hover { color: #22e6d8; }
 .pager { margin: 1rem 0 2rem; }
 .empty { color: #8ea6b5; }
 @media (max-width: 720px) {
-  header { margin: 1rem .6rem 0; padding: .85rem; flex-wrap: wrap;
+  header { width: auto; margin: 1rem .6rem 0; padding: .85rem; flex-wrap: wrap;
     align-items: flex-start; gap: .75rem; }
   header > div:not(.actions) { min-width: 0; flex: 1 1 12rem; }
   header .actions { margin-left: 0; width: 100%; }
@@ -455,7 +455,6 @@ GREEN is evidence, not proof.
     if (x.historical && typeof x.historical.complete === 'boolean') return 'historical ' + (x.historical.complete ? 'complete' : 'partial');
     return '—';
   };
-  const historicalCount = () => items.filter(x => x.historical).length;
   const knownRisks = () => {
     const risks = {GREEN: 0, YELLOW: 0, RED: 0};
     items.forEach(x => {
@@ -489,8 +488,6 @@ GREEN is evidence, not proof.
     setText('stat-yellow', risks.YELLOW || 0);
     setText('stat-red', risks.RED || 0);
     catalog.textContent = summaryText(counts, asOf) +
-      (historicalCount() ? ' · ' + historicalCount() + ' historical reports' : '') +
-      (historicalCount() ? ' · Verdicts include the latest historical report for pending revisions.' : '') +
       ' · Static analysis only; GREEN is evidence, not proof of safety.';
   }
   const LIVE_URL = 'https://repobeagle-live.pages.dev/pipeline.json';
