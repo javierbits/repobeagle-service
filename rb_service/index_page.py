@@ -185,6 +185,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 <div class="stat"><span class="n" id="stat-repos">—</span><span class="l">repositories</span></div>
 <div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
 <div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending</span></div>
+<div class="stat"><span class="n" id="stat-historical">—</span><span class="l">historical reports</span></div>
 <div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">GREEN</span></div>
 <div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">YELLOW</span></div>
 <div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">RED</span></div>
@@ -211,13 +212,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 <div class="filters">
 <label>Provider <select id="provider"><option value="">All</option></select></label>
 <label>Risk <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
-<label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option></select></label>
+<label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option><option value="historical">has historical report</option></select></label>
 <label>Coverage <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
 <label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
 <button type="button" id="reset">Reset</button>
 </div>
 </div>
-<table><thead><tr><th>repository</th><th>source</th><th>verdict</th><th>assessment</th><th>coverage</th><th>revision</th></tr></thead>
+<table><thead><tr><th>repository</th><th>source</th><th>verdict</th><th>assessment / legacy report</th><th>coverage</th><th>revision</th></tr></thead>
 <tbody id="rows"></tbody></table>
 <p class="empty" id="empty">No repositories match this filter.</p>
 <nav class="pager" aria-label="Pagination">
@@ -262,7 +263,13 @@ GREEN is evidence, not proof.
     return x.status || 'pending';
   };
   const pillText = x => x.risk || x.status || 'pending';
-  const coverageText = x => x.complete === true ? 'complete' : x.complete === false ? 'partial' : '—';
+  const coverageText = x => {
+    if (x.complete === true) return 'complete';
+    if (x.complete === false) return 'partial';
+    if (x.historical && typeof x.historical.complete === 'boolean') return 'historical ' + (x.historical.complete ? 'complete' : 'partial');
+    return '—';
+  };
+  const historicalCount = () => items.filter(x => x.historical).length;
   function summaryText(c, asOfValue) {
     const parts = [];
     if (typeof c.repos === 'number') parts.push(c.repos + ' repositories');
@@ -284,10 +291,13 @@ GREEN is evidence, not proof.
     setText('stat-repos', counts.repos);
     setText('stat-current', counts.verified_current);
     setText('stat-pending', counts.pending);
+    setText('stat-historical', historicalCount());
     setText('stat-green', risks.GREEN || 0);
     setText('stat-yellow', risks.YELLOW || 0);
     setText('stat-red', risks.RED || 0);
-    catalog.textContent = summaryText(counts, asOf) + ' · Static analysis only; GREEN is evidence, not proof of safety.';
+    catalog.textContent = summaryText(counts, asOf) +
+      (historicalCount() ? ' · ' + historicalCount() + ' historical reports' : '') +
+      ' · Static analysis only; GREEN is evidence, not proof of safety.';
   }
   function renderPipeline(doc) {
     if (!doc) return;
@@ -332,11 +342,13 @@ GREEN is evidence, not proof.
   function render() {
     const needle = input.value.trim().toLowerCase();
     filtered = items.filter(x => {
-      const hay = [x.repo, x.provider, x.host, x.status, x.risk, x.outcome, x.action].join(' ').toLowerCase();
+      const h = x.historical || {};
+      const hay = [x.repo, x.provider, x.host, x.status, x.risk, x.outcome, x.action, h.risk, h.outcome, h.action].join(' ').toLowerCase();
       if (needle && hay.indexOf(needle) === -1) return false;
       if (provider.value && x.provider !== provider.value) return false;
       if (risk.value && x.risk !== risk.value) return false;
-      if (status.value && x.status !== status.value) return false;
+      if (status.value === 'historical') { if (!x.historical) return false; }
+      else if (status.value && x.status !== status.value) return false;
       if (coverage.value === 'complete' && x.complete !== true) return false;
       if (coverage.value === 'partial' && x.complete !== false) return false;
       return true;
@@ -355,7 +367,7 @@ GREEN is evidence, not proof.
         ['repository', null],
         ['source', providerLabel(x.provider)],
         ['verdict', null],
-        ['assessment', x.action && x.outcome ? x.action + ' · ' + x.outcome : '—'],
+        ['assessment', x.action && x.outcome ? x.action + ' · ' + x.outcome : (x.historical ? 'historical' : '—')],
         ['coverage', coverageText(x)],
         ['revision', null],
       ];
@@ -372,6 +384,18 @@ GREEN is evidence, not proof.
           pill.className = 'pill ' + pillClass(x);
           pill.textContent = pillText(x);
           td.appendChild(pill);
+        } else if (label === 'assessment') {
+          if (x.action && x.outcome) {
+            td.textContent = x.action + ' · ' + x.outcome;
+          } else if (x.historical) {
+            const a = document.createElement('a');
+            a.href = '/' + x.historical.path;
+            a.textContent = 'historical ' + (x.historical.risk || '?') + ' · ' +
+              (x.historical.action || 'advisory') + ' ' + (x.historical.outcome || '');
+            td.appendChild(a);
+          } else {
+            td.textContent = '—';
+          }
         } else if (label === 'revision') {
           const code = document.createElement('code');
           code.textContent = x.head ? String(x.head).slice(0, 12) : 'unresolved';
