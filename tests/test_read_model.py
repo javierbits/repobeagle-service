@@ -496,6 +496,26 @@ class ReadModelTests(unittest.TestCase):
             '{"token":123456789}': ("{<redacted>}", ["123456789"], False),
             "/workspace/alice/project/key": ("<path>", ["/workspace/alice"], True),
             "path:/workspace/alice/key": ("path:<path>", ["/workspace/alice"], True),
+            "/home/alice/my+private.txt": (
+                "<path>",
+                ["/home/alice", "my+private.txt", "+private.txt"],
+                True,
+            ),
+            "/root/report,confidential.csv": (
+                "<path>",
+                ["/root/report", ",confidential.csv", "confidential.csv"],
+                True,
+            ),
+            "/Users/Zoë/private.txt": (
+                "<path>",
+                ["/Users/Zoë", "Zoë", "private.txt"],
+                True,
+            ),
+            "/home/alice/my file.txt": (
+                "<path>",
+                ["my file.txt", "file.txt"],
+                True,
+            ),
             r"C:\Users\alice\key": ("<path>", ["alice"], True),
             r"C:\Program Files\alice\key": ("<path>", ["Program Files"], True),
             r"C:\Program Files\alice\my file.txt": (
