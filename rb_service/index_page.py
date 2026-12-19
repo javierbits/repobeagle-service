@@ -17,7 +17,7 @@ INDEX = """<!doctype html>
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RepoBeagle">
 <meta property="og:title" content="RepoBeagle index">
-<meta property="og:description" content="Continuous security evidence for untrusted repositories and model weights.">
+<meta property="og:description" content="Look before you load: revision-pinned security evidence for repositories and model weights.">
 <meta property="og:image" content="/og.png">
 <style>
 :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
@@ -313,7 +313,7 @@ footer .links a:hover { color: #22e6d8; }
 </style></head><body>
 <header>
 <img class="logo" src="icon.png" alt="RepoBeagle: a neon circuit-board beagle" width="64" height="64">
-<div><h1>RepoBeagle</h1><p class="tag">Static safety verdicts for untrusted repositories and model weights</p></div>
+<div><h1>RepoBeagle</h1><p class="tag">Look before you load — security evidence for repositories and model weights</p></div>
 <div class="actions">
 <a class="install-btn" href="#install"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="M7.5 9.5 12 14l4.5-4.5"/><path d="M4 20h16"/></svg>Install RepoBeagle</a>
 </div>
