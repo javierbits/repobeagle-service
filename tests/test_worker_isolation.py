@@ -173,6 +173,16 @@ class ToolStateTests(unittest.TestCase):
         with self.assertRaises(ScanError):
             validate(consumer_report(3, missing=[]), REPO, A, 3, "download")
 
+    def test_validate_accepts_missing_scanned_sha_and_rejects_mismatch(self):
+        report = consumer_report(0)
+        self.assertNotIn("scanned_sha", report["meta"])
+        self.assertEqual(validate(report, REPO, A, 0, "download")["outcome"], "ALLOW")
+        report["meta"]["scanned_sha"] = None
+        self.assertEqual(validate(report, REPO, A, 0, "download")["outcome"], "ALLOW")
+        report["meta"]["scanned_sha"] = B
+        with self.assertRaisesRegex(ScanError, "pinned source or revision mismatch"):
+            validate(report, REPO, A, 0, "download")
+
     def test_classify_failure(self):
         self.assertEqual(
             classify_failure(ScanError("inconsistent consumer decision")),

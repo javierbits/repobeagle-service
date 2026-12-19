@@ -158,11 +158,12 @@ def validate(report, repo, sha, code, action=None):
     if not isinstance(report, dict) or not isinstance(report.get("meta"), dict):
         raise ScanError("missing report metadata")
     meta = report["meta"]
-    if (
-        meta.get("target") != target(repo)
-        or meta.get("commit") != sha
-        or any(meta.get(k, sha) != sha for k in ("ref", "resolved_revision", "scanned_sha"))
-    ):
+    if meta.get("target") != target(repo) or meta.get("commit") != sha:
+        raise ScanError("pinned source or revision mismatch")
+    if any(meta.get(k, sha) != sha for k in ("ref", "resolved_revision")):
+        raise ScanError("pinned source or revision mismatch")
+    scanned_sha = meta.get("scanned_sha")
+    if scanned_sha is not None and scanned_sha != sha:
         raise ScanError("pinned source or revision mismatch")
     if report.get("verdict") not in ("GREEN", "YELLOW", "RED"):
         raise ScanError("invalid risk color")
