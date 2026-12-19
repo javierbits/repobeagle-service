@@ -44,6 +44,7 @@ if [[ ! -s "$d/curated.commit" ]]; then
     chmod 600 "$d/curated.commit"
 fi
 install -m600 rb_service/*.py "$d/app/rb_service/"
+install -m600 rb_service/*.png "$d/app/rb_service/"
 install -m600 rb_service/providers/*.py "$d/app/rb_service/providers/"
 install -m600 ops/relay.py ops/scan.sh "$d/app/ops/"
 install -m600 ops/repobeagle-local.service ops/repobeagle-pilot.{service,timer} "$units/"

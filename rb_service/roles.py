@@ -11,11 +11,12 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import admission, curated, discovery, modes as mode_flags
+from . import admission, cfdeploy, curated, discovery, modes as mode_flags
 from .db import State
 from .health import components as health_components
 from .health import env_verifier as health_env_verifier
 from .health import measure
+from .pipeline import write_pipeline
 from .providers import Budget, HuggingFaceAdapter, adapter_for
 from .providers.base import RepoRef
 from .publish import Publisher
@@ -297,14 +298,44 @@ def role_staging(
     try:
         synced = publisher.sync(state)
         rendered = publisher.render(full=full)
+        pipeline = write_pipeline(state, out)
         return {
             "synced": synced,
             "rendered": rendered,
+            "pipeline": pipeline["counts"],
             "signed": False,
             "promoted": False,
         }
     finally:
         publisher.db.close()
+
+
+def role_deploy(
+    *,
+    modes: dict[str, bool],
+    out: str | Path,
+    account_id: str,
+    project: str,
+    token_file: str | Path,
+    branch: str = "main",
+    state_file: str | Path | None = None,
+    force: bool = False,
+    request=None,
+) -> dict[str, Any]:
+    if not mode_flags.role_enabled("deploy", modes):
+        return {"skipped": "deploy_disabled"}
+    token = cfdeploy.read_token_file(token_file)
+    kwargs: dict[str, Any] = {
+        "token": token,
+        "account_id": account_id,
+        "project": project,
+        "branch": branch,
+        "state_file": state_file,
+        "force": force,
+    }
+    if request is not None:
+        kwargs["request"] = request
+    return cfdeploy.deploy_pages(out, **kwargs)
 
 
 def role_health(
@@ -550,6 +581,18 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 out=kwargs.pop("out", root / "site"),
                 **kwargs,
             )
+        if role == "deploy":
+            return role_deploy(
+                modes=modes,
+                out=kwargs.pop("out", root / "site"),
+                account_id=kwargs.pop("account_id"),
+                project=kwargs.pop("project"),
+                token_file=kwargs.pop("token_file"),
+                branch=kwargs.pop("branch", "main"),
+                state_file=kwargs.pop("state_file", None) or root / "cloudflare-deploy.json",
+                force=kwargs.pop("force", False),
+                **kwargs,
+            )
         if role == "health":
             spec_doc = json.loads(spec_path.read_bytes()) if spec_path.is_file() else {}
             image = spec_doc.get("image") if isinstance(spec_doc, dict) else None
@@ -584,7 +627,9 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=["discovery", "admission", "worker", "staging", "health"])
+    parser.add_argument(
+        "role", choices=["discovery", "admission", "worker", "staging", "deploy", "health"]
+    )
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--mode-file", type=Path)
     parser.add_argument("--limit", type=int)
@@ -598,6 +643,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-queue-jobs", type=int)
     parser.add_argument("--max-provider-share", type=float)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--account-id")
+    parser.add_argument("--project")
+    parser.add_argument("--branch", default="main")
+    parser.add_argument("--token-file", type=Path)
+    parser.add_argument("--deploy-state", type=Path)
+    parser.add_argument("--force", action="store_true")
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
     if args.role == "discovery":
@@ -631,6 +682,17 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["workers"] = args.workers
     elif args.role == "staging":
         kwargs["full"] = args.full
+    elif args.role == "deploy":
+        if not args.account_id or not args.project or args.token_file is None:
+            parser.error("deploy requires --account-id, --project and --token-file")
+        kwargs.update(
+            account_id=args.account_id,
+            project=args.project,
+            branch=args.branch,
+            token_file=args.token_file,
+            state_file=args.deploy_state,
+            force=args.force,
+        )
     elif args.role == "health":
         kwargs["max_age"] = args.max_age
     result = run_role(args.role, args.root, mode_file=args.mode_file, **kwargs)

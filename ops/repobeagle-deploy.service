@@ -1,0 +1,15 @@
+[Unit]
+Description=RepoBeagle Cloudflare Pages API publish pass
+ConditionPathExists=%h/.config/repobeagle/cloudflare-pages.token
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-service/current
+ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/deploy.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles deploy --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json --account-id 332bd6a6682fd01b3da0a003681eb7fc --project repobeagle-com --branch main --token-file %h/.config/repobeagle/cloudflare-pages.token
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=true
+Nice=10
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=64

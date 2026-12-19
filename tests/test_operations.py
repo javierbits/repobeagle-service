@@ -688,7 +688,7 @@ class DeployTests(unittest.TestCase):
         for flag in modes.OUTWARD_FLAGS:
             self.assertFalse(modes_example[flag])
         self.assertTrue(modes_example["observe_only"])
-        for role in ("discovery", "admission", "scan", "staging", "health"):
+        for role in ("discovery", "admission", "scan", "staging", "deploy", "health"):
             service = (repo / "ops" / f"repobeagle-{role}.service").read_text()
             timer = (repo / "ops" / f"repobeagle-{role}.timer").read_text()
             self.assertIn("WorkingDirectory=%h/.local/share/repobeagle-service/current", service)

@@ -12,8 +12,9 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members, runs a bounded recent sweep and a resumable full-catalog sweep; emits candidates only |
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled; queue capped at 200 jobs with provider share 1.0 so full-Hub catalog work is not starved |
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 60 jobs per pass across 4 workers; requires isolated spec and manages a per-job relay |
-| Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging only (never signs or promotes) |
-| Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
+ | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging and writes the public pipeline snapshot (never signs or promotes) |
+ | Deploy | `repobeagle-deploy.service/.timer` | 5 min after completion | Runs only when `deploy_enabled`; uploads the staged site to the Cloudflare Pages project through the API, skipping unchanged manifests |
+ | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 
 Each service uses `WorkingDirectory=%h/.local/share/repobeagle-service/current`,
 a per-role `flock`, minimal `env -i`, `UMask=0077`, `NoNewPrivileges`,
@@ -25,13 +26,29 @@ production readiness, explicitly wire the approved public verifier settings
 and observer path through the clean environment and test rejection of
 missing and wrong signatures. Never supply a signing key to health checks.
 
-Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
-**Every outward action defaults off** (`observe_only: true`,
-`admission_dry_run: true`, `admission_enabled/scan_enabled/publish_enabled/
-webhook_enabled/notify_enabled: false`). Effective mode digests are logged
-without secrets. `ops/upgrade.sh` installs the example if no mode file exists
-and only enables discovery/admission/health timers; enable scan/staging timers
-explicitly after reviewing the mode file.
+ Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
+ **Every outward action defaults off** (`observe_only: true`,
+ `admission_dry_run: true`, `admission_enabled/scan_enabled/publish_enabled/
+ deploy_enabled/webhook_enabled/notify_enabled: false`). Effective mode digests
+ are logged without secrets. `ops/upgrade.sh` installs the example if no mode
+ file exists and only enables discovery/admission/health timers; enable
+ scan/staging/deploy timers explicitly after reviewing the mode file.
+
+### Cloudflare Pages deployment security
+
+`rb_service.cfdeploy` talks directly to the Cloudflare Pages API using a
+dedicated account-scoped API token with only **Account → Cloudflare Pages →
+Edit**. The token lives outside the repository at
+`~/.config/repobeagle/cloudflare-pages.token`, must be a regular file with mode
+0600 (symlinks and group/world-readable files are rejected), and is passed only
+as an `Authorization: Bearer` header. It is never placed in command arguments,
+unit files, logs or deployment state. The deploy role validates the staged
+tree (real directory, no symlinks, ≤20,000 files, ≤25 MiB each), computes the
+Cloudflare asset manifest locally, uploads only missing hashes, and stores only
+a non-secret `site_digest`/deployment URL in `$DATA/cloudflare-deploy.json`.
+The service needs outbound HTTPS to `api.cloudflare.com`; no inbound port is
+exposed. `deploy_enabled` defaults off and the timer also requires the token
+file to exist.
 
 ## Versioned upgrade and rollback
 
