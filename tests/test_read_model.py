@@ -334,6 +334,9 @@ class ReadModelTests(unittest.TestCase):
             'id="reset"',
             'id="catalog-summary"',
             "summaryText",
+            "repobeagle-live.pages.dev",
+            "pipeline-live-state",
+            "k === 'sort' && el.value === 'repo'",
             "v1/manifest.json",
             "v1/index.json",
             "v1/pipeline.json",
@@ -394,7 +397,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", html_text)
         self.assertNotIn("<img src=x", html_text)
         self.assertIn("Provider <strong>huggingface</strong>", html_text)
-        self.assertIn("huggingface.co", html_text)
+        self.assertNotIn("host <code>huggingface.co</code>", html_text)
         self.assertIn(A, html_text)
         self.assertIn("Current assessment YELLOW · download · REVIEW", html_text)
         self.assertIn("high", html_text)

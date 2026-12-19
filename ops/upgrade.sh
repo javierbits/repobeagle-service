@@ -29,10 +29,10 @@ done
 units=$HOME/.config/systemd/user
 service_units=(repobeagle-discovery.service repobeagle-admission.service \
   repobeagle-scan.service repobeagle-staging.service repobeagle-deploy.service \
-  repobeagle-health.service repobeagle-pilot.service)
+  repobeagle-live.service repobeagle-health.service repobeagle-pilot.service)
 timer_units=(repobeagle-discovery.timer repobeagle-admission.timer \
   repobeagle-scan.timer repobeagle-staging.timer repobeagle-deploy.timer \
-  repobeagle-health.timer repobeagle-pilot.timer)
+  repobeagle-live.timer repobeagle-health.timer repobeagle-pilot.timer)
 timers_stopped=0
 switched=0
 migration_done=0
@@ -492,7 +492,7 @@ start_timers() {
     if [[ -n "$timer_state_file" && -f "$timer_state_file" ]]; then
       while IFS=$'\t' read -r unit active enabled; do
         case "$unit" in
-          repobeagle-scan.timer|repobeagle-staging.timer|repobeagle-deploy.timer)
+          repobeagle-scan.timer|repobeagle-staging.timer|repobeagle-deploy.timer|repobeagle-live.timer)
             if [[ "$active" == "active" || "$enabled" == "enabled" ]]; then
               if ! systemctl --user enable --now "$unit"; then
                 echo "failed to restore service timer: $unit" >&2

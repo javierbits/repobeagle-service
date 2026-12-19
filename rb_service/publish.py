@@ -24,10 +24,10 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 6
+RENDERER_VERSION = 7
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "4"
+UI_VERSION = "5"
 
 
 def utcnow() -> str:
@@ -1572,6 +1572,20 @@ class Publisher:
             ),
         )
 
+    def _write_redirects(self) -> None:
+        """Keep old /repo/owner/name links working without duplicate pages."""
+        rows = self.db.execute(
+            "SELECT repo, alias FROM catalog WHERE alias IS NOT NULL AND alias != '' ORDER BY repo"
+        ).fetchall()
+        lines: list[str] = []
+        for row in rows:
+            alias = str(row["alias"] or "")
+            canonical = slug(row["repo"])
+            if not alias or alias == canonical:
+                continue
+            lines.append(f"/repo/{alias}.html /repo/{canonical} 301")
+        self._write("_redirects", ("\n".join(lines) + ("\n" if lines else "")).encode())
+
     def render(self, full=False, now: float | None = None, freshness: dict[str, Any] | None = None):
         """Render only dirty repositories and corresponding search shards."""
         self.last_stats = {
@@ -1741,7 +1755,14 @@ class Publisher:
             canonical = f"repo/{slug_repo}.html"
             self._write(canonical, content)
             if row["alias"]:
-                self._write("repo/" + row["alias"] + ".html", content)
+                legacy_rel = "repo/" + row["alias"] + ".html"
+                legacy_path = self.out / legacy_rel
+                if (
+                    legacy_rel != canonical
+                    and legacy_path.is_file()
+                    and not legacy_path.is_symlink()
+                ):
+                    legacy_path.unlink()
             affected_buckets.add(row["bucket"])
             affected_prefixes.add(repo_prefix(repo))
             processed.append(
@@ -1788,6 +1809,7 @@ class Publisher:
                 "legacy_manifest": "manifest.json",
             }
             self._write("v1/manifest.json", encode(v1_manifest), fsync=True)
+            self._write_redirects()
             with self.db:
                 for repo, generation in processed:
                     self.db.execute(
@@ -1853,47 +1875,55 @@ def page(
         current = assessments[0]
     repo = view.get("repository") or ""
     sha = (view.get("observed") or {}).get("sha")
+    provider = view.get("provider")
     parts = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
         "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'\">",
         f"<title>RepoBeagle · {esc(repo)}</title>{STYLE}</head><body>",
         '<a class="skip" href="#main">Skip to content</a>',
-        '<header><a href="/">RepoBeagle</a> <span class="muted">continuous security evidence</span></header>',
+        '<header class="topbar">'
+        '<a class="brand" href="/"><img src="/icon.png" alt="" width="34" height="34">'
+        "<span>RepoBeagle</span></a>"
+        '<span class="brand-tag">CONTINUOUS SECURITY EVIDENCE</span>'
+        '<a class="back" href="/">← CATALOG</a>'
+        "</header>",
         '<main id="main">',
+        '<section class="hero">',
+        f'<p class="eyebrow">REPOSITORY ASSESSMENT // {esc((provider or "unknown").upper())}</p>',
         f"<h1>{esc(repo)}</h1>",
     ]
-    provider = view.get("provider")
-    host = view.get("host")
-    if provider or host:
+    if provider:
         parts.append(
-            f'<p class="identity">Provider <strong>{esc(provider or "unknown")}</strong> · host <code>{esc(host or "unknown")}</code></p>'
+            f'<p class="identity">Provider <strong>{esc(provider or "unknown")}</strong></p>'
         )
     if sha:
         parts.append(
-            '<p class="revision"><label for="rev">Exact revision</label> '
+            '<div class="revision"><label for="rev">EXACT REVISION</label> '
             f'<input id="rev" readonly value="{esc(sha)}" aria-label="Exact revision"> '
-            '<button type="button" id="copy">Copy revision</button></p>'
+            '<button type="button" id="copy">Copy revision</button></div>'
         )
     else:
-        parts.append('<p class="revision">Exact revision: not resolved</p>')
+        parts.append('<div class="revision">Exact revision: not resolved</div>')
     observed = view.get("observed") or {}
+    status_value = str(view.get("status") or "pending")
     parts.append(
-        f"<p>Observed {esc(observed.get('at') or 'unknown')} · status "
-        f"<strong>{esc(view.get('status'))}</strong>"
-        + (f" ({esc(view.get('status_reason'))})" if view.get("status_reason") else "")
+        f'<p class="observed"><span>Observed {esc(observed.get("at") or "unknown")}</span>'
+        f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
+        + (f"<span>({esc(view.get('status_reason'))})</span>" if view.get("status_reason") else "")
         + "</p>"
     )
     parts.append(f'<p class="next"><strong>Next step:</strong> {esc(_next_step(view))}</p>')
     if view.get("status") == "pending":
         parts.append(
-            "<p>Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>"
+            '<p class="pending-note">Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>'
         )
+    parts.append("</section>")
     if current:
         coverage = current.get("coverage") or {}
         parts.append(
-            f'<section aria-labelledby="current"><h2 id="current">Current assessment</h2>'
-            f"<p>Current assessment {esc(current.get('risk'))} · {esc(current.get('action'))} · {esc(current.get('outcome'))}</p>"
+            f'<section class="card" aria-labelledby="current"><h2 id="current">Current assessment</h2>'
+            f'<p class="assessment-line">Current assessment {esc(current.get("risk"))} · {esc(current.get("action"))} · {esc(current.get("outcome"))}</p>'
             f"<p>Scanned {esc(current.get('scanned_at'))} · "
             f"{'complete' if coverage.get('report_complete') else 'partial'} coverage · "
             f"missing checks {esc(', '.join(coverage.get('missing_checks') or []) or 'none')} · "
@@ -1901,7 +1931,7 @@ def page(
         )
         evidence = current.get("evidence") or {}
         parts.append(
-            f'<p><a href="/{esc(evidence.get("path"))}">Report JSON</a> · '
+            f'<p class="links"><a href="/{esc(evidence.get("path"))}">Report JSON</a> · '
             f'<a href="/{esc(evidence.get("bundle_path"))}">Signature bundle</a> · '
             f'<a href="/{esc(evidence.get("api"))}">Read model JSON</a></p>'
             '<p class="verify"><strong>Verification:</strong> verify the bundle with the approved RepoBeagle '
@@ -1910,7 +1940,7 @@ def page(
         )
     else:
         parts.append(
-            "<section><h2>Assessment status</h2><p>No verified current assessment exists for this exact revision.</p></section>"
+            '<section class="card"><h2>Assessment status</h2><p>No verified current assessment exists for this exact revision.</p></section>'
         )
     # Findings from the public allowlist projection.
     findings = (public_report or {}).get("findings") or []
@@ -2059,19 +2089,55 @@ def page(
 
 
 STYLE = """<style>
-body{max-width:70rem;margin:auto;padding:1.5rem 5%;font:16px/1.6 system-ui;color:var(--fg,#172c3c);background:var(--surface,#f7faf9);overflow-wrap:anywhere}
-a{color:var(--accent,#075e61)}h1{font-size:clamp(1.45rem,4vw,2.1rem);letter-spacing:-.03em}
-header{display:flex;flex-wrap:wrap;gap:.25rem .75rem;align-items:baseline;margin-bottom:1rem}header a,header strong{white-space:nowrap}
-.skip{position:absolute;left:-999px}.skip:focus{left:1rem;top:1rem;background:#fff;padding:.5rem}
-input,select,button{padding:.6rem;font:inherit;border:1px solid #94abae;border-radius:.35rem;max-width:100%}
-button{color:#fff;background:#095653;cursor:pointer}button:disabled{background:#668184;cursor:default}
-ul{list-style:none;padding:0}li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:.45rem;background:white;padding:.9em;border-bottom:1px solid #dfe9e7}
-li a{font-weight:600}small,.muted{color:#46605f}strong{color:#075e61}
-code,input#rev{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
-section{margin:1.5rem 0}.finding{border-left:4px solid #94abae;padding:.5rem 1rem;margin:.75rem 0;background:#fff}
-dl{display:grid;grid-template-columns:minmax(8rem,14rem) 1fr;gap:.25rem 1rem}dt{font-weight:600}dd{margin:0}
+:root{color-scheme:dark;--bg:#05070a;--panel:#0a1118;--panel2:#0d1821;--fg:#e8f7f7;--muted:#8ea3b1;--cyan:#22e6d8;--magenta:#ff4fd8;--red:#ff5d6c;--amber:#f7c95c;--green:#3ef2a4;--border:rgba(34,230,216,.22);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}html{background:var(--bg)}
+body{max-width:76rem;margin:auto;padding:1.25rem 5% 3rem;font:16px/1.6 system-ui,sans-serif;color:var(--fg);background:radial-gradient(60rem 30rem at 85% -10%,rgba(255,79,216,.10),transparent 60%),radial-gradient(55rem 28rem at 10% 0,rgba(34,230,216,.10),transparent 60%),var(--bg);overflow-wrap:anywhere}
+a{color:var(--cyan);text-decoration:none}a:hover{text-decoration:underline}
+header a,header strong{white-space:nowrap}
+.topbar{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem .9rem;padding-bottom:.85rem;border-bottom:1px solid var(--border)}
+.brand{display:inline-flex;align-items:center;gap:.55rem;color:var(--fg);font-weight:750;font-size:1.05rem;letter-spacing:-.01em}
+.brand img{width:34px;height:34px;border-radius:8px;background:#000;border:1px solid rgba(34,230,216,.35)}
+.brand-tag{color:var(--cyan);font:600 .68rem/1.2 var(--mono);letter-spacing:.14em;text-transform:uppercase}
+.back{margin-left:auto;font:600 .72rem/1.2 var(--mono);letter-spacing:.08em;color:var(--muted)}
+.back:hover{color:var(--cyan);text-decoration:none}
+.skip{position:absolute;left:-999px}.skip:focus{left:1rem;top:1rem;background:var(--panel);color:var(--fg);padding:.5rem;border:1px solid var(--cyan);z-index:5}
+main{margin-top:1.25rem}
+.hero{position:relative;padding:1rem 0 1.2rem;margin-bottom:1rem;border-bottom:1px solid var(--border)}
+.eyebrow{margin:0 0 .35rem;color:var(--magenta);font:600 .7rem/1.3 var(--mono);letter-spacing:.14em;text-transform:uppercase}
+h1{margin:0;font-size:clamp(1.5rem,4.5vw,2.5rem);line-height:1.05;letter-spacing:-.03em;overflow-wrap:anywhere}
+.identity{margin:.55rem 0 0;color:var(--muted);font: .78rem/1.4 var(--mono);letter-spacing:.04em}
+.identity strong{color:var(--cyan);font-weight:700}
+.revision{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;margin:.9rem 0 .55rem;padding:.65rem .75rem;background:rgba(7,13,20,.85);border:1px solid var(--border);border-radius:10px}
+.revision label{color:var(--cyan);font:600 .67rem/1.2 var(--mono);letter-spacing:.12em;text-transform:uppercase;flex:none}
+input#rev{flex:1 1 18rem;min-width:12rem;background:#03070b;border:1px solid rgba(34,230,216,.25);border-radius:6px;color:var(--fg);font: .82rem/1.4 var(--mono);padding:.5rem .6rem}
+button{font:600 .75rem/1.2 var(--mono);letter-spacing:.05em;padding:.55rem .75rem;color:#031116;background:var(--cyan);border:1px solid var(--cyan);border-radius:7px;cursor:pointer}
+button:hover{filter:brightness(1.08)}button:disabled{opacity:.45;cursor:default}
+.observed{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;margin:.35rem 0;color:var(--muted);font: .76rem/1.4 var(--mono)}
+.status-pill{display:inline-flex;align-items:center;padding:.12rem .5rem;border:1px solid currentColor;border-radius:999px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;font-size:.68rem;color:var(--muted)}
+.status-pill.verified_current{color:var(--green)}.status-pill.pending,.status-pill.stale{color:var(--amber)}.status-pill.unavailable,.status-pill.withdrawn{color:var(--red)}
+.next{margin:.8rem 0 .3rem;padding:.7rem .85rem;border-left:3px solid var(--magenta);background:rgba(255,79,216,.07);color:var(--fg);font-size:.92rem}
+.next strong{color:var(--magenta);font:700 .7rem/1.2 var(--mono);letter-spacing:.1em;text-transform:uppercase;margin-right:.35rem}
+.pending-note{color:var(--muted);font-size:.86rem;margin:.4rem 0 0}
+main>section:not(.hero){margin:1rem 0;padding:1rem 1.15rem;background:rgba(10,17,24,.78);border:1px solid var(--border);border-radius:12px;box-shadow:0 14px 35px rgba(0,0,0,.18)}
+h2{margin:0 0 .7rem;color:var(--cyan);font:700 .82rem/1.3 var(--mono);letter-spacing:.12em;text-transform:uppercase}
+h3{margin:0 0 .35rem;font-size:1rem;color:var(--fg)}
+p{margin:.5rem 0}
+.assessment-line{font-weight:700;color:var(--fg)}
+.links{display:flex;flex-wrap:wrap;gap:.4rem;align-items:center;color:var(--muted)}
+.links a{padding:.28rem .55rem;border:1px solid rgba(34,230,216,.3);border-radius:6px;background:rgba(34,230,216,.06);font: .72rem/1.2 var(--mono);letter-spacing:.03em}
+.verify{border-top:1px solid rgba(34,230,216,.14);padding-top:.7rem;color:var(--muted);font-size:.86rem}
+.verify strong{color:var(--cyan);font:700 .7rem/1.2 var(--mono);letter-spacing:.08em;text-transform:uppercase}
+.finding{margin:.75rem 0;padding:.75rem .9rem;background:rgba(13,24,33,.88);border:1px solid rgba(34,230,216,.16);border-left:3px solid var(--amber);border-radius:8px}
+.finding p{margin:.35rem 0;font-size:.88rem;color:var(--muted)}
+.finding strong{color:var(--fg)}
+.finding code{color:var(--magenta);background:rgba(255,79,216,.07);border-radius:4px;padding:.08rem .3rem;font-family:var(--mono);font-size:.85em}
+code,input#rev{font-family:var(--mono);overflow-wrap:anywhere}
+small,.muted{color:var(--muted)}strong{color:var(--fg)}
+ul{list-style:none;padding:0;margin:.4rem 0}li{padding:.45rem .6rem;margin:.35rem 0;background:rgba(13,24,33,.7);border:1px solid rgba(34,230,216,.12);border-radius:7px;font-size:.88rem;color:var(--muted)}
+li a{color:var(--cyan);font-weight:600}
+dl{display:grid;grid-template-columns:minmax(8rem,14rem) 1fr;gap:.35rem 1rem;margin:.5rem 0}dt{color:var(--cyan);font:600 .7rem/1.4 var(--mono);letter-spacing:.05em;text-transform:uppercase}dd{margin:0;color:var(--fg);font-size:.9rem}
 .filters{display:flex;flex-wrap:wrap;gap:.5rem;margin:1rem 0}
-@media(max-width:520px){dl{grid-template-columns:1fr}}
+@media(max-width:620px){body{padding:1rem .9rem 2rem}.brand-tag{display:none}.revision{align-items:stretch}.revision label{width:100%}input#rev{flex:1 1 100%}button{width:100%}dl{grid-template-columns:1fr}main>section:not(.hero){padding:.85rem .8rem}}
 </style>"""
 
 

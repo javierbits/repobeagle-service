@@ -16,6 +16,7 @@ from .db import State
 from .health import components as health_components
 from .health import env_verifier as health_env_verifier
 from .health import measure
+from .live import LIVE_PROJECT, push_live
 from .pipeline import write_pipeline
 from .providers import Budget, HuggingFaceAdapter, adapter_for
 from .providers.base import RepoRef
@@ -338,6 +339,36 @@ def role_deploy(
     return cfdeploy.deploy_pages(out, **kwargs)
 
 
+def role_live(
+    state,
+    *,
+    modes: dict[str, bool],
+    out: str | Path,
+    token_file: str | Path,
+    account_id: str,
+    project: str = LIVE_PROJECT,
+    state_file: str | Path | None = None,
+    force: bool = False,
+    request=None,
+    now: float | None = None,
+    log=None,
+) -> dict[str, Any]:
+    if not mode_flags.role_enabled("live", modes):
+        return {"skipped": "live_disabled"}
+    return push_live(
+        state,
+        out=out,
+        token_file=token_file,
+        account_id=account_id,
+        project=project,
+        state_file=state_file,
+        force=force,
+        request=request,
+        now=now,
+        log=log,
+    )
+
+
 def role_health(
     state: State,
     *,
@@ -590,6 +621,18 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
                 token_file=kwargs.pop("token_file"),
                 branch=kwargs.pop("branch", "main"),
                 state_file=kwargs.pop("state_file", None) or root / "cloudflare-deploy.json",
+                force=kwargs.pop("force", False),
+                **kwargs,
+            )
+        if role == "live":
+            return role_live(
+                state,
+                modes=modes,
+                out=kwargs.pop("out", root / "live-site"),
+                token_file=kwargs.pop("token_file"),
+                account_id=kwargs.pop("account_id"),
+                project=kwargs.pop("project", LIVE_PROJECT),
+                state_file=kwargs.pop("state_file", None) or root / "live-state.json",
                 force=kwargs.pop("force", False),
                 **kwargs,
             )
