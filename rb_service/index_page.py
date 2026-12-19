@@ -38,8 +38,8 @@ h1 { margin: 0; font-size: 1.55rem; letter-spacing: -.02em; }
 h2 { font-size: 1.15rem; margin: 1.5rem 0 .5rem; }
 h3 { font-size: .92rem; margin: 0 0 .4rem; color: var(--muted); }
 .tag { margin: .15rem 0 0; color: var(--muted); font-size: .92rem; }
-.tag-detail { margin: .2rem 0 0; color: var(--muted); font-size: .86rem; max-width: 52rem; }
 .tag-quote { margin: .35rem 0 0; color: var(--accent); font-size: .9rem; font-weight: 650; }
+.intro { margin: 1.25rem 0 0; color: var(--muted); font-size: .95rem; max-width: 60rem; }
 header .actions { margin-left: auto; display: flex; align-items: center; }
 .install-btn { display: inline-flex; align-items: center; gap: .45rem; padding: .55rem 1rem;
   border-radius: 999px; font-weight: 650; font-size: .92rem; color: #061018; text-decoration: none;
@@ -315,7 +315,7 @@ footer .links a:hover { color: #22e6d8; }
 </style></head><body>
 <header>
 <img class="logo" src="icon.png" alt="RepoBeagle: a neon circuit-board beagle" width="64" height="64">
-<div><h1>RepoBeagle</h1><p class="tag">Bad code has a scent.</p><p class="tag-detail">RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.</p><p class="tag-quote">Don't clone what you haven't sniffed.</p></div>
+<div><h1>RepoBeagle</h1><p class="tag">Bad code has a scent.</p><p class="tag-quote">Don't clone what you haven't sniffed.</p></div>
 <div class="actions">
 <a class="install-btn" href="#install"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="M7.5 9.5 12 14l4.5-4.5"/><path d="M4 20h16"/></svg>Install RepoBeagle</a>
 </div>
@@ -337,6 +337,7 @@ footer .links a:hover { color: #22e6d8; }
 </div>
 </section>
 <main>
+<p class="intro">RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.</p>
 <section class="stats" aria-label="Catalog statistics">
 <div class="stat"><span class="n" id="stat-repos">—</span><span class="l">repositories</span></div>
 <div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
