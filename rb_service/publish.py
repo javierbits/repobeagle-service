@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 15
+RENDERER_VERSION = 16
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "8"
@@ -1922,9 +1922,19 @@ def page(
         parts.append('<div class="revision">Exact revision: not resolved</div>')
     observed = view.get("observed") or {}
     status_value = str(view.get("status") or "pending")
+    risk_value = str(current.get("risk") or "").upper() if current else ""
+    status_bits = []
+    if risk_value in ("GREEN", "YELLOW", "RED"):
+        status_bits.append(f'<span class="risk-pill {esc(risk_value)}">{esc(risk_value)}</span>')
+    if status_value == "pending" and not risk_value:
+        status_bits.append('<span class="status-pill pending">PENDING</span>')
+    elif status_value:
+        status_bits.append(
+            f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
+        )
     parts.append(
         f'<p class="observed"><span>Observed {esc(observed.get("at") or "unknown")}</span>'
-        f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
+        + "".join(status_bits)
         + (f"<span>({esc(view.get('status_reason'))})</span>" if view.get("status_reason") else "")
         + "</p>"
     )
@@ -1936,9 +1946,10 @@ def page(
     parts.append("</section>")
     if current:
         coverage = current.get("coverage") or {}
+        risk_class = str(current.get("risk") or "").upper()
         parts.append(
             f'<section class="card" aria-labelledby="current"><h2 id="current">Current assessment</h2>'
-            f'<p class="assessment-line">Current assessment {esc(current.get("risk"))} · {esc(current.get("action"))} · {esc(current.get("outcome"))}</p>'
+            f'<p class="assessment-line">Current assessment <span class="risk-pill {esc(risk_class)}">{esc(current.get("risk"))}</span> · {esc(current.get("action"))} · {esc(current.get("outcome"))}</p>'
             f"<p>Scanned {esc(current.get('scanned_at'))} · "
             f"{'complete' if coverage.get('report_complete') else 'partial'} coverage · "
             f"missing checks {esc(', '.join(coverage.get('missing_checks') or []) or 'none')} · "
@@ -2104,7 +2115,7 @@ def page(
 
 
 STYLE = """<style>
-:root{color-scheme:dark;--bg:#05070a;--panel:#0a1118;--panel2:#0d1821;--fg:#e8f7f7;--muted:#8ea3b1;--cyan:#22e6d8;--magenta:#ff4fd8;--red:#ff5d6c;--amber:#f7c95c;--green:#3ef2a4;--border:rgba(34,230,216,.22);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+:root{color-scheme:dark;--bg:#05070a;--panel:#0a1118;--panel2:#0d1821;--fg:#e8f7f7;--muted:#8ea3b1;--cyan:#22e6d8;--magenta:#ff4fd8;--red:#ff3b4f;--amber:#f7c95c;--green:#3ef2a4;--border:rgba(34,230,216,.22);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 *{box-sizing:border-box}html{background:var(--bg)}
 body{max-width:76rem;margin:auto;padding:1.25rem 5% 3rem;font:16px/1.6 system-ui,sans-serif;color:var(--fg);background-color:var(--bg);background-image:linear-gradient(rgba(34,230,216,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(34,230,216,.045) 1px,transparent 1px),radial-gradient(60rem 30rem at 85% -10%,rgba(255,79,216,.10),transparent 60%),radial-gradient(55rem 28rem at 10% 0,rgba(34,230,216,.10),transparent 60%);background-size:32px 32px,32px 32px,auto,auto;background-attachment:fixed;overflow-wrap:anywhere}
 a{color:var(--cyan);text-decoration:none}a:hover{text-decoration:underline}
@@ -2128,8 +2139,16 @@ input#rev{flex:1 1 18rem;min-width:12rem;background:#03070b;border:1px solid rgb
 button{font:600 .75rem/1.2 var(--mono);letter-spacing:.05em;padding:.55rem .75rem;color:#031116;background:var(--cyan);border:1px solid var(--cyan);border-radius:7px;cursor:pointer}
 button:hover{filter:brightness(1.08)}button:disabled{opacity:.45;cursor:default}
 .observed{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem;margin:.35rem 0;color:var(--muted);font: .76rem/1.4 var(--mono)}
-.status-pill{display:inline-flex;align-items:center;padding:.12rem .5rem;border:1px solid currentColor;border-radius:999px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;font-size:.68rem;color:var(--muted)}
-.status-pill.verified_current{color:var(--green)}.status-pill.pending,.status-pill.stale{color:var(--amber)}.status-pill.unavailable,.status-pill.withdrawn{color:var(--red)}
+.status-pill,.risk-pill{display:inline-flex;align-items:center;padding:.12rem .5rem;border:1px solid currentColor;border-radius:999px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;font-size:.68rem;color:var(--muted)}
+.risk-pill{padding:.2rem .62rem;font-size:.76rem;letter-spacing:.08em;font-weight:800}
+.risk-pill.GREEN{color:var(--green);background:rgba(62,242,164,.12)}
+.risk-pill.YELLOW{color:var(--amber);background:rgba(247,201,92,.12)}
+.risk-pill.RED{color:var(--red);background:rgba(255,59,79,.14)}
+.status-pill.verified_current{color:var(--muted);border-color:rgba(142,163,177,.5)}
+.status-pill.stale{color:var(--amber)}
+.status-pill.pending{color:var(--muted);border-color:rgba(142,163,177,.55);animation:blink 1.4s steps(2,start) infinite}
+.status-pill.unavailable,.status-pill.withdrawn{color:var(--red)}
+@keyframes blink{50%{opacity:.35}}
 .next{margin:.8rem 0 .3rem;padding:.7rem .85rem;border-left:3px solid var(--magenta);background:rgba(255,79,216,.07);color:var(--fg);font-size:.92rem}
 .next strong{color:var(--magenta);font:700 .7rem/1.2 var(--mono);letter-spacing:.1em;text-transform:uppercase;margin-right:.35rem}
 .pending-note{color:var(--muted);font-size:.86rem;margin:.4rem 0 0}
