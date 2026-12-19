@@ -318,7 +318,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertEqual(manifest["schema_version"], 1)
         self.assertIn("latest", manifest["routes"])
         self.assertIn("history", manifest["routes"])
-        self.assertIn("assessment", manifest["routes"])
+        self.assertNotIn("assessment", manifest["routes"])
         self.assertEqual(manifest["search"], "v1/search/index.json")
         self.assertIn("freshness", manifest)
         self.assertIn("counts", manifest)
@@ -452,20 +452,9 @@ class ReadModelTests(unittest.TestCase):
             "links",
         ):
             self.assertIn(key, view)
-        assessment = (
-            json.loads(
-                (
-                    self.out
-                    / "v1/assessments"
-                    / f"{hashlib.sha256(json.dumps(doc).encode()).hexdigest()}.json"
-                ).read_bytes()
-            )
-            if False
-            else None
-        )
-        # Assessment API file referenced by the view exists.
-        api_path = view["assessments"][0]["evidence"]["api"]
-        self.assertTrue((self.out / api_path).is_file())
+        # Assessment metadata is inline in latest.json; duplicate files are not published.
+        self.assertNotIn("api", view["assessments"][0]["evidence"])
+        self.assertFalse((self.out / "v1/assessments").exists())
 
     def test_cli_finding_fields_render_from_public_projection(self):
         finding = {
