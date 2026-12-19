@@ -1054,6 +1054,25 @@ class ReadModelTests(unittest.TestCase):
         self.assertEqual(check["public_issues"], [])
         self.assertTrue(check["ok"])
 
+    def test_redacted_public_derivative_can_be_stored_by_approval(self):
+        from rb_service import disclosure
+
+        doc = raw_doc(findings=[{"snippet": "password=Canary42"}])
+        raw = json.dumps(doc).encode()
+        report_digest = hashlib.sha256(raw).hexdigest()
+        path = f"evidence/huggingface.co/owner/model/{A}/{report_digest}.json"
+        self.pub.observe(REPO, A)
+        self.pub._add(REPO, A, raw, b"sig", path, redacted_ok=True)
+        row = self.pub.db.execute(
+            "SELECT * FROM evidence WHERE report=?", (report_digest,)
+        ).fetchone()
+        stored = (self.out / row["path"]).read_bytes()
+        self.assertNotIn(b"Canary42", stored)
+        self.assertIn(b"<redacted>", stored)
+        self.assertEqual(disclosure.sensitive_field_scan(stored), [])
+        public, _ = self.pub._public_report(row)
+        self.assertNotIn("Canary42", json.dumps(public))
+
     def test_evidence_update_invalidates_sealed_history_chunks(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)
