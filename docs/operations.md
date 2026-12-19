@@ -228,7 +228,7 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
   exclusive writer lock with writers stopped. Never replace running data
   during a rehearsal.
 - `python3 -m ops.gc --site SITE --publisher-db DB` is dry-run by default. It
-  marks current evidence/bundles, history chunks, search shards, assessments,
+  marks current evidence/bundles, history chunks, search shards,
   retained manifests/releases and explicit holds; only unreferenced
   `evidence/`/`results/` objects older than the grace period are candidates.
   `--apply` requires `--backup-verified`. Object loss or hash mismatch freezes

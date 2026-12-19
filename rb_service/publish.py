@@ -24,10 +24,10 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 22
+RENDERER_VERSION = 23
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "8"
+UI_VERSION = "9"
 
 
 def utcnow() -> str:
@@ -397,88 +397,6 @@ class Publisher:
         self._store(rel, data)
 
     # -- evidence ---------------------------------------------------------
-    def _assessment_document(
-        self,
-        *,
-        repo,
-        sha,
-        report_digest,
-        bundle_digest,
-        path,
-        scanned,
-        risk,
-        action,
-        outcome,
-        complete,
-        missing,
-        expiry=None,
-    ):
-        ref = RepoRef.from_key(repo)
-        missing_list = missing if isinstance(missing, list) else json.loads(missing or "[]")
-        tools = [m.removeprefix("tool: ") for m in missing_list if m.startswith("tool: ")]
-        checks = [m for m in missing_list if not m.startswith("tool: ")]
-        doc = {
-            "schema": "assessment",
-            "schema_version": 1,
-            "provider": ref.provider,
-            "host": ref.host,
-            "repository": repo,
-            "sha": sha,
-            "scanned_at": scanned,
-            "risk": risk,
-            "action": action,
-            "outcome": outcome,
-            "coverage": {
-                "report_complete": bool(complete),
-                "missing_tools": tools,
-                "missing_checks": checks,
-                "public_allow_eligible": bool(complete) and not missing_list,
-            },
-            "expiry": expiry,
-            "evidence": {
-                "report_digest": report_digest,
-                "bundle_digest": bundle_digest,
-                "path": path,
-                "bundle_path": path[:-5] + ".sigstore.json" if path.endswith(".json") else None,
-            },
-            "limitations": disclosure.LIMITATIONS,
-        }
-        return doc
-
-    def _write_assessment(
-        self,
-        *,
-        repo,
-        sha,
-        report_digest,
-        bundle_digest,
-        path,
-        scanned,
-        risk,
-        action,
-        outcome,
-        complete,
-        missing,
-        expiry=None,
-    ):
-        if not report_digest:
-            return
-        doc = self._assessment_document(
-            repo=repo,
-            sha=sha,
-            report_digest=report_digest,
-            bundle_digest=bundle_digest,
-            path=path,
-            scanned=scanned,
-            risk=risk,
-            action=action,
-            outcome=outcome,
-            complete=complete,
-            missing=missing,
-            expiry=expiry,
-        )
-        self._write(f"v1/assessments/{report_digest}.json", encode(doc))
-
     def _add(
         self,
         repo,
@@ -555,20 +473,6 @@ class Publisher:
             if existing_evidence is not None:
                 self.db.execute("DELETE FROM chunks WHERE repo=?", (repo,))
             self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
-            self._write_assessment(
-                repo=repo,
-                sha=sha,
-                report_digest=rh,
-                bundle_digest=bh,
-                path=path,
-                scanned=meta["scanned_at"],
-                risk=doc["verdict"],
-                action=decision.get("action"),
-                outcome=decision.get("outcome"),
-                complete=complete,
-                missing=missing,
-                expiry=expiry,
-            )
         return rh
 
     def restore(self, vault, manifest):
@@ -1083,7 +987,6 @@ class Publisher:
                         "bundle_digest": selected["bundle"],
                         "path": selected["path"],
                         "bundle_path": selected["path"][:-5] + ".sigstore.json",
-                        "api": f"v1/assessments/{selected['report']}.json",
                     },
                 }
             )
@@ -1107,6 +1010,7 @@ class Publisher:
             ),
             "observed": {"sha": head, "at": observed_at},
             "freshness": freshness,
+            "expiry": expiry,
             "status": status,
             "status_reason": reason,
             "assessments": assessments,
@@ -1607,6 +1511,11 @@ class Publisher:
             "repos_rendered": 0,
             "rows_examined": 0,
         }
+        assessment_dir = self.out / "v1" / "assessments"
+        if assessment_dir.is_symlink():
+            raise ValueError("assessment directory must not be a symlink")
+        if assessment_dir.is_dir():
+            shutil.rmtree(assessment_dir)
         renderer_row = self.db.execute(
             "SELECT value FROM settings WHERE key='renderer_version'"
         ).fetchone()
@@ -1746,21 +1655,6 @@ class Publisher:
                 stale = self.out / history_path
                 if stale.is_file() and not stale.is_symlink():
                     stale.unlink()
-            if selected and selected["report"]:
-                self._write_assessment(
-                    repo=repo,
-                    sha=selected["sha"],
-                    report_digest=selected["report"],
-                    bundle_digest=selected["bundle"],
-                    path=selected["path"],
-                    scanned=selected["scanned"],
-                    risk=selected["risk"],
-                    action=selected["action"],
-                    outcome=selected["outcome"],
-                    complete=bool(selected["complete"]),
-                    missing=json.loads(selected["missing"] or "[]"),
-                    expiry=selected["expiry"] if "expiry" in selected else None,
-                )
             records = self.db.execute(
                 "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 ORDER BY id DESC LIMIT 50",
                 (repo,),
@@ -1818,7 +1712,6 @@ class Publisher:
                 "routes": {
                     "latest": "v1/repos/{host}/{owner}/{name}/latest.json",
                     "history": "v1/repos/{host}/{owner}/{name}/history/index.json",
-                    "assessment": "v1/assessments/{digest}.json",
                     "search": "v1/search/index.json",
                     "index": "v1/index.json",
                     "pipeline": "v1/pipeline.json",
@@ -1955,8 +1848,7 @@ def page(
         evidence = current.get("evidence") or {}
         parts.append(
             f'<p class="links"><a href="/{esc(evidence.get("path"))}">Report JSON</a> · '
-            f'<a href="/{esc(evidence.get("bundle_path"))}">Signature bundle</a> · '
-            f'<a href="/{esc(evidence.get("api"))}">Read model JSON</a></p>'
+            f'<a href="/{esc(evidence.get("bundle_path"))}">Signature bundle</a></p>'
             '<p class="verify"><strong>Verification:</strong> verify the bundle with the approved RepoBeagle '
             "trust policy before relying on these bytes. A valid signature proves provenance and integrity "
             "under that policy, not that the model is benign.</p></section>"

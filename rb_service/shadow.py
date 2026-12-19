@@ -538,6 +538,34 @@ def load_reports_checked(
         )
     assessments: dict[str, Any] = {}
     assessments_by_digest: dict[str, Any] = {}
+    view_expiry: dict[tuple[str, str], Any] = {}
+    for view_path in sorted((site / "v1" / "repos").glob("**/latest.json")):
+        try:
+            view = json.loads(view_path.read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(view, dict):
+            continue
+        if view.get("status") in ("verified_current", "stale"):
+            repo = view.get("repository")
+            observed = view.get("observed") if isinstance(view.get("observed"), dict) else {}
+            sha = observed.get("sha")
+            if isinstance(repo, str) and isinstance(sha, str) and view.get("expiry") is not None:
+                view_expiry[(repo, sha)] = view.get("expiry")
+        for assessment in view.get("assessments") or []:
+            if not isinstance(assessment, dict):
+                continue
+            evidence = (
+                assessment.get("evidence") if isinstance(assessment.get("evidence"), dict) else {}
+            )
+            path = evidence.get("path")
+            digest_value = evidence.get("report_digest")
+            expiry = assessment.get("expiry")
+            if isinstance(path, str):
+                assessments[path] = expiry
+            if isinstance(digest_value, str):
+                assessments_by_digest[digest_value] = expiry
+    # Older rehearsal snapshots may still contain immutable assessment files.
     assessment_dir = site / "v1" / "assessments"
     if assessment_dir.is_dir():
         for apath in sorted(assessment_dir.glob("*.json")):
@@ -566,6 +594,8 @@ def load_reports_checked(
                 raw_digest = report.get("raw_digest")
                 if isinstance(raw_digest, str) and raw_digest in assessments_by_digest:
                     report["expiry"] = assessments_by_digest[raw_digest]
+                elif (report.get("repository"), report.get("sha")) in view_expiry:
+                    report["expiry"] = view_expiry[(report["repository"], report["sha"])]
     return reports, errors
 
 

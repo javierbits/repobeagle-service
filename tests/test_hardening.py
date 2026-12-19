@@ -928,11 +928,10 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         doc["meta"]["required_checks"] = ["osv"]
         raw = self.add(REPO, A, doc)
         self.pub.render()
-        assessment = json.loads(
-            (
-                self.out / "v1" / "assessments" / (hashlib.sha256(raw).hexdigest() + ".json")
-            ).read_bytes()
+        view = json.loads(
+            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").read_bytes()
         )
+        assessment = view["assessments"][0]
         self.assertFalse(assessment["coverage"]["public_allow_eligible"])
         self.assertIn("osv", assessment["coverage"]["missing_checks"])
         evidence = self.pub.db.execute(

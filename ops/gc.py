@@ -14,13 +14,10 @@ def _referenced(site: Path, pub_db: Path | None, holds: list[str]) -> set[str]:
     if pub_db and pub_db.is_file():
         conn = sqlite3.connect(pub_db.resolve().as_uri() + "?mode=ro", uri=True)
         try:
-            for row in conn.execute("SELECT path, report FROM evidence"):
-                path, report_digest = row
+            for (path,) in conn.execute("SELECT path FROM evidence"):
                 refs.add(path)
                 if path.endswith(".json"):
                     refs.add(path[:-5] + ".sigstore.json")
-                if report_digest:
-                    refs.add(f"v1/assessments/{report_digest}.json")
             for row in conn.execute("SELECT path FROM chunks"):
                 refs.add(row[0])
             try:
