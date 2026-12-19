@@ -353,7 +353,7 @@ class Migration(unittest.TestCase):
             self.pub.render()
             page = self.out / "repo/huggingface.co/owner/model.html"
             self.assertIn(
-                'Current assessment <span class="risk-pill GREEN">GREEN</span> · load · INSUFFICIENT',
+                'Current assessment <span class="risk-pill GREEN">GREEN</span> <span class="status-pill verified_current">verified_current</span> · load · INSUFFICIENT',
                 page.read_text(),
             )
             with self.assertRaisesRegex(ValueError, "already published"):

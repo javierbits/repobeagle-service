@@ -402,7 +402,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertNotIn("host <code>huggingface.co</code>", html_text)
         self.assertIn(A, html_text)
         self.assertIn(
-            'Current assessment <span class="risk-pill YELLOW">YELLOW</span> · download · REVIEW',
+            'Current assessment <span class="risk-pill YELLOW">YELLOW</span> <span class="status-pill verified_current">verified_current</span> · download · REVIEW',
             html_text,
         )
         self.assertIn("high", html_text)
