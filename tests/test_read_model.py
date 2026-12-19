@@ -1013,6 +1013,47 @@ class ReadModelTests(unittest.TestCase):
                 ]
                 self.assertEqual([entry["repo"] for entry in entries], [REPO])
 
+    def test_projection_handles_other_action_decisions_and_tokenizer_ids(self):
+        from rb_service import disclosure
+
+        doc = raw_doc(verdict="YELLOW", outcome="REVIEW", action="download")
+        doc["decision"]["decisive_evidence_ids"] = ["external-endpoint@tokenizer.json:1#2"]
+        doc["decisions"] = {
+            "download": doc["decision"],
+            "execute": {
+                "schema": "decision",
+                "schema_version": 1,
+                "action": "execute",
+                "outcome": "INSUFFICIENT",
+                "risk": "YELLOW",
+                "missing_checks": ["digest"],
+            },
+        }
+        doc["meta"]["safety"] = {
+            "identity": {"target": target(REPO), "commit": A},
+            "request": {"action": "download"},
+            "decisions": {
+                "download": {
+                    "action": "download",
+                    "outcome": "REVIEW",
+                    "risk": "YELLOW",
+                    "subject_digest": "git-sha1:" + A,
+                    "missing_checks": [],
+                },
+                "execute": {
+                    "action": "execute",
+                    "outcome": "INSUFFICIENT",
+                    "risk": "YELLOW",
+                    "subject_digest": "git-sha1:" + A,
+                    "missing_checks": ["digest"],
+                },
+            },
+        }
+        check = disclosure.disclosure_check(json.dumps(doc).encode())
+        self.assertEqual(check["issues"], [])
+        self.assertEqual(check["public_issues"], [])
+        self.assertTrue(check["ok"])
+
     def test_evidence_update_invalidates_sealed_history_chunks(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)
