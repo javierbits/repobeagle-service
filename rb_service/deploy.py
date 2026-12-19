@@ -156,9 +156,10 @@ def stage_release(
     return manifest
 
 
-def verify_release(release_dir: str | Path) -> dict[str, Any]:
+def verify_release(release_dir: str | Path, *, allow_proc_fd: bool = False) -> dict[str, Any]:
     release_dir = Path(release_dir)
-    if release_dir.is_symlink():
+    proc_fd = allow_proc_fd and bool(re.fullmatch(r"/proc/self/fd/[0-9]+", str(release_dir)))
+    if release_dir.is_symlink() and not proc_fd:
         raise ValueError("release directory must not be a symlink")
     manifest_path = release_dir / RELEASE_MANIFEST
     if not manifest_path.is_file():
@@ -222,8 +223,45 @@ def _release_path(releases_root: Path, release_id: str) -> Path:
     return releases_root / release_id
 
 
+def _digest_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _open_release_dir(releases_root: Path, release_id: str, expected_fd: int | None) -> int:
+    root_fd = os.open(releases_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        target_fd = os.open(
+            release_id,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=root_fd,
+        )
+    finally:
+        os.close(root_fd)
+    if expected_fd is not None and not os.path.samestat(os.fstat(target_fd), os.fstat(expected_fd)):
+        os.close(target_fd)
+        raise ValueError("release directory changed during validation")
+    return target_fd
+
+
+def _restore_current(current: Path, previous: str | None) -> None:
+    temp_link = current.parent / f".current-restore-{os.getpid()}"
+    if temp_link.exists() or temp_link.is_symlink():
+        temp_link.unlink()
+    if previous is None:
+        if current.exists() or current.is_symlink():
+            current.unlink()
+        return
+    os.symlink(previous, temp_link)
+    os.replace(temp_link, current)
+
+
 def switch_release(
-    data_dir: str | Path, release_id: str, *, allow_legacy: bool = False
+    data_dir: str | Path,
+    release_id: str,
+    *,
+    allow_legacy: bool = False,
+    expected_manifest_digest: str | None = None,
+    expected_fd: int | None = None,
 ) -> dict[str, Any]:
     data_dir = Path(data_dir).resolve()
     releases_root = data_dir / "releases"
@@ -232,26 +270,97 @@ def switch_release(
     target = _release_path(releases_root, release_id)
     if target.is_symlink():
         raise ValueError("release directory must not be a symlink")
-    manifest = verify_release(target)
-    if target.resolve().parent != releases_root.resolve() or target.resolve().name != release_id:
-        raise ValueError("release directory escapes releases root")
-    current = data_dir / "current"
-    legacy = data_dir / "app"
-    if current.exists() or current.is_symlink():
-        if not current.is_symlink():
-            raise ValueError("current is not a managed symlink")
-    elif legacy.exists() and not allow_legacy:
-        raise ValueError("legacy app directory exists; migrate explicitly")
-    temp_link = data_dir / f".current-{os.getpid()}"
-    if temp_link.exists() or temp_link.is_symlink():
-        temp_link.unlink()
-    os.symlink(os.path.join("releases", release_id), temp_link)
-    os.replace(temp_link, current)
+    if expected_manifest_digest is not None and not re.fullmatch(
+        r"[0-9a-f]{64}", expected_manifest_digest
+    ):
+        raise ValueError("invalid expected manifest digest")
+    if expected_fd is not None and (not isinstance(expected_fd, int) or expected_fd < 0):
+        raise ValueError("invalid expected release descriptor")
+    target_fd = None
+    try:
+        if expected_fd is not None:
+            target_fd = _open_release_dir(releases_root, release_id, expected_fd)
+            manifest_fd = os.open(
+                RELEASE_MANIFEST,
+                os.O_RDONLY | os.O_NOFOLLOW,
+                dir_fd=target_fd,
+            )
+            with os.fdopen(manifest_fd, "rb") as handle:
+                manifest_raw = handle.read(1024 * 1024 + 1)
+            manifest = verify_release(f"/proc/self/fd/{target_fd}", allow_proc_fd=True)
+            if expected_manifest_digest and _digest_bytes(manifest_raw) != expected_manifest_digest:
+                raise ValueError("release manifest changed during validation")
+        else:
+            manifest = verify_release(target)
+            if (
+                expected_manifest_digest
+                and _digest_bytes((target / RELEASE_MANIFEST).read_bytes())
+                != expected_manifest_digest
+            ):
+                raise ValueError("release manifest changed during validation")
+    except Exception:
+        if target_fd is not None:
+            os.close(target_fd)
+        raise
+    try:
+        if (
+            target.resolve().parent != releases_root.resolve()
+            or target.resolve().name != release_id
+        ):
+            raise ValueError("release directory escapes releases root")
+        current = data_dir / "current"
+        legacy = data_dir / "app"
+        if current.exists() or current.is_symlink():
+            if not current.is_symlink():
+                raise ValueError("current is not a managed symlink")
+        elif legacy.exists() and not allow_legacy:
+            raise ValueError("legacy app directory exists; migrate explicitly")
+        previous = os.readlink(current) if current.is_symlink() else None
+        temp_link = data_dir / f".current-{os.getpid()}"
+        if temp_link.exists() or temp_link.is_symlink():
+            temp_link.unlink()
+        try:
+            if target_fd is not None:
+                check_fd = _open_release_dir(releases_root, release_id, expected_fd)
+                os.close(check_fd)
+            os.symlink(os.path.join("releases", release_id), temp_link)
+            os.replace(temp_link, current)
+            if target_fd is not None:
+                activated = os.open(current, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    if not os.path.samestat(os.fstat(activated), os.fstat(target_fd)):
+                        raise ValueError("release activation changed during switch")
+                finally:
+                    os.close(activated)
+            elif (
+                expected_manifest_digest
+                and _digest_bytes((current / RELEASE_MANIFEST).read_bytes())
+                != expected_manifest_digest
+            ):
+                raise ValueError("release activation changed during switch")
+        except Exception:
+            _restore_current(current, previous)
+            raise
+    finally:
+        if target_fd is not None:
+            os.close(target_fd)
     return {"release_id": release_id, "commit": manifest["commit"]}
 
 
-def rollback_release(data_dir: str | Path, release_id: str) -> dict[str, Any]:
-    return switch_release(data_dir, release_id, allow_legacy=True)
+def rollback_release(
+    data_dir: str | Path,
+    release_id: str,
+    *,
+    expected_manifest_digest: str | None = None,
+    expected_fd: int | None = None,
+) -> dict[str, Any]:
+    return switch_release(
+        data_dir,
+        release_id,
+        allow_legacy=True,
+        expected_manifest_digest=expected_manifest_digest,
+        expected_fd=expected_fd,
+    )
 
 
 def _write_atomic_private(path: Path, data: bytes) -> None:
@@ -492,9 +601,13 @@ def main(argv: list[str] | None = None) -> int:
     sp = sub.add_parser("switch")
     sp.add_argument("data_dir", type=Path)
     sp.add_argument("release_id")
+    sp.add_argument("--expected-manifest-digest")
+    sp.add_argument("--expected-fd", type=int)
     sp = sub.add_parser("rollback")
     sp.add_argument("data_dir", type=Path)
     sp.add_argument("release_id")
+    sp.add_argument("--expected-manifest-digest")
+    sp.add_argument("--expected-fd", type=int)
     sp = sub.add_parser("install-units")
     sp.add_argument("source_ops", type=Path)
     sp.add_argument("units_dir", type=Path)
@@ -520,9 +633,19 @@ def main(argv: list[str] | None = None) -> int:
         check_spec(args.release, args.data_spec)
         out = {"ok": True}
     elif args.cmd == "switch":
-        out = switch_release(args.data_dir, args.release_id)
+        out = switch_release(
+            args.data_dir,
+            args.release_id,
+            expected_manifest_digest=args.expected_manifest_digest,
+            expected_fd=args.expected_fd,
+        )
     elif args.cmd == "rollback":
-        out = rollback_release(args.data_dir, args.release_id)
+        out = rollback_release(
+            args.data_dir,
+            args.release_id,
+            expected_manifest_digest=args.expected_manifest_digest,
+            expected_fd=args.expected_fd,
+        )
     elif args.cmd == "install-units":
         out = {
             "installed": install_units(

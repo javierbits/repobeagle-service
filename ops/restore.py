@@ -555,7 +555,9 @@ def rehearse(
             evidence_cols = {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}
             for row in conn.execute("SELECT * FROM evidence"):
                 evidence_count += 1
-                path = site / row["path"]
+                quarantined = "quarantined" in evidence_cols and bool(row["quarantined"])
+                base = pub_db.parent / "quarantine" if quarantined else site
+                path = base / row["path"]
                 expected_digest = (
                     row["public_digest"]
                     if "public_digest" in evidence_cols and row["public_digest"]
@@ -563,7 +565,7 @@ def rehearse(
                 )
                 if not path.is_file() or _digest(path) != expected_digest:
                     raise ValueError("publisher evidence missing or corrupted: " + row["path"])
-                bundle = site / (row["path"][:-5] + ".sigstore.json")
+                bundle = base / (row["path"][:-5] + ".sigstore.json")
                 if not bundle.is_file() or _digest(bundle) != row["bundle"]:
                     raise ValueError("publisher bundle missing or corrupted: " + row["path"])
             catalog = conn.execute("SELECT count(*) FROM catalog").fetchone()[0]

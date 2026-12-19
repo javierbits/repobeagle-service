@@ -31,6 +31,11 @@ FORBIDDEN_KEYS = {
     "credential",
     "credentials",
 }
+CREDENTIAL_KEY = (
+    r"(?:[A-Za-z0-9]+[_.-])*"
+    r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
+    r"private[_-]?key|credential)[A-Za-z0-9_.-]*"
+)
 SECRET_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -40,14 +45,22 @@ SECRET_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.IGNORECASE),
     re.compile(
-        r"(?i)\b(?:password|passwd|secret|token|api[_-]?key|"
-        r"aws_secret_access_key|access_key|private[_-]?key)\s*[:=]\s*[^\s,;\"']+"
+        r'(?i)(?P<q>["\']?)(?<![A-Za-z0-9_])(?P<key>'
+        + CREDENTIAL_KEY
+        + r')(?P=q)\s*:\s*(?:"[^"]*"|\'[^\']*\')'
+    ),
+    re.compile(r"(?i)(?<![A-Za-z0-9_])authorization\s*[:=]\s*[^\n,;}]+"),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_])(?P<key>"
+        + CREDENTIAL_KEY
+        + r')\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;}\]]+)'
     ),
 ]
 ABSOLUTE_PATH = re.compile(
     r"(?:file://[^\s\"'`]+|"
-    r"(?:/home/|/Users/|/root/|/(?:etc|var|tmp|proc|sys|dev|opt|srv|mnt)/)"
-    r"[^\s\"'`]*)",
+    r"(?<![A-Za-z0-9:/<>&])/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+|"
+    r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\\/\s\"'`]+[\\/])*[^\\/\s\"'`]*|"
+    r"\\\\[^\\\s\"'`]+\\[^\\\s\"'`]+(?:\\[^\\\s\"'`]*)*)",
     re.IGNORECASE,
 )
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -161,6 +174,23 @@ def sensitive_field_scan(raw: bytes | str | dict[str, Any]) -> list[dict[str, st
     # De-duplicate stable locations/kinds.
     unique = {(i["path"], i["kind"]): i for i in issues}
     return [unique[k] for k in sorted(unique)]
+
+
+def canonical(value: Any) -> bytes:
+    return _canonical(value)
+
+
+def sanitize_public_document(value: Any) -> Any:
+    """Apply current text policy to a previously projected public document."""
+    if isinstance(value, dict):
+        return {key: sanitize_public_document(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [sanitize_public_document(item) for item in value]
+    if isinstance(value, str):
+        return sanitize_text(value)
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return None
 
 
 def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:

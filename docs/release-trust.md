@@ -39,8 +39,11 @@
 - Public strings strip control characters, replace absolute/file URI paths with
   `<path>`, redact emails and secret patterns (including generic credential
   assignments) and are length-bounded. The allowlist now
-  also carries the sanitized weight summary; nested parsed metadata is filtered
-  to an allowlist of safe scalar model metadata keys/values, never arbitrary
+  also carries the sanitized weight summary; previously projected public
+  evidence that fails the current disclosure policy is quarantined outside the
+  public tree with digest verification and renderer invalidation; nested parsed
+  metadata is filtered to an allowlist of safe scalar model metadata
+  keys/values, never arbitrary
   dictionaries, JSON-object strings, lists or unknown `key=value` pairs. The
   public assessment also carries the allowlisted spec summary (ruleset/profile/
   scanner/schema) so shadow comparison preserves specification differences.

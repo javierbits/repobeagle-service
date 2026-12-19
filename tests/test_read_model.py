@@ -484,6 +484,149 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("<email>", public)
         self.assertIn("<path>", public)
 
+    def test_quoted_prefixed_credentials_and_paths_never_publish(self):
+        from rb_service import disclosure
+
+        cases = {
+            'password="Canary42"': ("Canary42", "<redacted>"),
+            '{"token":"Canary42"}': ("Canary42", "<redacted>"),
+            "DB_PASSWORD=Canary42": ("Canary42", "<redacted>"),
+            "/workspace/alice/project/key": ("/workspace/alice", "<path>"),
+            r"C:\Users\alice\key": ("C:\\Users\\alice", "<path>"),
+            "alice@example.com": ("alice@example.com", "<email>"),
+        }
+        for snippet, (leak, marker) in cases.items():
+            with self.subTest(snippet=snippet):
+                finding = {
+                    "rule": "r",
+                    "severity": "high",
+                    "title": "t",
+                    "file": "app.py",
+                    "line": 1,
+                    "snippet": snippet,
+                    "message": snippet,
+                    "evidence": snippet,
+                    "owner": snippet,
+                }
+                doc = raw_doc(findings=[finding])
+                raw = json.dumps(doc).encode()
+                check = disclosure.disclosure_check(raw)
+                self.assertEqual(check["public_issues"], [])
+                self.assertNotIn(leak, check["public_bytes"].decode())
+                self.assertIn(marker, check["public_bytes"].decode())
+                try:
+                    self.add_evidence(REPO, A, doc)
+                except ValueError as exc:
+                    self.assertIn(
+                        "sensitive fields require a public disclosure derivative",
+                        str(exc),
+                    )
+                else:
+                    row = self.pub.db.execute(
+                        "SELECT path FROM evidence WHERE report=?",
+                        (hashlib.sha256(raw).hexdigest(),),
+                    ).fetchone()
+                    stored = (self.out / row["path"]).read_bytes().decode()
+                    self.assertNotIn(leak, stored)
+                    self.assertIn(marker, stored)
+                self.pub.render(full=True)
+                html_text = (self.out / "repo/huggingface.co/owner/model.html").read_text()
+                self.assertNotIn(leak, html_text)
+
+    def test_legacy_public_evidence_with_credentials_is_quarantined(self):
+        from rb_service import disclosure
+
+        self.add_evidence(
+            REPO,
+            A,
+            raw_doc(
+                findings=[
+                    {
+                        "rule": "r",
+                        "severity": "high",
+                        "title": "t",
+                        "file": "app.py",
+                        "line": 1,
+                        "message": "safe",
+                    }
+                ]
+            ),
+        )
+        row = self.pub.db.execute("SELECT * FROM evidence WHERE repo=?", (REPO,)).fetchone()
+        stored_path = self.out / row["path"]
+        doc = json.loads(stored_path.read_bytes())
+        doc["findings"] = [
+            {
+                "rule": "r",
+                "severity": "high",
+                "title": "t",
+                "file": "app.py",
+                "line": 1,
+                "snippet": 'password="Canary42"',
+            }
+        ]
+        stored_bytes = disclosure.canonical(doc)
+        stored_path.write_bytes(stored_bytes)
+        with self.pub.db:
+            self.pub.db.execute(
+                "UPDATE evidence SET public_digest=? WHERE id=?",
+                (hashlib.sha256(stored_bytes).hexdigest(), row["id"]),
+            )
+            self.pub.db.execute("INSERT OR REPLACE INTO settings VALUES('renderer_version','2')")
+        self.pub.render()
+        row = self.pub.db.execute("SELECT * FROM evidence WHERE id=?", (row["id"],)).fetchone()
+        self.assertEqual(row["quarantined"], 1)
+        self.assertFalse(stored_path.exists())
+        self.assertTrue((self.pub.quarantine / row["path"]).is_file())
+        html_text = (self.out / "repo/huggingface.co/owner/model.html").read_text()
+        self.assertNotIn("Canary42", html_text)
+        self.assertIn("Awaiting an assessment", html_text)
+        self.pub.db.close()
+        self.pub = Publisher(self.root / "publisher.sqlite3", self.out)
+        self.pub.render()
+        self.pub.render(full=True)
+        for path in self.out.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("Canary42", path.read_text(errors="ignore"))
+
+    def test_search_shard_digest_counts_and_prefix_tampering_rebuilt(self):
+        mutations = ("shard_list", "shard_null", "counts_providers", "prefix_map")
+        shas = (A, B)
+        for index_number, mutation in enumerate(mutations):
+            with self.subTest(mutation=mutation):
+                current = shas[index_number % 2]
+                following = shas[(index_number + 1) % 2]
+                self.add_evidence(REPO, current, raw_doc(sha=current))
+                self.pub.render(full=True)
+                index = json.loads((self.out / "v1/search/index.json").read_bytes())
+                shard_path = index["prefix_map"]["ow"][0]
+                if mutation == "shard_list":
+                    (self.out / shard_path).write_text("[]")
+                elif mutation == "shard_null":
+                    (self.out / shard_path).write_text("[null]")
+                elif mutation == "counts_providers":
+                    index["counts"]["providers"] = []
+                    (self.out / "v1/search/index.json").write_text(json.dumps(index))
+                else:
+                    index["prefix_map"] = {}
+                    (self.out / "v1/search/index.json").write_text(json.dumps(index))
+                self.assertEqual(self.pub.render(), 0)
+                repaired = json.loads((self.out / "v1/search/index.json").read_bytes())
+                self.assertIn("ow", repaired["prefix_map"])
+                self.assertEqual(repaired["counts"]["repos"], 1)
+                self.assertEqual(repaired["counts"]["verified_current"], 1)
+                self.add_evidence(REPO, following, raw_doc(sha=following))
+                self.assertEqual(self.pub.render(), 1)
+                after = json.loads((self.out / "v1/search/index.json").read_bytes())
+                self.assertEqual(after["counts"]["repos"], 1)
+                self.assertEqual(after["counts"]["verified_current"], 1)
+                entries = [
+                    entry
+                    for path in after["prefix_map"]["ow"]
+                    for entry in json.loads((self.out / path).read_bytes())
+                ]
+                self.assertEqual([entry["repo"] for entry in entries], [REPO])
+
     def test_evidence_update_invalidates_sealed_history_chunks(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)

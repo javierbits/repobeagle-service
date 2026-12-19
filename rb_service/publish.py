@@ -7,6 +7,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 2
+RENDERER_VERSION = 3
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "2"
@@ -80,6 +81,8 @@ def _expiry_epoch(value: Any) -> float | None:
 def _valid_search_index_doc(doc: Any) -> bool:
     if not isinstance(doc, dict):
         return False
+    if doc.get("schema") != "search-index" or doc.get("schema_version") != 1:
+        return False
     prefix_map = doc.get("prefix_map")
     shards = doc.get("shards")
     counts = doc.get("counts")
@@ -91,21 +94,95 @@ def _valid_search_index_doc(doc: Any) -> bool:
         return False
     if not all(
         isinstance(key, str)
+        and bool(key)
         and isinstance(paths, list)
-        and all(isinstance(path, str) for path in paths)
+        and len(paths) == len(set(paths))
+        and all(
+            isinstance(path, str) and re.fullmatch(r"v1/search/[0-9a-f]{64}\.json", path)
+            for path in paths
+        )
         for key, paths in prefix_map.items()
     ):
         return False
     if not all(
         isinstance(key, str)
+        and re.fullmatch(r"v1/search/[0-9a-f]{64}\.json", key)
         and isinstance(value, int)
         and not isinstance(value, bool)
         and value >= 0
         for key, value in shards.items()
     ):
         return False
-    referenced = {path for paths in prefix_map.values() for path in paths}
-    return referenced <= set(shards)
+    paths = [path for paths in prefix_map.values() for path in paths]
+    if len(paths) != len(set(paths)):
+        return False
+    if set(paths) != set(shards):
+        return False
+    required = (
+        "repos",
+        "verified_current",
+        "pending",
+        "never_resolved",
+        "unavailable",
+        "withdrawn",
+        "partial",
+    )
+    if not all(
+        isinstance(counts.get(key), int)
+        and not isinstance(counts.get(key), bool)
+        and counts[key] >= 0
+        for key in required
+    ):
+        return False
+    for key in ("providers", "risks", "outcomes"):
+        table = counts.get(key)
+        if not isinstance(table, dict) or not all(
+            isinstance(name, str)
+            and bool(name)
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+            for name, value in table.items()
+        ):
+            return False
+    return (
+        counts["verified_current"]
+        + counts["pending"]
+        + counts["never_resolved"]
+        + counts["unavailable"]
+        + counts["withdrawn"]
+        == counts["repos"]
+    )
+
+
+def _valid_shard_entries(entries: Any, prefix: str) -> bool:
+    if not isinstance(entries, list):
+        return False
+    required = {
+        "repo",
+        "page",
+        "head",
+        "status",
+        "freshness",
+        "availability",
+        "observed_at",
+    }
+    for entry in entries:
+        if not isinstance(entry, dict) or not required <= entry.keys():
+            return False
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or repo_prefix(repo) != prefix:
+            return False
+        if entry.get("status") not in (
+            "verified_current",
+            "pending",
+            "stale",
+            "never_resolved",
+            "unavailable",
+            "withdrawn",
+        ):
+            return False
+    return True
 
 
 def _expiry_expired(value: Any, as_of_epoch: float) -> bool:
@@ -152,6 +229,11 @@ class Publisher:
         self._ensure_columns()
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
+        self.quarantine = (
+            Path(db).resolve().parent / "quarantine"
+            if str(db) != ":memory:"
+            else self.out.resolve().parent / "quarantine"
+        )
         self.last_stats: dict[str, int] = {}
         self._ensure_prefixes()
 
@@ -180,6 +262,7 @@ class Publisher:
             ("expiry", "TEXT"),
             ("public_digest", "TEXT"),
             ("attempt_id", "INTEGER"),
+            ("quarantined", "INTEGER DEFAULT 0"),
         ):
             if name not in evidence_cols:
                 self.db.execute(f"ALTER TABLE evidence ADD COLUMN {name} {ddl}")
@@ -380,11 +463,13 @@ class Publisher:
          ON CONFLICT(report) DO UPDATE SET
            path=excluded.path, bundle=excluded.bundle, expiry=excluded.expiry,
            public_digest=excluded.public_digest,
+           quarantined=0,
            attempt_id=COALESCE(excluded.attempt_id, attempt_id)
          WHERE evidence.path IS NOT excluded.path
             OR evidence.bundle IS NOT excluded.bundle
             OR evidence.expiry IS NOT excluded.expiry
             OR evidence.public_digest IS NOT excluded.public_digest
+            OR evidence.quarantined!=0
             OR (excluded.attempt_id IS NOT NULL
                 AND evidence.attempt_id IS NOT excluded.attempt_id)""",
             (
@@ -815,22 +900,29 @@ class Publisher:
             return False
         if not _valid_search_index_doc(doc):
             return False
-        for paths in doc["prefix_map"].values():
+        seen: set[str] = set()
+        entries_all: list[dict[str, Any]] = []
+        for prefix, paths in doc["prefix_map"].items():
             for rel in paths:
-                if (
-                    not isinstance(rel, str)
-                    or not rel.startswith("v1/search/")
-                    or rel.startswith("/")
-                    or ".." in Path(rel).parts
-                ):
-                    return False
                 try:
-                    shard = json.loads((self.out / rel).read_bytes())
+                    raw = (self.out / rel).read_bytes()
+                    shard = json.loads(raw)
                 except (OSError, ValueError):
                     return False
-                if not isinstance(shard, list):
+                if rel != f"v1/search/{digest(raw)}.json":
                     return False
-        return True
+                if not _valid_shard_entries(shard, prefix):
+                    return False
+                if len(shard) != doc["shards"][rel]:
+                    return False
+                for entry in shard:
+                    if entry["repo"] in seen:
+                        return False
+                    seen.add(entry["repo"])
+                    entries_all.append(entry)
+        expected = self._empty_counts()
+        self._adjust_counts(expected, entries_all, 1)
+        return expected == doc["counts"]
 
     def _as_of(self, now: float | None = None) -> str:
         row = self.db.execute(
@@ -845,6 +937,8 @@ class Publisher:
         if evidence_id is None:
             return None
         row = self.db.execute("SELECT * FROM evidence WHERE id=?", (evidence_id,)).fetchone()
+        if row is not None and row["quarantined"]:
+            return None
         return dict(row) if row else None
 
     def repo_view(self, row, *, now: float | None = None) -> dict[str, Any]:
@@ -910,7 +1004,10 @@ class Publisher:
                 }
             )
         history_count = int(
-            self.db.execute("SELECT count(*) FROM evidence WHERE repo=?", (repo,)).fetchone()[0]
+            self.db.execute(
+                "SELECT count(*) FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0",
+                (repo,),
+            ).fetchone()[0]
         )
         slug_repo = slug(repo)
         view = {
@@ -1016,12 +1113,73 @@ class Publisher:
             doc = json.loads(raw)
             if doc.get("schema") == disclosure.PUBLIC_SCHEMA:
                 weight = doc.get("weight") if isinstance(doc.get("weight"), dict) else {}
-                return doc, weight
+                clean = disclosure.sanitize_public_document(doc)
+                if (
+                    disclosure.sensitive_field_scan(doc)
+                    or disclosure.sensitive_field_scan(clean)
+                    or disclosure.canonical(clean) != disclosure.canonical(doc)
+                ):
+                    self._quarantine_evidence(evidence_row)
+                    return None, None
+                return clean, weight
             public = disclosure.project_report(raw)
             weight = weight_summary(doc)
             return public, weight
         except (OSError, ValueError):
             return None, None
+
+    def _quarantine_evidence(self, row) -> None:
+        if row is None or ("quarantined" in row.keys() and row["quarantined"]):
+            return
+        rel = row["path"]
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            return
+        source_root = self.out.resolve()
+        rels = [rel]
+        if rel.endswith(".json"):
+            rels.append(rel[:-5] + ".sigstore.json")
+        for item in rels:
+            source = (self.out / item).resolve()
+            if not source.is_relative_to(source_root) or not source.is_file():
+                continue
+            dest = self.quarantine / item
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if dest.exists():
+                if dest.read_bytes() == source.read_bytes():
+                    source.unlink()
+                else:
+                    source.unlink()
+            else:
+                shutil.move(str(source), str(dest))
+        with self.db:
+            self.db.execute("UPDATE evidence SET quarantined=1 WHERE id=?", (row["id"],))
+            self.db.execute("DELETE FROM chunks WHERE repo=?", (row["repo"],))
+            self.db.execute(
+                "UPDATE catalog SET dirty=1,generation=generation+1 WHERE repo=?",
+                (row["repo"],),
+            )
+
+    def _quarantine_unsafe_public_evidence(self) -> None:
+        rows = self.db.execute(
+            "SELECT * FROM evidence WHERE COALESCE(quarantined,0)=0 AND path LIKE 'evidence/%'"
+        ).fetchall()
+        for row in rows:
+            try:
+                path = (self.out / row["path"]).resolve()
+                if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                    continue
+                doc = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict) or doc.get("schema") != disclosure.PUBLIC_SCHEMA:
+                continue
+            clean = disclosure.sanitize_public_document(doc)
+            if (
+                disclosure.sensitive_field_scan(doc)
+                or disclosure.sensitive_field_scan(clean)
+                or disclosure.canonical(clean) != disclosure.canonical(doc)
+            ):
+                self._quarantine_evidence(row)
 
     # -- rendering --------------------------------------------------------
     def _history_chunks(self, repo):
@@ -1043,7 +1201,7 @@ class Publisher:
         after = sealed[-1]["last_id"] if sealed else 0
         while True:
             block = self.db.execute(
-                "SELECT * FROM evidence WHERE repo=? AND id>? ORDER BY id LIMIT ?",
+                "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 AND id>? ORDER BY id LIMIT ?",
                 (repo, after, HISTORY_PAGE_SIZE),
             ).fetchall()
             if not block:
@@ -1138,8 +1296,13 @@ class Publisher:
                 failed = False
                 for old in old_paths:
                     try:
-                        old_doc = json.loads((self.out / old).read_bytes())
-                        if not isinstance(old_doc, list):
+                        raw_old = (self.out / old).read_bytes()
+                        old_doc = json.loads(raw_old)
+                        if (
+                            not _valid_shard_entries(old_doc, prefix)
+                            or old != f"v1/search/{digest(raw_old)}.json"
+                            or len(old_doc) != shards.get(old)
+                        ):
                             failed = True
                             break
                         old_entries.extend(old_doc)
@@ -1281,10 +1444,14 @@ class Publisher:
         if renderer_changed:
             with self.db:
                 self.db.execute("UPDATE catalog SET dirty=1")
+            self._quarantine_unsafe_public_evidence()
+            with self.db:
                 self.db.execute(
                     "INSERT OR REPLACE INTO settings VALUES('renderer_version',?)",
                     (str(RENDERER_VERSION),),
                 )
+        elif full:
+            self._quarantine_unsafe_public_evidence()
         pointer = self.out / "manifest.json"
         v1_pointer = self.out / "v1/manifest.json"
         if full or not pointer.exists():
@@ -1385,7 +1552,7 @@ class Publisher:
                     expiry=selected["expiry"] if "expiry" in selected else None,
                 )
             records = self.db.execute(
-                "SELECT * FROM evidence WHERE repo=? ORDER BY id DESC LIMIT 50",
+                "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 ORDER BY id DESC LIMIT 50",
                 (repo,),
             ).fetchall()[::-1]
             content = page(

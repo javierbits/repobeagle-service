@@ -13,9 +13,15 @@ if ! docker network inspect rb-restricted-pilot >/dev/null 2>&1; then
     docker network create --internal --opt com.docker.network.bridge.gateway_mode_ipv4=isolated \
         --label repobeagle.private=pilot rb-restricted-pilot
 fi
-for guarded in writer.lock tools curated.commit; do
+for guarded in writer.lock tools curated.commit app app/ops app/rb_service app/rb_service/providers raw; do
     if [[ -L "$d/$guarded" ]]; then
         echo "$guarded must not be a symlink" >&2
+        exit 1
+    fi
+done
+for guarded in tools app app/ops app/rb_service app/rb_service/providers raw; do
+    if [[ -e "$d/$guarded" && ! -d "$d/$guarded" ]]; then
+        echo "$guarded must be a directory" >&2
         exit 1
     fi
 done

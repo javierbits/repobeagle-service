@@ -515,6 +515,66 @@ class DeployTests(unittest.TestCase):
         deploy.rollback_release(data, "r1")
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
 
+    def test_switch_and_rollback_bind_manifest_and_directory_identity(self):
+        data = self.root / "bound-data"
+        data.mkdir()
+        (data / "spec.json").write_text('{"image":"i"}\n')
+        rel1 = data / "releases" / "r1"
+        rel2 = data / "releases" / "r2"
+        deploy.stage_release(self.src, rel1, commit="a" * 40, allow_unverified=True)
+        deploy.stage_release(self.src, rel2, commit="b" * 40, allow_unverified=True)
+        digest1 = hashlib.sha256((rel1 / "release.json").read_bytes()).hexdigest()
+        digest2 = hashlib.sha256((rel2 / "release.json").read_bytes()).hexdigest()
+        fd1 = os.open(rel1, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd1)
+        fd2 = os.open(rel2, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd2)
+        with self.assertRaisesRegex(ValueError, "manifest changed"):
+            deploy.switch_release(
+                data,
+                "r1",
+                expected_manifest_digest="0" * 64,
+                expected_fd=fd1,
+            )
+        self.assertFalse((data / "current").exists())
+        original = data / "releases" / "r1-original"
+        rel1.rename(original)
+        rel2.rename(rel1)
+        try:
+            with self.assertRaisesRegex(ValueError, "changed during validation"):
+                deploy.switch_release(
+                    data,
+                    "r1",
+                    expected_manifest_digest=digest1,
+                    expected_fd=fd1,
+                )
+            self.assertFalse((data / "current").exists())
+        finally:
+            rel1.rename(rel2)
+            original.rename(rel1)
+        deploy.switch_release(
+            data,
+            "r1",
+            expected_manifest_digest=digest1,
+            expected_fd=fd1,
+        )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        deploy.rollback_release(
+            data,
+            "r2",
+            expected_manifest_digest=digest2,
+            expected_fd=fd2,
+        )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+        with self.assertRaisesRegex(ValueError, "manifest changed"):
+            deploy.rollback_release(
+                data,
+                "r1",
+                expected_manifest_digest=digest2,
+                expected_fd=fd1,
+            )
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r2"))
+
     def test_role_units_modes_and_scripts(self):
         repo = Path(__file__).resolve().parent.parent
         modes_example = json.loads((repo / "ops" / "modes.example.json").read_bytes())
@@ -1027,6 +1087,31 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((data / "tools" / "index-huggingface.txt").exists())
         self.assertFalse((data / "tools" / "index-modelscope.txt").exists())
         self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
+        (data / "curated.commit").write_text("")
+        fail_switch.write_text("1")
+        empty_marker_failed = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-empty-marker",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(empty_marker_failed.returncode, 0)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
+        self.assertTrue((data / "curated.commit").is_file())
+        self.assertEqual((data / "curated.commit").read_bytes(), b"")
         fail_switch.unlink()
         upgraded = subprocess.run(
             [
@@ -1121,6 +1206,37 @@ class DeployTests(unittest.TestCase):
         self.assertFalse((data / "modes.json").exists())
         new_log = systemctl_log.read_text()[len(log_before) :]
         self.assertNotIn("start repobeagle-pilot.timer", new_log)
+        # When compensation cannot confirm quiescence, runtime files created by
+        # the failed upgrade are preserved rather than removed.
+        (data / "curated.commit").unlink(missing_ok=True)
+        (data / "tools" / "index-huggingface.txt").unlink(missing_ok=True)
+        (data / "tools" / "index-modelscope.txt").unlink(missing_ok=True)
+        unquiesced = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r-preserve",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(unquiesced.returncode, 0)
+        self.assertIn("could not confirm writer quiescence", unquiesced.stderr)
+        self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r-preserve"))
+        self.assertTrue((data / "modes.json").is_file())
+        self.assertTrue((data / "curated.commit").is_file())
+        self.assertTrue((data / "tools" / "index-huggingface.txt").is_file())
+        self.assertTrue((data / "tools" / "index-modelscope.txt").is_file())
 
     def test_install_script_copies_providers_and_missing_curated_lists(self):
         import subprocess
@@ -1144,6 +1260,32 @@ class DeployTests(unittest.TestCase):
         env = dict(os.environ)
         env["HOME"] = str(home)
         env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+        external = work / "external"
+        external.mkdir()
+        (data / "app").symlink_to(external)
+        app_symlink = subprocess.run(
+            ["bash", str(repo / "ops" / "install.sh")],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(app_symlink.returncode, 0)
+        self.assertIn("app must not be a symlink", app_symlink.stderr)
+        self.assertEqual(list(external.iterdir()), [])
+        (data / "app").unlink()
+        (data / "curated.commit").symlink_to(data / "tools" / "index-repos.txt")
+        curated_symlink = subprocess.run(
+            ["bash", str(repo / "ops" / "install.sh")],
+            cwd=work,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(curated_symlink.returncode, 0)
+        self.assertIn("curated.commit must not be a symlink", curated_symlink.stderr)
+        self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "keep\n")
+        (data / "curated.commit").unlink()
         result = subprocess.run(
             ["bash", str(repo / "ops" / "install.sh")],
             cwd=work,
@@ -1190,9 +1332,18 @@ class DeployTests(unittest.TestCase):
         (data / "releases").mkdir()
         fakebin = work / "bin"
         fakebin.mkdir()
+        systemctl = fakebin / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = --user ]; then shift; fi\n'
+            'case "$1" in is-active) echo inactive;; is-enabled) echo disabled;; esac\n'
+            "exit 0\n"
+        )
+        systemctl.chmod(0o755)
         swap_flag = work / "swap"
         fail_flag = work / "fail"
         verify_flag = work / "verify-swap"
+        switch_flag = work / "switch-swap"
         real_python = shutil.which("python3")
         wrapper = fakebin / "python3"
         wrapper.write_text(
@@ -1209,6 +1360,11 @@ class DeployTests(unittest.TestCase):
             f'  mv "{data}/releases/r1" "{data}/releases-real"\n'
             f'  ln -s "{external}/r1" "{data}/releases/r1"\n'
             "  exit 0\n"
+            "fi\n"
+            f'if [ "$1" = "-m" ] && [ "$2" = "rb_service.deploy" ] && [ "$3" = "switch" ] && [ -f "{switch_flag}" ]; then\n'
+            f'  rm -f "{switch_flag}"\n'
+            f'  mv "{data}/releases/r1" "{data}/releases/r1-original"\n'
+            f'  mv "{data}/releases/r-replace" "{data}/releases/r1"\n'
             "fi\n"
             f'exec "{real_python}" "$@"\n'
         )
@@ -1290,6 +1446,46 @@ class DeployTests(unittest.TestCase):
         self.assertIn("release directory changed during validation", verify_result.stderr)
         self.assertFalse((external / "r1").exists())
         self.assertEqual(sentinel.read_text(), "keep")
+        for name in ("releases", "releases-real", "r1-original"):
+            target = data / name
+            if target.is_symlink():
+                target.unlink()
+            elif target.exists():
+                shutil.rmtree(target)
+        (data / "releases").mkdir()
+        for suffix in ("", "-wal", "-shm"):
+            (data / f"state.sqlite3{suffix}").unlink(missing_ok=True)
+        State(data / "state.sqlite3").close()
+        deploy.stage_release(
+            checkout,
+            data / "releases" / "r-replace",
+            commit="b" * 40,
+            allow_unverified=True,
+        )
+        switch_flag.write_text("1")
+        switch_result = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "upgrade",
+                "--data-dir",
+                str(data),
+                "--backup-dir",
+                str(backups),
+                "--commit",
+                commit,
+                "--release-id",
+                "r1",
+            ],
+            cwd=checkout,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(switch_result.returncode, 0)
+        self.assertIn("release directory changed during validation", switch_result.stderr)
+        self.assertFalse((data / "current").exists())
+        self.assertFalse((data / "current").is_symlink())
 
     def test_install_units_transaction_and_symlink_validation(self):
         ops = self.src / "ops"

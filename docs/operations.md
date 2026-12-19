@@ -66,8 +66,10 @@ for the selected data directory, copies missing curated lists and writes
 `curated.commit` when absent, then atomically replaces the `current` symlink
 and restarts the safe timers. The upgrade tolerates timers/services not loaded
 on a fresh host, pins the verified release directory descriptor, revalidates
-it before use, rejects symlinked runtime destinations, writes copies
-atomically, and removes files it created if a later step fails. Automatic
+it before use, binds switch and rollback to the expected manifest digest and
+directory descriptor, rejects symlinked runtime destinations, writes copies
+atomically, waits for confirmed quiescence before removing files created by a
+failed upgrade, and restores pre-existing empty curated markers. Automatic
 curated import uses the separate
 bootstrap integration (#48). Timer startup failures are visible; failures
 before or after the switch attempt compensating restoration of units, data,

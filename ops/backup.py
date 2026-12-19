@@ -22,7 +22,7 @@ SQLITE_DBS = (
     ("vault/archive.sqlite3", "vault/archive.sqlite3"),
     ("vault/publisher.sqlite3", "vault/publisher.sqlite3"),
 )
-COPY_DIRS = ("raw", "site", "tools", "vault/objects", "vault/imports")
+COPY_DIRS = ("raw", "site", "tools", "vault/objects", "vault/imports", "vault/quarantine")
 COPY_FILES = ("spec.json", "snapshot", "import.json", "modes.json")
 
 
