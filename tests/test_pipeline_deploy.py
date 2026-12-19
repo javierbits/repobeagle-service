@@ -171,6 +171,19 @@ class CloudflareDeployTests(unittest.TestCase):
         self.assertEqual(oversized, ["big.bin"])
         self.assertNotIn("big.bin", {item["path"] for item in files})
 
+    def test_collect_site_excludes_legacy_bucket_tree(self):
+        (self.site / "search").mkdir()
+        (self.site / "search/old.json").write_text("{}")
+        (self.site / "manifests").mkdir()
+        (self.site / "manifests/old.json").write_text("{}")
+        (self.site / "manifest.json").write_text("{}")
+        files, _, _, _ = cfdeploy.collect_site(self.site)
+        paths = {item["path"] for item in files}
+        self.assertIn("index.html", paths)
+        self.assertIn("v1/pipeline.json", paths)
+        self.assertNotIn("manifest.json", paths)
+        self.assertFalse(any(path.startswith(("search/", "manifests/")) for path in paths))
+
     def test_deploy_role_is_gated_by_mode(self):
         token = self.root / "token"
         token.write_text("secret\n")

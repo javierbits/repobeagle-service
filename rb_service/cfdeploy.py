@@ -27,7 +27,7 @@ MAX_ASSET_SIZE = 25 * 1024 * 1024
 MAX_BUCKET_BYTES = 32 * 1024 * 1024
 MAX_BUCKET_FILES = 1_000
 IGNORED_FILES = {"_headers", "_redirects", "_routes.json", "_worker.js"}
-IGNORED_DIRS = {".git", ".wrangler", "node_modules", "functions"}
+IGNORED_DIRS = {".git", ".wrangler", "node_modules", "functions", "search", "manifests"}
 
 
 class CloudflareError(RuntimeError):
@@ -91,6 +91,12 @@ def collect_site(
                 continue
             if rel == "_redirects":
                 redirects = child.read_bytes()
+                continue
+            if rel == "manifest.json":
+                # The legacy bucket manifest points at legacy shards; the
+                # Cloudflare Pages free file limit cannot carry both the v1
+                # catalog and the old shard set. Keep the legacy tree in
+                # staging for local compatibility.
                 continue
             if name in IGNORED_FILES or name == ".DS_Store":
                 continue
