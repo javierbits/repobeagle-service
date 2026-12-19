@@ -1849,12 +1849,14 @@ def _next_step(view: dict[str, Any]) -> str:
         assessments = view.get("assessments") or []
         outcome = assessments[0].get("outcome") if assessments else None
         if outcome == "BLOCK":
-            return "Do not download or use this revision. Review the findings and remediation before proceeding."
+            return "Blocking findings were detected. Do not download or use this revision."
         if outcome == "REVIEW":
-            return "Review the findings and missing checks before deciding whether to download or use this revision."
+            return "Warnings were found. This revision was assessed automatically as caution; see the findings for details."
         if outcome == "INSUFFICIENT":
-            return "Evidence is incomplete. Run a local scan or gather the missing checks before relying on this revision."
-        return "Review the scope, coverage and limitations before download. A scan is evidence, not proof of safety."
+            return "Evidence is incomplete. Treat this revision as unassessed until the missing checks are available."
+        return (
+            "Evidence is complete for this action. A scan is scoped evidence, not proof of safety."
+        )
     if status == "pending":
         return "Awaiting an assessment for this exact revision. Earlier results apply only to earlier revisions."
     if status == "stale":

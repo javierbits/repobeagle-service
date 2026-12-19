@@ -380,7 +380,7 @@ footer .links a:hover { color: #22e6d8; }
 <ul class="pipeline-list" id="pipeline-queue"></ul><p class="pipeline-empty" id="pipeline-queue-empty">Queue is empty.</p>
 </div>
 <div class="live-panel">
-<div class="panel-head"><span class="panel-title">Recent verdicts</span><span>Last 50</span></div>
+<div class="panel-head"><span class="panel-title">Recent decisions</span><span>Last 50</span></div>
 <div class="lanes">
 <div class="lane ALLOW"><div class="lane-head"><span>ALLOW</span><b id="lane-allow">0</b></div><div class="lane-grid" id="lane-allow-grid"></div></div>
 <div class="lane REVIEW"><div class="lane-head"><span>REVIEW</span><b id="lane-review">0</b></div><div class="lane-grid" id="lane-review-grid"></div></div>
