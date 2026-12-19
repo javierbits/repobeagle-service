@@ -335,6 +335,11 @@ class ReadModelTests(unittest.TestCase):
             'id="catalog-summary"',
             "summaryText",
             "v1/manifest.json",
+            "v1/index.json",
+            "v1/pipeline.json",
+            "Install RepoBeagle",
+            "Live scanning pipeline",
+            'src="icon.png"',
             "llms.txt",
             "URLSearchParams",
             "popstate",
@@ -342,7 +347,7 @@ class ReadModelTests(unittest.TestCase):
         ):
             self.assertIn(needle, index)
         self.assertNotIn("http://", index)
-        self.assertNotIn("https://", index)
+        self.assertIn("https://github.com/javierbits/repobeagle", index)
 
     def test_report_page_escaping_weights_links_and_crawl(self):
         findings = [

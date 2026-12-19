@@ -20,6 +20,7 @@ RELEASE_SCHEMA = "service-release"
 RELEASE_SCHEMA_VERSION = 1
 ALLOWED_PATTERNS = (
     "rb_service/*.py",
+    "rb_service/*.png",
     "rb_service/providers/*.py",
     "ops/*.py",
     "ops/*.sh",

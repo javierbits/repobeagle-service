@@ -19,14 +19,15 @@ from typing import Any
 from . import disclosure
 from .archive import digest, inspect, store
 from .db import parse_ts
+from .index_page import INDEX
 from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 4
+RENDERER_VERSION = 5
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "3"
+UI_VERSION = "4"
 
 
 def utcnow() -> str:
@@ -1517,6 +1518,39 @@ class Publisher:
             self._store_search(name, data)
             refs[bucket] = name
 
+    def _write_index_v1(self, now: float | None = None):
+        rows = self.db.execute("SELECT * FROM catalog ORDER BY repo").fetchall()
+        entries = []
+        for row in rows:
+            summary = self.summary(row, now=now)
+            entries.append(
+                {
+                    "repo": summary.get("repo"),
+                    "page": summary.get("page"),
+                    "provider": summary.get("provider"),
+                    "host": summary.get("host"),
+                    "head": summary.get("head"),
+                    "status": summary.get("status"),
+                    "freshness": summary.get("freshness"),
+                    "observed_at": summary.get("observed_at"),
+                    "risk": summary.get("risk"),
+                    "outcome": summary.get("outcome"),
+                    "action": summary.get("action"),
+                    "complete": summary.get("complete"),
+                }
+            )
+        self._write(
+            "v1/index.json",
+            encode(
+                {
+                    "schema": "catalog-index",
+                    "schema_version": 1,
+                    "as_of": self._as_of(now),
+                    "items": entries,
+                }
+            ),
+        )
+
     def render(self, full=False, now: float | None = None, freshness: dict[str, Any] | None = None):
         """Render only dirty repositories and corresponding search shards."""
         self.last_stats = {
@@ -1546,6 +1580,27 @@ class Publisher:
             self._quarantine_unsafe_public_evidence()
         pointer = self.out / "manifest.json"
         v1_pointer = self.out / "v1/manifest.json"
+        index_v1 = self.out / "v1/index.json"
+        icon_path = Path(__file__).with_name("logo.png")
+        if not icon_path.is_file():
+            raise ValueError("missing index logo")
+        self._write("icon.png", icon_path.read_bytes())
+        pipeline_path = self.out / "v1/pipeline.json"
+        if not pipeline_path.exists():
+            self._write(
+                "v1/pipeline.json",
+                encode(
+                    {
+                        "schema": "pipeline",
+                        "schema_version": 1,
+                        "as_of": self._as_of(now),
+                        "counts": {},
+                        "in_progress": [],
+                        "queued": [],
+                        "recent": [],
+                    }
+                ),
+            )
         if full or not pointer.exists():
             with self.db:
                 self.db.execute("UPDATE catalog SET dirty=1,expiry_marked=0")
@@ -1575,6 +1630,7 @@ class Publisher:
             not dirty
             and pointer.exists()
             and v1_pointer.exists()
+            and index_v1.exists()
             and not renderer_changed
             and search_index_healthy
         ):
@@ -1680,6 +1736,7 @@ class Publisher:
             search_doc = self._rebuild_search_v1(
                 affected_prefixes, now=now, force_full=not search_index_healthy
             )
+            self._write_index_v1(now=now)
             self._write("index.html", INDEX.encode())
             self._write(
                 "llms.txt",
@@ -1699,6 +1756,8 @@ class Publisher:
                     "history": "v1/repos/{host}/{owner}/{name}/history/index.json",
                     "assessment": "v1/assessments/{digest}.json",
                     "search": "v1/search/index.json",
+                    "index": "v1/index.json",
+                    "pipeline": "v1/pipeline.json",
                 },
                 "search": "v1/search/index.json",
                 "counts": counts,
@@ -1992,97 +2051,6 @@ dl{display:grid;grid-template-columns:minmax(8rem,14rem) 1fr;gap:.25rem 1rem}dt{
 .filters{display:flex;flex-wrap:wrap;gap:.5rem;margin:1rem 0}
 @media(max-width:520px){dl{grid-template-columns:1fr}}
 </style>"""
-
-INDEX = (
-    """<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RepoBeagle — Repository assessments</title>
-<meta name="description" content="Check exact revisions, requested actions, coverage and freshness before using a repository or model. A scan is evidence, not proof of safety.">"""
-    + STYLE
-    + """</head><body>
-<a class="skip" href="#rows">Skip to results</a>
-<header><strong>RepoBeagle</strong> <span class="muted">watch commits, verify scans</span></header>
-<h1>Repository assessments</h1>
-<p>Check the exact revision, requested action, coverage and freshness before using a result. A scan is evidence, not proof of safety.</p>
-<p id="catalog-summary" class="muted" role="status">Loading catalog summary…</p>
-<div class="filters">
-<label>Search <input type="search" id="query" placeholder="owner/name or host"></label>
-<label>Provider <select id="provider"><option value="">All</option></select></label>
-<label>Risk <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
-<label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option></select></label>
-<label>Coverage <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
-<label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
-<button type="button" id="reset">Reset</button>
-</div>
-<p id="summary" role="status">Loading catalog…</p>
-<ul id="rows" aria-live="polite"></ul>
-<nav aria-label="Pagination"><button type="button" id="prev" disabled>Previous</button> <button type="button" id="next" disabled>Next</button></nav>
-<footer><a href="v1/manifest.json">Catalog JSON</a> · <a href="v1/search/index.json">Search index</a> · <a href="llms.txt">llms.txt</a></footer>
-<script>
-const byId=id=>document.getElementById(id);
-const input=byId('query'),provider=byId('provider'),risk=byId('risk'),status=byId('status'),coverage=byId('coverage'),sort=byId('sort'),list=byId('rows'),msg=byId('summary');
-const read=async p=>{const r=await fetch(p);if(!r.ok)throw Error(p);return r.json()};
-let items=[],filtered=[],start=0,index=null,loaded=new Set();
-async function loadShards(paths){for(const p of paths){if(loaded.has(p))continue;loaded.add(p);const chunk=await read(p);for(const x of chunk)items.push(x)}}
-async function loadQuery(q){
-  if(!index)index=await read('v1/search/index.json');
-  const prefix=(q||'').slice(0,2).toLowerCase();
-  if(prefix.length<2){msg.textContent='Enter at least 2 characters to search repositories.';return false}
-  if(index.prefix_map[prefix])await loadShards(index.prefix_map[prefix]);
-  return true;
-}
-function render(){
-  const q=input.value.trim().toLowerCase();
-  filtered=items.filter(x=>(!q||x.repo.toLowerCase().includes(q))&&
-    (!provider.value||(x.provider||'')===provider.value)&&
-    (!risk.value||(x.assessment&&x.assessment.risk)===risk.value)&&
-    (!status.value||(x.status===status.value))&&
-    (!coverage.value||(coverage.value==='complete'?x.assessment&&x.assessment.complete:x.assessment&&!x.assessment.complete)));
-  if(sort.value==='age')filtered.sort((a,b)=>String(b.observed_at||'').localeCompare(String(a.observed_at||''))||a.repo.localeCompare(b.repo));
-  else filtered.sort((a,b)=>a.repo.localeCompare(b.repo));
-  list.replaceChildren();
-  for(const x of filtered.slice(start,start+40)){
-    const li=document.createElement('li'),a=document.createElement('a'),badge=document.createElement('strong');
-    a.href=x.page;a.textContent=x.repo;
-    const s=x.assessment;
-    badge.textContent=s?[s.action,s.outcome,s.risk+' risk',s.complete?'complete':'partial'].join(' · '):x.status;
-    badge.dataset.decision=s?.outcome||'';
-    const meta=document.createElement('small');
-    meta.textContent=[x.provider||'',x.head?x.head.slice(0,12):'unresolved',x.observed_at||''].filter(Boolean).join(' · ');
-    li.append(a,badge,meta);list.append(li);
-  }
-  msg.textContent=filtered.length?((start+1)+'–'+Math.min(start+40,filtered.length)+' of '+filtered.length+' repositories'):'No matching repositories. Adjust filters or reset.';
-  byId('prev').disabled=start===0;byId('next').disabled=start+40>=filtered.length;
-}
-function syncUrl(){const p=new URLSearchParams();for(const [k,el] of [['q',input],['provider',provider],['risk',risk],['status',status],['coverage',coverage],['sort',sort]])if(el.value)p.set(k,el.value);history.replaceState(null,'',p.toString()?'?'+p:'./')}
-function fromUrl(){const p=new URLSearchParams(location.search);input.value=p.get('q')||'';provider.value=p.get('provider')||'';risk.value=p.get('risk')||'';status.value=p.get('status')||'';coverage.value=p.get('coverage')||'';sort.value=p.get('sort')||'repo'}
-function summaryText(counts,asOf){
-  const c=counts||{},parts=[];
-  if(typeof c.repos==='number')parts.push(c.repos+' repositories');
-  if(typeof c.verified_current==='number')parts.push(c.verified_current+' verified current');
-  if(typeof c.pending==='number')parts.push(c.pending+' pending');
-  for(const [key,label] of [['partial','partial'],['unavailable','unavailable'],['withdrawn','withdrawn'],['never_resolved','never resolved']])if(typeof c[key]==='number'&&c[key])parts.push(c[key]+' '+label);
-  if(asOf)parts.push('as of '+asOf);
-  return parts.join(' · ');
-}
-async function refresh(){start=0;const ok=await loadQuery(input.value);if(!ok){items=[];filtered=[];list.replaceChildren();byId('prev').disabled=true;byId('next').disabled=true;syncUrl();return}render();syncUrl()}
-input.oninput=()=>{refresh()};
-for(const el of [provider,risk,status,coverage,sort])el.onchange=()=>{start=0;render();syncUrl()};
-byId('reset').onclick=()=>{for(const el of [input,provider,risk,status,coverage])el.value='';sort.value='repo';refresh()};
-byId('prev').onclick=()=>{start-=40;render();syncUrl()};
-byId('next').onclick=()=>{start+=40;render();syncUrl()};
-window.addEventListener('popstate',async()=>{fromUrl();await refresh();render()});
-(async()=>{
-  index=await read('v1/search/index.json');
-  byId('catalog-summary').textContent=summaryText(index.counts,index.as_of);
-  const providers=index.counts.providers||{};
-  for(const p of Object.keys(providers)){const o=document.createElement('option');o.value=p;o.textContent=p+' ('+providers[p]+')';provider.append(o)}
-  fromUrl();
-  const ok=await loadQuery(input.value);
-  if(ok)render();else{byId('prev').disabled=true;byId('next').disabled=true}
-})().catch(()=>{byId('catalog-summary').textContent='Catalog unavailable.';msg.textContent='Catalog unavailable. Retry later or run the CLI locally.';});
-</script></body></html>"""
-)
 
 
 if __name__ == "__main__":

@@ -140,9 +140,7 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
         )
         # Exact filter mismatch returns no approval.
         self.assertIsNone(
-            self.state.valid_approval(
-                REPO, A, b["raw_digest"], "c" * 64, action="download"
-            )
+            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64, action="download")
         )
         self.state.set_visibility(REPO, "private", observed_at=TS2)
         self.assertIsNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
@@ -169,50 +167,65 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
         partial = make_scan(self.state, action="download", complete=False, outcome="ALLOW")
         self.assertFalse(
             self.state.select_assessment(
-                REPO, action="download", policy_family="builtin",
-                attempt_id=partial, spec="legacy", head_generation=1,
+                REPO,
+                action="download",
+                policy_family="builtin",
+                attempt_id=partial,
+                spec="legacy",
+                head_generation=1,
             )
         )
         attempt = make_scan(self.state, action="download", complete=True, outcome="ALLOW")
         self.assertFalse(
             self.state.select_assessment(
-                REPO, action="load", policy_family="builtin",
-                attempt_id=attempt, spec="legacy", head_generation=1,
+                REPO,
+                action="load",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="legacy",
+                head_generation=1,
             )
         )
         self.assertFalse(
             self.state.select_assessment(
-                REPO, action="download", policy_family="builtin",
-                attempt_id=attempt, spec="other", head_generation=1,
+                REPO,
+                action="download",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="other",
+                head_generation=1,
             )
         )
         self.assertTrue(
             self.state.select_assessment(
-                REPO, action="download", policy_family="builtin",
-                attempt_id=attempt, spec="legacy", head_generation=1,
+                REPO,
+                action="download",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="legacy",
+                head_generation=1,
             )
         )
         self.state.record_observation(REPO, B, observed_at=TS2)
         self.assertFalse(
             self.state.select_assessment(
-                REPO, action="download", policy_family="builtin",
-                attempt_id=attempt, spec="legacy", head_generation=2,
+                REPO,
+                action="download",
+                policy_family="builtin",
+                attempt_id=attempt,
+                spec="legacy",
+                head_generation=2,
             )
         )
-
 
     def test_superseding_attempt_invalidates_prior_approval(self):
         attempt = make_scan(self.state, action="load", complete=True, outcome="ALLOW")
         self.approve(attempt)
         b = self.state.attempt_bindings(attempt)
-        self.assertIsNotNone(
-            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
-        )
+        self.assertIsNotNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
         newer = make_scan(self.state, action="load", complete=True, outcome="BLOCK")
         self.assertGreater(newer, attempt)
-        self.assertIsNone(
-            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
-        )
+        self.assertIsNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
         self.assertFalse(
             self.state.select_assessment(
                 REPO,
@@ -245,9 +258,7 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
         attempt = make_scan(self.state, action="load", complete=True, outcome="ALLOW")
         b = self.state.attempt_bindings(attempt)
         self.approve(attempt)
-        self.assertIsNotNone(
-            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
-        )
+        self.assertIsNotNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
         self.state.spec = "new-spec"
         self.assertFalse(
             self.state.select_assessment(
@@ -277,9 +288,7 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
                 release_policy="release-1",
             )
         newer = make_scan(self.state, action="load", complete=True, outcome="BLOCK")
-        self.assertIsNone(
-            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
-        )
+        self.assertIsNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
         self.assertFalse(
             self.state.select_assessment(
                 REPO,
@@ -301,25 +310,17 @@ class ApprovalAndSelectionHardeningTests(unittest.TestCase):
             )
         )
 
-
     def test_expected_absent_fence_without_generation(self):
         self.state.set_visibility(REPO, "private", observed_at=TS)
-        result = self.state.record_observation(
-            REPO, A, observed_at=TS2, expected_absent=True
-        )
+        result = self.state.record_observation(REPO, A, observed_at=TS2, expected_absent=True)
         self.assertFalse(result["applied"])
         self.assertEqual(self.state.repository(REPO)["visibility"], "private")
 
-
     def test_visibility_only_observation_fence(self):
         self.state.record_observation(REPO, A, observed_at=TS)
-        ok = self.state.record_observation(
-            REPO, A, observed_at=TS2, expected_visibility="public"
-        )
+        ok = self.state.record_observation(REPO, A, observed_at=TS2, expected_visibility="public")
         self.assertTrue(ok["applied"])
-        bad = self.state.record_observation(
-            REPO, A, observed_at=TS2, expected_visibility="private"
-        )
+        bad = self.state.record_observation(REPO, A, observed_at=TS2, expected_visibility="private")
         self.assertFalse(bad["applied"])
 
 
@@ -396,9 +397,7 @@ class ObservationCompletionTests(unittest.TestCase):
             conn.executescript(OBSERVE_SCHEMA)
             conn.execute("INSERT INTO progress VALUES(1,?,?,NULL,NULL)", (NOW, NOW))
             for at, error in passes:
-                conn.execute(
-                    "INSERT INTO passes VALUES(?,1,1,0,0,0,0,?,0)", (at, error)
-                )
+                conn.execute("INSERT INTO passes VALUES(?,1,1,0,0,0,0,?,0)", (at, error))
             conn.commit()
             conn.close()
 
@@ -435,15 +434,14 @@ class ArchiveVerifierCacheTests(unittest.TestCase):
         (snapshot / rel).write_bytes(json.dumps(doc).encode())
         (snapshot / (rel[:-5] + ".sigstore.json")).write_bytes(b"bundle")
         vault = root_dir / "vault"
-        with mock.patch.object(archive, "verify") as verify, mock.patch.object(
-            archive, "verifier_version", return_value=None
+        with (
+            mock.patch.object(archive, "verify") as verify,
+            mock.patch.object(archive, "verifier_version", return_value=None),
         ):
             first = archive.ingest(snapshot, vault, root, jobs=1)
             second = archive.ingest(snapshot, vault, root, jobs=1)
             self.assertEqual(verify.call_count, 2)
-            manifest = json.loads(
-                (vault / "imports" / (first["manifest"] + ".json")).read_bytes()
-            )
+            manifest = json.loads((vault / "imports" / (first["manifest"] + ".json")).read_bytes())
             self.assertIsNone(manifest["verifier_version"])
             self.assertEqual(first["quarantined"], 0)
             self.assertEqual(first, second)
@@ -464,9 +462,7 @@ class BackupPolicyTests(unittest.TestCase):
 
     def test_removed_signature_missing_database_and_empty_backup_rejected(self):
         with mock.patch.dict(os.environ, {"RB_BACKUP_SIGNING_KEY": "key"}):
-            result = backup_mod.backup(
-                self.data, self.dest, reserve_gib=0, now=TS
-            )
+            result = backup_mod.backup(self.data, self.dest, reserve_gib=0, now=TS)
         backup_dir = Path(result["backup"])
         unsigned = self.root / "unsigned"
         shutil.copytree(backup_dir, unsigned)
@@ -480,9 +476,7 @@ class BackupPolicyTests(unittest.TestCase):
         shutil.copytree(backup_dir, missing)
         (missing / "state.sqlite3").unlink()
         inventory = json.loads((missing / "inventory.json").read_bytes())
-        inventory["files"] = [
-            f for f in inventory["files"] if f["path"] != "state.sqlite3"
-        ]
+        inventory["files"] = [f for f in inventory["files"] if f["path"] != "state.sqlite3"]
         data = json.dumps(inventory, sort_keys=True, separators=(",", ":")).encode()
         (missing / "inventory.json").write_bytes(data)
         sig = __import__("hmac").new(b"key", data, hashlib.sha256).hexdigest()
@@ -493,9 +487,7 @@ class BackupPolicyTests(unittest.TestCase):
         # Empty inventory.
         empty = self.root / "empty"
         empty.mkdir()
-        data = json.dumps(
-            {"schema": "service-backup", "files": [], "databases": {}}
-        ).encode()
+        data = json.dumps({"schema": "service-backup", "files": [], "databases": {}}).encode()
         (empty / "inventory.json").write_bytes(data)
         (empty / "inventory.sig").write_text(
             __import__("hmac").new(b"key", data, hashlib.sha256).hexdigest() + "\n"
@@ -602,9 +594,7 @@ class HealthRoleTests(unittest.TestCase):
         self.assertGreaterEqual(stale["active_alerts"], 1)
         conn = sqlite3.connect(root / "alerts.sqlite3")
         try:
-            active = conn.execute(
-                "SELECT count(*) FROM alert_state WHERE active=1"
-            ).fetchone()[0]
+            active = conn.execute("SELECT count(*) FROM alert_state WHERE active=1").fetchone()[0]
             self.assertGreaterEqual(active, 1)
         finally:
             conn.close()
@@ -844,14 +834,22 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state.set_visibility(REPO, "private", observed_at=TS2)
         with self.assertRaisesRegex(ValueError, "outdated or unavailable"):
             self.pub.approve(
-                state, attempt, b["raw_digest"], self.root,
-                key=self.root / "missing.key", pub=self.root / "missing.pub",
+                state,
+                attempt,
+                b["raw_digest"],
+                self.root,
+                key=self.root / "missing.key",
+                pub=self.root / "missing.pub",
             )
         state.set_visibility(REPO, "public", observed_at=TS2)
         with self.assertRaisesRegex(ValueError, "expiry must be in the future"):
             self.pub.approve(
-                state, attempt, b["raw_digest"], self.root,
-                key=self.root / "missing.key", pub=self.root / "missing.pub",
+                state,
+                attempt,
+                b["raw_digest"],
+                self.root,
+                key=self.root / "missing.key",
+                pub=self.root / "missing.pub",
                 expiry=0,
             )
 
@@ -882,7 +880,9 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state2 = State(self.root / "s1.sqlite3", "S2")
         self.addCleanup(state2.close)
         state1.record_observation(REPO, A, observed_at=TS)
-        attempt1 = make_scan(state1, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        attempt1 = make_scan(
+            state1, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW"
+        )
         raw = json.dumps(raw_doc()).encode()
         self.pub.observe(REPO, A)
         path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
@@ -900,7 +900,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             repo=REPO,
             sha=A,
             scanned_at=TS2,
-            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": "e" * 64, "action": "load", "outcome": "BLOCK"},
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "report_digest": "e" * 64,
+                "action": "load",
+                "outcome": "BLOCK",
+            },
             verdict="RED",
             counts={},
             complete=True,
@@ -923,10 +930,7 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.pub.render()
         assessment = json.loads(
             (
-                self.out
-                / "v1"
-                / "assessments"
-                / (hashlib.sha256(raw).hexdigest() + ".json")
+                self.out / "v1" / "assessments" / (hashlib.sha256(raw).hexdigest() + ".json")
             ).read_bytes()
         )
         self.assertFalse(assessment["coverage"]["public_allow_eligible"])
@@ -967,9 +971,7 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         path1 = f"evidence/{'/'.join(identity(REPO))}/{A}/{digest}.json"
         self.pub._add(REPO, A, raw, b"bundle1", path1, attempt_id=1)
         path2 = f"evidence/{'/'.join(identity(REPO))}/{A}/v2-{digest}.json"
-        self.pub._add(
-            REPO, A, raw, b"bundle2", path2, expiry="2030-01-01T00:00:00Z", attempt_id=2
-        )
+        self.pub._add(REPO, A, raw, b"bundle2", path2, expiry="2030-01-01T00:00:00Z", attempt_id=2)
         row = self.pub.db.execute(
             "SELECT path,bundle,expiry,attempt_id FROM evidence WHERE report=?",
             (digest,),
@@ -983,11 +985,17 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state = State(self.root / "alias.sqlite3", "legacy")
         self.addCleanup(state.close)
         state.record_observation(
-            "owner/private-one", A, visibility="private", observed_at=TS,
+            "owner/private-one",
+            A,
+            visibility="private",
+            observed_at=TS,
             provider_id="stable-1",
         )
         state.record_observation(
-            "owner/private-two", A, visibility="private", observed_at=TS2,
+            "owner/private-two",
+            A,
+            visibility="private",
+            observed_at=TS2,
             provider_id="stable-1",
         )
         self.pub.sync(state)
@@ -997,9 +1005,7 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual(rows, [])
         for name in ("owner/private-one", "owner/private-two"):
-            self.assertFalse(
-                (self.out / f"repo/{'/'.join(identity(name))}.html").exists()
-            )
+            self.assertFalse((self.out / f"repo/{'/'.join(identity(name))}.html").exists())
             self.assertFalse(
                 (self.out / f"v1/repos/{'/'.join(identity(name))}/latest.json").exists()
             )
@@ -1052,22 +1058,18 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state.record_observation(REPO, A, visibility="private", observed_at=TS)
         self.pub.sync(state)
         self.pub.render()
-        row = self.pub.db.execute(
-            "SELECT * FROM catalog WHERE repo=?", (REPO,)
-        ).fetchone()
+        row = self.pub.db.execute("SELECT * FROM catalog WHERE repo=?", (REPO,)).fetchone()
         self.assertIsNone(row)
-        self.assertFalse(
-            (self.out / f"repo/{'/'.join(identity(REPO))}.html").exists()
-        )
-        self.assertFalse(
-            (self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").exists()
-        )
+        self.assertFalse((self.out / f"repo/{'/'.join(identity(REPO))}.html").exists())
+        self.assertFalse((self.out / f"v1/repos/{'/'.join(identity(REPO))}/latest.json").exists())
 
     def test_newer_attempt_same_digest_clears_selection(self):
         state = State(self.root / "same.sqlite3", "legacy")
         self.addCleanup(state.close)
         state.record_observation(REPO, A, observed_at=TS)
-        attempt1 = make_scan(state, repo=REPO, sha=A, action="load", complete=True, outcome="REVIEW")
+        attempt1 = make_scan(
+            state, repo=REPO, sha=A, action="load", complete=True, outcome="REVIEW"
+        )
         raw = json.dumps(raw_doc()).encode()
         self.pub.observe(REPO, A)
         path = f"evidence/{'/'.join(identity(REPO))}/{A}/{hashlib.sha256(raw).hexdigest()}.json"
@@ -1084,7 +1086,14 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
             repo=REPO,
             sha=A,
             scanned_at=TS2,
-            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "report_digest": hashlib.sha256(raw).hexdigest(), "action": "load", "outcome": "REVIEW"},
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "report_digest": hashlib.sha256(raw).hexdigest(),
+                "action": "load",
+                "outcome": "REVIEW",
+            },
             verdict="YELLOW",
             counts={},
             complete=True,
@@ -1107,7 +1116,12 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.pub.sync(state)
         self.pub.render()
         for target in ("newowner/newmodel", "thirdowner/thirdmodel", REPO):
-            state.rename_repository(state.repository(REPO)["canonical_key"] if target == REPO else ("newowner/newmodel" if target == "thirdowner/thirdmodel" else REPO), target)
+            state.rename_repository(
+                state.repository(REPO)["canonical_key"]
+                if target == REPO
+                else ("newowner/newmodel" if target == "thirdowner/thirdmodel" else REPO),
+                target,
+            )
             self.pub.sync(state)
             self.pub.render()
         row = self.pub.db.execute(
@@ -1154,9 +1168,9 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         state.record_observation(REPO2, B, observed_at=TS2)
         self.assertGreater(self.pub.sync(state), 0)
         self.assertIsNone(
-            self.pub.db.execute(
-                "SELECT chosen FROM catalog WHERE repo=?", (REPO,)
-            ).fetchone()["chosen"]
+            self.pub.db.execute("SELECT chosen FROM catalog WHERE repo=?", (REPO,)).fetchone()[
+                "chosen"
+            ]
         )
         # Also when the next sync has no change-stream rows at all.
         with self.pub.db:
@@ -1218,8 +1232,9 @@ class PublicProjectionAndSearchTests(unittest.TestCase):
         self.add(REPO, A, raw_doc())
         self.pub.render()
         index = (self.out / "index.html").read_text()
-        self.assertIn("Enter at least 2 characters", index)
-        self.assertNotIn("else await loadShards(Object.keys(index.shards))", index)
+        self.assertIn("read('v1/index.json')", index)
+        self.assertNotIn("loadShards(Object.keys(index.shards))", index)
+        self.assertNotIn("index.prefix_map", index)
 
 
 class RoleAdmissionAuthorityTests(unittest.TestCase):
@@ -1246,9 +1261,17 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
             "event_key": "e1",
         }
         self.state.record_discovery_page(
-            "huggingface", "recent", [row], cursor=None, complete_watermark=None,
-            sweep_id="s1", sweep_started=TS, status="completed", reason=None,
-            check_expected=False, now=TS,
+            "huggingface",
+            "recent",
+            [row],
+            cursor=None,
+            complete_watermark=None,
+            sweep_id="s1",
+            sweep_started=TS,
+            status="completed",
+            reason=None,
+            check_expected=False,
+            now=TS,
         )
 
     def test_recent_candidates_require_authoritative_head_and_curated_are_trusted(self):
@@ -1258,8 +1281,13 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(self.state.queue_size(), 0)
         # Curated candidates were resolved by curated reconciliation.
         self.state.add_candidate(
-            provider="huggingface", host="huggingface.co", repo=REPO2,
-            sha=B, source="curated", observed_at=TS, sweep_id="curated:reconcile",
+            provider="huggingface",
+            host="huggingface.co",
+            repo=REPO2,
+            sha=B,
+            source="curated",
+            observed_at=TS,
+            sweep_id="curated:reconcile",
         )
         applied = roles.role_admission(
             self.state,
@@ -1273,7 +1301,6 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
             "SELECT repo,sha FROM queue WHERE failure IS NULL ORDER BY repo"
         ).fetchall()
         self.assertEqual([(r["repo"], r["sha"]) for r in rows], [(REPO, B), (REPO2, B)])
-
 
     def test_nonlegacy_spec_enqueues_claimable_work(self):
         td = tempfile.TemporaryDirectory()
@@ -1297,9 +1324,17 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
             "event_key": "e1",
         }
         state.record_discovery_page(
-            "huggingface", "recent", [row], cursor=None, complete_watermark=None,
-            sweep_id="s1", sweep_started=TS, status="completed", reason=None,
-            check_expected=False, now=TS,
+            "huggingface",
+            "recent",
+            [row],
+            cursor=None,
+            complete_watermark=None,
+            sweep_id="s1",
+            sweep_started=TS,
+            status="completed",
+            reason=None,
+            check_expected=False,
+            now=TS,
         )
         result = roles.role_admission(
             state,
@@ -1342,10 +1377,11 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(self.state.queue_size(), 1)
         self.assertEqual(self.state.list_discovery_candidates(state="deferred"), [])
 
-
     def test_authoritative_resolution_advances_provenance_and_revokes_prior(self):
         self.state.record_observation(REPO, A, observed_at=TS)
-        attempt_a = make_scan(self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        attempt_a = make_scan(
+            self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW"
+        )
         b = self.state.attempt_bindings(attempt_a)
         self.state.record_approval(
             attempt_id=attempt_a,
@@ -1384,7 +1420,9 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         claimed = self.state.claim(1)
         self.assertEqual(claimed[0]["sha"], B)
         self.assertEqual(claimed[0]["request_generation"], 2)
-        attempt_b = make_scan(self.state, repo=REPO, sha=B, action="load", complete=True, outcome="ALLOW")
+        attempt_b = make_scan(
+            self.state, repo=REPO, sha=B, action="load", complete=True, outcome="ALLOW"
+        )
         bindings_b = self.state.attempt_bindings(attempt_b)
         approval_b = self.state.record_approval(
             attempt_id=attempt_b,
@@ -1428,10 +1466,11 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(second["enqueued"], 1)
         self.assertEqual(self.state.queue_size(), 1)
 
-
     def test_private_resolution_revokes_prior_approval(self):
         self.state.record_observation(REPO, A, observed_at=TS)
-        attempt = make_scan(self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW")
+        attempt = make_scan(
+            self.state, repo=REPO, sha=A, action="load", complete=True, outcome="ALLOW"
+        )
         b = self.state.attempt_bindings(attempt)
         self.state.record_approval(
             attempt_id=attempt,
@@ -1460,9 +1499,7 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         )
         self.assertEqual(result["decisions"], {"hold": 1})
         self.assertEqual(self.state.repository(REPO)["visibility"], "private")
-        self.assertIsNone(
-            self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64)
-        )
+        self.assertIsNone(self.state.valid_approval(REPO, A, b["raw_digest"], "c" * 64))
         revoked = self.state.conn.execute(
             "SELECT decision,reason FROM approvals WHERE sha=? ORDER BY id DESC LIMIT 1",
             (A,),
@@ -1493,7 +1530,6 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
         self.assertEqual(repo["head_generation"], 2)
         deferred = self.state.list_discovery_candidates(state="deferred")
         self.assertEqual(len(deferred), 1)
-
 
     def test_delayed_resolver_conflict_without_existing_repository(self):
         self.seed_recent()
@@ -1563,6 +1599,7 @@ class RoleAdmissionAuthorityTests(unittest.TestCase):
 class WriterFenceTests(unittest.TestCase):
     def test_upgrade_backup_lock_and_role_fence(self):
         import fcntl
+
         td = tempfile.TemporaryDirectory()
         self.addCleanup(td.cleanup)
         root = Path(td.name)
@@ -1579,9 +1616,7 @@ class WriterFenceTests(unittest.TestCase):
         try:
             with self.assertRaisesRegex(RuntimeError, "writer is busy"):
                 backup_mod.backup(data, dest, reserve_gib=0)
-            result = backup_mod.backup(
-                data, dest, reserve_gib=0, lock_held=True
-            )
+            result = backup_mod.backup(data, dest, reserve_gib=0, lock_held=True)
             self.assertTrue(Path(result["backup"]).is_dir())
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
