@@ -43,9 +43,12 @@ Edit**. The token lives outside the repository at
 0600 (symlinks and group/world-readable files are rejected), and is passed only
 as an `Authorization: Bearer` header. It is never placed in command arguments,
 unit files, logs or deployment state. The deploy role validates the staged
-tree (real directory, no symlinks, ≤20,000 files, ≤25 MiB each), computes the
-Cloudflare asset manifest locally, uploads only missing hashes, and stores only
-a non-secret `site_digest`/deployment URL in `$DATA/cloudflare-deploy.json`.
+ tree (real directory, no symlinks, ≤20,000 files, ≤25 MiB each), excludes the
+ root legacy `search/`, `manifests/` and `manifest.json` tree to stay under the
+ Pages file limit, redirects assets over 25 MiB to the existing signed copy,
+ computes the Cloudflare asset manifest locally, uploads only missing hashes,
+ and stores only a non-secret `site_digest`/deployment URL in
+ `$DATA/cloudflare-deploy.json`.
 The service needs outbound HTTPS to `api.cloudflare.com`; no inbound port is
 exposed. `deploy_enabled` defaults off and the timer also requires the token
 file to exist.
