@@ -5,7 +5,7 @@
   "platform": "linux/arm64",
   "selection": "repository",
   "ruleset": "92559dde022f",
-  "toolchain": "642b998f",
+  "toolchain": "fe41595ee23898b9355627256d2663d5b79ad161",
   "scanner_version": "1.206.0",
   "policy": "builtin",
   "profile": "balanced",

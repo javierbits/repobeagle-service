@@ -74,9 +74,7 @@ upgrade, and restores pre-existing empty curated markers with original
 metadata. Automatic
 curated import uses the separate
 bootstrap integration (#48). To change the scan specification, update the data
-directory's `spec.json` atomically and run
-`python3 -m rb_service.manual --db state.sqlite3 spec-change --old-spec OLD
---new-spec NEW --reason TEXT` before starting the new worker; pending and
+directory's `spec.json` atomically and run `python3 -m rb_service.manual --db state.sqlite3 spec-change --old-spec OLD --new-spec NEW --reason TEXT` before starting the new worker; pending and
 failed queue rows move to the new spec, reset retries and receive fresh queue
 timestamps, while completed scans remain immutable under their old spec. Timer
 startup failures are visible; failures
