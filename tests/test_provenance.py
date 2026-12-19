@@ -69,7 +69,15 @@ class ProvenanceTests(unittest.TestCase):
             repo=REPO,
             sha=sha,
             scanned_at=TS,
-            meta={"ruleset": "r", "ruleset_version": "1", "profile": "balanced", "scanned_sha": sha, "action": action, "outcome": "ALLOW", "report_digest": "d" * 64},
+            meta={
+                "ruleset": "r",
+                "ruleset_version": "1",
+                "profile": "balanced",
+                "scanned_sha": sha,
+                "action": action,
+                "outcome": "ALLOW",
+                "report_digest": "d" * 64,
+            },
             verdict="GREEN",
             counts={},
             complete=complete,
@@ -115,18 +123,14 @@ class ProvenanceTests(unittest.TestCase):
         self.assertEqual([(e[0], e[1]) for e in events], [(None, A), (A, B), (B, A)])
         revisions = {
             r["sha"]: dict(r)
-            for r in self.db.conn.execute(
-                "SELECT * FROM revisions WHERE repo_id=?", (rid,)
-            )
+            for r in self.db.conn.execute("SELECT * FROM revisions WHERE repo_id=?", (rid,))
         }
         self.assertEqual(revisions[A]["first_observed"], TS)
         self.assertEqual(revisions[A]["last_observed"], "2026-12-17T12:05:00Z")
         self.assertEqual(revisions[B]["last_observed"], TS2)
         outbox = self.db.pending_outbox("consumer")
         self.assertEqual([o["kind"] for o in outbox], ["head_observed"] * 3)
-        self.assertEqual(
-            [json.loads(o["payload"])["to_sha"] for o in outbox], [A, B, A]
-        )
+        self.assertEqual([json.loads(o["payload"])["to_sha"] for o in outbox], [A, B, A])
         self.assertEqual(len({o["idempotency_key"] for o in outbox}), 3)
 
     def test_delayed_observation_cannot_overwrite_newer_head(self):
@@ -176,9 +180,7 @@ class ProvenanceTests(unittest.TestCase):
                 head_generation=1,
             )
         )
-        self.assertEqual(
-            self.db.current_assessment(REPO, "load", "builtin")["state"], "verified"
-        )
+        self.assertEqual(self.db.current_assessment(REPO, "load", "builtin")["state"], "verified")
         # New HEAD invalidates the current display and records durable intent.
         self.db.record_observation(REPO, B, observed_at=TS2)
         assessment = self.db.current_assessment(REPO, "load", "builtin")
@@ -220,12 +222,8 @@ class ProvenanceTests(unittest.TestCase):
         self.db.set_visibility(REPO, "private", observed_at=TS2)
         row = self.db.repository(REPO)
         self.assertEqual(row["visibility"], "private")
-        self.assertEqual(
-            self.db.current_assessment(REPO, "load", "builtin")["state"], "withdrawn"
-        )
-        self.assertIsNone(
-            self.db.valid_approval(REPO, A, "d" * 64)
-        )
+        self.assertEqual(self.db.current_assessment(REPO, "load", "builtin")["state"], "withdrawn")
+        self.assertIsNone(self.db.valid_approval(REPO, A, "d" * 64))
 
     def test_specs_v1_v2_and_actions_at_fixed_sha(self):
         base = {
@@ -321,6 +319,13 @@ class ProvenanceTests(unittest.TestCase):
                 specs.validate_operator_labels(spec, meta, bad)
         with self.assertRaises(ValueError):
             specs.validate_operator_labels(spec, meta, {})
+        versioned = dict(spec, scanner_version="1.205.1")
+        observed_versioned = dict(observed, scanner_version="1.205.1")
+        specs.validate_operator_labels(versioned, meta, observed_versioned)
+        with self.assertRaisesRegex(ValueError, "scanner_version"):
+            specs.validate_operator_labels(
+                versioned, meta, dict(observed_versioned, scanner_version="other")
+            )
 
     def test_approval_bindings(self):
         self.db.record_observation(REPO, A, observed_at=TS)
@@ -343,17 +348,11 @@ class ProvenanceTests(unittest.TestCase):
             release_policy="release-1",
         )
         self.assertGreater(approval_id, 0)
-        valid = self.db.valid_approval(
-            REPO, A, bindings["raw_digest"], "c" * 64
-        )
+        valid = self.db.valid_approval(REPO, A, bindings["raw_digest"], "c" * 64)
         self.assertEqual(valid["id"], approval_id)
-        self.assertIsNone(
-            self.db.valid_approval(REPO, A, bindings["raw_digest"], "x" * 64)
-        )
+        self.assertIsNone(self.db.valid_approval(REPO, A, bindings["raw_digest"], "x" * 64))
         self.db.record_observation(REPO, B, observed_at=TS2)
-        self.assertIsNone(
-            self.db.valid_approval(REPO, A, bindings["raw_digest"], "c" * 64)
-        )
+        self.assertIsNone(self.db.valid_approval(REPO, A, bindings["raw_digest"], "c" * 64))
         with self.assertRaises(ValueError):
             self.db.record_approval(
                 attempt_id=99999,
@@ -416,9 +415,7 @@ class ProvenanceTests(unittest.TestCase):
         # Simulate a restore whose outbox sequence is lower than the checkpoint.
         with self.db.conn:
             self.db.conn.execute("DELETE FROM events_outbox")
-            self.db.conn.execute(
-                "DELETE FROM sqlite_sequence WHERE name='events_outbox'"
-            )
+            self.db.conn.execute("DELETE FROM sqlite_sequence WHERE name='events_outbox'")
         self.db.record_observation("other/model", A, observed_at=TS)
         replayed = self.db.pending_outbox("consumer")
         self.assertEqual(len(replayed), 1)
@@ -464,26 +461,14 @@ class MigrationTests(unittest.TestCase):
         state = State(path)
         self.addCleanup(state.close)
         self.assertEqual(state.resolve_repository_id(REPO), repository_id(REPO))
-        self.assertEqual(
-            state.conn.execute("SELECT count(*) FROM repositories").fetchone()[0], 1
-        )
-        self.assertEqual(
-            state.conn.execute("SELECT count(*) FROM revisions").fetchone()[0], 2
-        )
-        self.assertEqual(
-            state.conn.execute("SELECT count(*) FROM head_events").fetchone()[0], 1
-        )
-        self.assertEqual(
-            state.conn.execute("SELECT count(*) FROM scan_specs").fetchone()[0], 1
-        )
-        self.assertEqual(
-            state.conn.execute("PRAGMA foreign_key_check").fetchall(), []
-        )
+        self.assertEqual(state.conn.execute("SELECT count(*) FROM repositories").fetchone()[0], 1)
+        self.assertEqual(state.conn.execute("SELECT count(*) FROM revisions").fetchone()[0], 2)
+        self.assertEqual(state.conn.execute("SELECT count(*) FROM head_events").fetchone()[0], 1)
+        self.assertEqual(state.conn.execute("SELECT count(*) FROM scan_specs").fetchone()[0], 1)
+        self.assertEqual(state.conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         # The backup remains a valid pre-migration database.
         backup = sqlite3.connect(result["backup"])
-        self.assertEqual(
-            backup.execute("SELECT count(*) FROM queue").fetchone()[0], 1
-        )
+        self.assertEqual(backup.execute("SELECT count(*) FROM queue").fetchone()[0], 1)
         backup.close()
 
     def test_legacy_upgrade_and_rollback_on_failure(self):

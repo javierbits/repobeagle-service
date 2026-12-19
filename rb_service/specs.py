@@ -57,9 +57,7 @@ def v2_canonical_document(doc: dict[str, Any]) -> dict[str, Any]:
     for key in V2_REQUIRED:
         if key not in doc:
             raise ValueError(f"missing scan specification field {key}")
-    if not isinstance(doc["args"], list) or not all(
-        isinstance(arg, str) for arg in doc["args"]
-    ):
+    if not isinstance(doc["args"], list) or not all(isinstance(arg, str) for arg in doc["args"]):
         raise ValueError("scan specification args must be a list of strings")
     image = doc["image"]
     if not isinstance(image, str) or not image:
@@ -101,10 +99,7 @@ def v2_canonical_document(doc: dict[str, Any]) -> dict[str, Any]:
 
 def fingerprint_v2(doc: dict[str, Any]) -> str:
     canonical = v2_canonical_document(doc)
-    payload = (
-        b"repobeagle-scan-spec:v2\n"
-        + canonical_json(canonical).encode("utf-8")
-    )
+    payload = b"repobeagle-scan-spec:v2\n" + canonical_json(canonical).encode("utf-8")
     return "v2:" + hashlib.sha256(payload).hexdigest()
 
 
@@ -142,10 +137,13 @@ def validate_operator_labels(
     for key in ("image", "platform", "scanner_version", "tools"):
         if key not in observed or observed[key] in (None, ""):
             raise ValueError(f"missing observed evidence: {key}")
+    scanner_expected = spec.get("scanner_version")
+    if scanner_expected in (None, ""):
+        scanner_expected = spec.get("toolchain")
     checks = (
         ("image", spec.get("image"), observed.get("image")),
         ("platform", spec.get("platform"), observed.get("platform")),
-        ("scanner_version", spec.get("toolchain"), observed.get("scanner_version")),
+        ("scanner_version", scanner_expected, observed.get("scanner_version")),
         ("ruleset", spec.get("ruleset"), meta.get("ruleset") or observed.get("ruleset")),
         ("profile", spec.get("profile"), meta.get("profile") or observed.get("profile")),
     )
