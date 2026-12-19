@@ -34,7 +34,7 @@ FORBIDDEN_KEYS = {
 CREDENTIAL_KEY = (
     r"(?:[A-Za-z0-9]+[_.-])*"
     r"(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|"
-    r"private[_-]?key|credential|authorization)[A-Za-z0-9_.-]*"
+    r"private[_-]?key|credential|authorization)(?:[_-][A-Za-z0-9]+)*"
 )
 SECRET_PATTERNS = [
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
@@ -415,8 +415,11 @@ def project_report(
             if not isinstance(tool_name, str) or coverage_token(tool_name) is None:
                 raise ValueError("unsafe coverage metadata")
     safety_required_present = False
+    selected_action = next(iter(actions)) if len(actions) == 1 else None
     for decision_action, safety_decision in safety_decisions.items():
         if not isinstance(safety_decision, dict):
+            continue
+        if selected_action is not None and decision_action != selected_action:
             continue
         if safety_decision.get("action") not in (None, decision_action):
             raise ValueError("conflicting safety decision")
