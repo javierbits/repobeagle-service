@@ -1726,6 +1726,20 @@ class DeployTests(unittest.TestCase):
             deploy.record_upgrade(data, "../bad", record)
         self.assertIsNone(deploy.current_release_id(data))
 
+    def test_release_units_keep_observer_timer_and_resolve_release_code(self):
+        repo = Path(__file__).resolve().parent.parent
+        units = deploy.render_units(repo / "ops", Path.home() / ".local/share/repobeagle-service")
+        self.assertIn("repobeagle-observe.timer", units)
+        self.assertIn("OnCalendar=2026-12-24 *:00/10:00 UTC", units["repobeagle-observe.timer"])
+        local = units["repobeagle-local.service"]
+        self.assertIn("WorkingDirectory=%h/.local/share/repobeagle-service", local)
+        self.assertIn(
+            "PYTHONPATH=%h/.local/share/repobeagle-service/current:"
+            "%h/.local/share/repobeagle-service/app",
+            local,
+        )
+        self.assertNotIn("Environment=PYTHONPATH", local)
+
 
 class BackupRestoreGcCostTests(unittest.TestCase):
     def setUp(self):
