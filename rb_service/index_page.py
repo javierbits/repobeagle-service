@@ -12,11 +12,11 @@ HEADERS = """/*
 
 INDEX = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RepoBeagle index: repository and model verdicts</title>
+<title>RepoBeagle — Security scans for untrusted repositories and AI models</title>
 <meta name="description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RepoBeagle">
-<meta property="og:title" content="RepoBeagle index">
+<meta property="og:title" content="RepoBeagle — Security scans for untrusted repositories and AI models">
 <meta property="og:description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them. Don't clone what you haven't sniffed.">
 <meta property="og:image" content="/og.png">
 <style>
