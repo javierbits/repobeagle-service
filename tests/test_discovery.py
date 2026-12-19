@@ -158,6 +158,36 @@ class DiscoveryTests(unittest.TestCase):
         rows = self.state.list_admission_candidates(now=utc_iso(NOW), limit=10)
         self.assertEqual([row["id"] for row in rows], [second, first])
 
+    def test_initial_recent_window_stops_before_full_catalog_backfill(self):
+        pages = {
+            None: ChangePage(
+                records=[
+                    record("owner/fresh", sha=A, modified=NOW - 10),
+                    record("owner/old", sha=B, modified=NOW - 100000),
+                ],
+                next_cursor="page2",
+            ),
+            "page2": ChangePage(
+                records=[record("owner/never", sha=C, modified=NOW - 200000)], next_cursor=None
+            ),
+        }
+        adapter = FakeAdapter(pages)
+        result = discovery.run_sweep(
+            self.state,
+            adapter,
+            "huggingface",
+            now=NOW,
+            max_pages=5,
+            initial_window_seconds=86400,
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["candidates"], 1)
+        self.assertEqual(adapter.calls, [None])
+        self.assertEqual(
+            [row["repo"] for row in self.state.list_discovery_candidates(limit=10)],
+            ["owner/fresh"],
+        )
+
     def test_page_cap_resume_and_replay_idempotence(self):
         pages = {
             None: ChangePage(records=[record(sha=A, modified=NOW - 10)], next_cursor="page2"),

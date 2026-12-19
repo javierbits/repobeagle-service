@@ -60,6 +60,7 @@ def role_discovery(
             adapter.provider,
             now=now,
             max_pages=max_pages,
+            initial_window_seconds=86400,
         )
         if catalog_pages > 0:
             result["catalog"] = discovery.run_sweep(
