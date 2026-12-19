@@ -541,6 +541,26 @@ class ReadModelTests(unittest.TestCase):
                 ["/home/alice", "private.txt"],
                 True,
             ),
+            "http:/home/alice/private.txt": (
+                "http:<path>",
+                ["/home/alice", "private.txt"],
+                True,
+            ),
+            "output_https:/home/alice/private.txt": (
+                "output_https:<path>",
+                ["/home/alice", "private.txt"],
+                True,
+            ),
+            "http://example.org/docs/readme": (
+                "http://example.org/docs/readme",
+                [],
+                True,
+            ),
+            "https://example.org/docs/readme": (
+                "https://example.org/docs/readme",
+                [],
+                True,
+            ),
             "file:///home/alice/Sam's-private.txt": (
                 "<path>",
                 ["file:///home", "Sam's-private.txt", "private.txt"],

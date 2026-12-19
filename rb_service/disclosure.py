@@ -58,10 +58,14 @@ SECRET_PATTERNS = [
 ]
 ABSOLUTE_PATH = re.compile(
     r"(?:file://[^\r\n]+|"
-    r"(?<![A-Za-z0-9/<>&])(?<!http:)(?<!https:)/+(?:[^/\r\n]+/+)*[^/\r\n]+|"
+    r"(?<![A-Za-z0-9/<>&])/+(?:[^/\r\n]+/+)*[^/\r\n]+|"
     r"(?<![A-Za-z0-9])[A-Za-z]:[\\/](?:[^\\/\r\n\"<>|?*]+[\\/])*[^\r\n\"<>|?*]*|"
     r"\\\\[^\\\r\n\"<>|?*]+(?:\\[^\r\n\"<>|?*]+)+)",
     re.IGNORECASE,
+)
+HTTP_URL = re.compile(
+    r"(?i)\bhttps?://(?:\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)"
+    r"(?::[0-9]+)?(?:[/?#][^\s\"'<>]*)?"
 )
 CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SAFE_METADATA_VALUE = re.compile(r"[A-Za-z0-9_.:+-]{1,200}")
@@ -199,7 +203,17 @@ def sanitize_text(value: Any, *, max_length: int = MAX_TEXT) -> str | None:
     if not isinstance(value, (str, int, float, bool)):
         return None
     text = CONTROL.sub(" ", str(value))
+    urls: list[str] = []
+
+    def protect_url(match: re.Match[str]) -> str:
+        token = f"\ue000url{len(urls)}\ue001"
+        urls.append(match.group(0))
+        return token
+
+    text = HTTP_URL.sub(protect_url, text)
     text = ABSOLUTE_PATH.sub("<path>", text)
+    for index, url in enumerate(urls):
+        text = text.replace(f"\ue000url{index}\ue001", url)
     text = EMAIL_PATTERN.sub("<email>", text)
     for pattern in SECRET_PATTERNS:
         text = pattern.sub("<redacted>", text)
