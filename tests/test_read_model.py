@@ -335,7 +335,7 @@ class ReadModelTests(unittest.TestCase):
             'id="catalog-summary"',
             "summaryText",
             "repobeagle-live.pages.dev",
-            "pipeline-live-state",
+            "pipeline-meta",
             "k === 'sort' && el.value === 'repo'",
             "v1/manifest.json",
             "v1/index.json",
