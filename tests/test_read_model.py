@@ -167,7 +167,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertEqual(view["execution"]["status"], "completed")
         self.assertEqual(view["history"]["latest_sha"], A)
         self.assertEqual(view["history"]["total"], 1)
-        self.assertTrue((self.out / view["history"]["page"]).is_file())
+        self.assertIsNone(view["history"]["page"])
 
         # Newly observed head is pending even though older revision has evidence.
         self.pub.observe(REPO, B)
