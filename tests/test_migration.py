@@ -17,6 +17,7 @@ from rb_service.db import State
 from rb_service.isolation import isolated
 from rb_service.migrate import migrate
 from rb_service.poller import poll_once, process_queue
+from rb_service.promote import promote_current
 from rb_service.publish import Publisher
 from rb_service.scheduler import reconcile
 from rb_service.sources import source, target
@@ -295,6 +296,41 @@ class Migration(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "platform"):
                     isolated(REPO, A, spec, 60)
+
+    @unittest.skipUnless(shutil.which("cosign"), "requires local cosign")
+    def test_auto_promote_current_scan(self):
+        self.assertEqual(self.scan(0)["failed"], 0)
+        self.pub.sync(self.db)
+        with patch.dict(os.environ, COSIGN_PASSWORD=""):
+            subprocess.run(["cosign", "generate-key-pair"], cwd=self.root, check=True)
+            key = self.root / "cosign.key"
+            pub = self.root / "cosign.pub"
+            key.chmod(0o600)
+            result = promote_current(
+                self.db,
+                self.pub,
+                self.root,
+                key,
+                pub,
+                expiry_days=30,
+                now=1800000000.0,
+            )
+        self.assertEqual(result["promoted"], 1)
+        self.assertEqual(result["failed_count"], 0)
+        self.pub.render()
+        page = self.out / "repo/huggingface.co/owner/model.html"
+        self.assertIn("Current assessment GREEN", page.read_text())
+        with patch.dict(os.environ, COSIGN_PASSWORD=""):
+            again = promote_current(
+                self.db,
+                self.pub,
+                self.root,
+                key,
+                pub,
+                expiry_days=30,
+                now=1800000000.0,
+            )
+        self.assertEqual(again["promoted"], 0)
 
     @unittest.skipUnless(shutil.which("cosign"), "requires local cosign")
     def test_approved_signature_and_changed_head(self):

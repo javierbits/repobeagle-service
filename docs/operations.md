@@ -12,7 +12,7 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 | Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members, runs a bounded recent sweep and a resumable full-catalog sweep; emits candidates only |
 | Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled; queue capped at 200 jobs with provider share 1.0 so full-Hub catalog work is not starved |
 | Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 60 jobs per pass across 4 workers; requires isolated spec and manages a per-job relay |
- | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging and writes the public pipeline snapshot (never signs or promotes) |
+ | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging, writes the public pipeline snapshot, and when `promote_enabled` signs eligible current scans through the configured evidence key |
  | Deploy | `repobeagle-deploy.service/.timer` | 5 min after completion | Runs only when `deploy_enabled`; uploads the staged site to the Cloudflare Pages project through the API, skipping unchanged manifests |
  | Live push | `repobeagle-live.service/.timer` | 5 seconds after completion | Runs only when `live_enabled`; pushes a small CORS-enabled pipeline snapshot to the `repobeagle-live` Pages project when operational state changes |
  | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
@@ -30,7 +30,7 @@ missing and wrong signatures. Never supply a signing key to health checks.
  Mode flags live in `$DATA/modes.json` (template: `ops/modes.example.json`).
  **Every outward action defaults off** (`observe_only: true`,
  `admission_dry_run: true`, `admission_enabled/scan_enabled/publish_enabled/
-deploy_enabled/live_enabled/webhook_enabled/notify_enabled: false`). Effective mode digests
+deploy_enabled/live_enabled/promote_enabled/webhook_enabled/notify_enabled: false`). Effective mode digests
  are logged without secrets. `ops/upgrade.sh` installs the example if no mode
  file exists and only enables discovery/admission/health timers; enable
  scan/staging/deploy timers explicitly after reviewing the mode file.
