@@ -7,6 +7,7 @@ import html
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -22,7 +23,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 2
+RENDERER_VERSION = 3
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "2"
@@ -77,6 +78,162 @@ def _expiry_epoch(value: Any) -> float | None:
         return None
 
 
+def _valid_search_index_doc(doc: Any) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("schema") != "search-index" or doc.get("schema_version") != 1:
+        return False
+    prefix_map = doc.get("prefix_map")
+    shards = doc.get("shards")
+    counts = doc.get("counts")
+    if (
+        not isinstance(prefix_map, dict)
+        or not isinstance(shards, dict)
+        or not isinstance(counts, dict)
+    ):
+        return False
+    if not all(
+        isinstance(key, str)
+        and bool(key)
+        and isinstance(paths, list)
+        and all(
+            isinstance(path, str) and re.fullmatch(r"v1/search/[0-9a-f]{64}\.json", path)
+            for path in paths
+        )
+        and len(paths) == len(set(paths))
+        for key, paths in prefix_map.items()
+    ):
+        return False
+    if not all(
+        isinstance(key, str)
+        and re.fullmatch(r"v1/search/[0-9a-f]{64}\.json", key)
+        and isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+        for key, value in shards.items()
+    ):
+        return False
+    paths = [path for paths in prefix_map.values() for path in paths]
+    if len(paths) != len(set(paths)):
+        return False
+    if set(paths) != set(shards):
+        return False
+    required = (
+        "repos",
+        "verified_current",
+        "pending",
+        "never_resolved",
+        "unavailable",
+        "withdrawn",
+        "partial",
+    )
+    if not all(
+        isinstance(counts.get(key), int)
+        and not isinstance(counts.get(key), bool)
+        and counts[key] >= 0
+        for key in required
+    ):
+        return False
+    for key in ("providers", "risks", "outcomes"):
+        table = counts.get(key)
+        if not isinstance(table, dict) or not all(
+            isinstance(name, str)
+            and bool(name)
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+            for name, value in table.items()
+        ):
+            return False
+    return (
+        counts["verified_current"]
+        + counts["pending"]
+        + counts["never_resolved"]
+        + counts["unavailable"]
+        + counts["withdrawn"]
+        == counts["repos"]
+    )
+
+
+def _evidence_expected_digest(row: Any) -> str | None:
+    try:
+        path = row["path"]
+        public_digest = (
+            row["public_digest"] if "public_digest" in row.keys() and row["public_digest"] else None
+        )
+        report = row["report"]
+    except (KeyError, IndexError):
+        return None
+    if isinstance(path, str) and path.startswith("evidence/") and public_digest:
+        return public_digest
+    return report if isinstance(report, str) and report else None
+
+
+def _valid_shard_entries(entries: Any, prefix: str) -> bool:
+    if not isinstance(entries, list):
+        return False
+    required = {
+        "repo",
+        "page",
+        "head",
+        "status",
+        "freshness",
+        "availability",
+        "observed_at",
+        "provider",
+        "host",
+    }
+    statuses = {
+        "verified_current",
+        "pending",
+        "stale",
+        "never_resolved",
+        "unavailable",
+        "withdrawn",
+    }
+    fresh = {"current", "pending", "stale", "never_resolved", "unavailable", "withdrawn"}
+    availability = {"available", "unavailable", "withdrawn"}
+    for entry in entries:
+        if not isinstance(entry, dict) or not required <= entry.keys():
+            return False
+        repo = entry.get("repo")
+        if not isinstance(repo, str) or not repo or repo_prefix(repo) != prefix:
+            return False
+        if not isinstance(entry.get("page"), str) or not entry["page"].startswith("repo/"):
+            return False
+        head = entry.get("head")
+        if head is not None and (
+            not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head)
+        ):
+            return False
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in statuses:
+            return False
+        freshness = entry.get("freshness")
+        if not isinstance(freshness, str) or freshness not in fresh:
+            return False
+        available = entry.get("availability")
+        if not isinstance(available, str) or available not in availability:
+            return False
+        observed = entry.get("observed_at")
+        if observed is not None and not isinstance(observed, str):
+            return False
+        if not isinstance(entry.get("provider"), str) or not isinstance(entry.get("host"), str):
+            return False
+        if status == "verified_current":
+            if not isinstance(entry.get("assessment"), dict):
+                return False
+            if not isinstance(entry.get("complete"), bool):
+                return False
+            for key in ("risk", "outcome", "action"):
+                if key not in entry or (entry[key] is not None and not isinstance(entry[key], str)):
+                    return False
+        else:
+            if any(key in entry for key in ("assessment", "risk", "outcome", "action", "complete")):
+                return False
+    return True
+
+
 def _expiry_expired(value: Any, as_of_epoch: float) -> bool:
     if value is None:
         return False
@@ -85,9 +242,9 @@ def _expiry_expired(value: Any, as_of_epoch: float) -> bool:
 
 
 def _iso_now(now: float | None = None) -> str:
-    return datetime.fromtimestamp(
-        now if now is not None else time.time(), UTC
-    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(now if now is not None else time.time(), UTC).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
 
 
 SCHEMA = """
@@ -121,6 +278,11 @@ class Publisher:
         self._ensure_columns()
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
+        self.quarantine = (
+            Path(db).resolve().parent / "quarantine"
+            if str(db) != ":memory:"
+            else self.out.resolve().parent / "quarantine"
+        )
         self.last_stats: dict[str, int] = {}
         self._ensure_prefixes()
 
@@ -149,6 +311,7 @@ class Publisher:
             ("expiry", "TEXT"),
             ("public_digest", "TEXT"),
             ("attempt_id", "INTEGER"),
+            ("quarantined", "INTEGER DEFAULT 0"),
         ):
             if name not in evidence_cols:
                 self.db.execute(f"ALTER TABLE evidence ADD COLUMN {name} {ddl}")
@@ -171,18 +334,14 @@ class Publisher:
                     (repo_prefix(repo), repo),
                 )
                 if inserted.rowcount:
-                    self.db.execute(
-                        "UPDATE catalog SET dirty=1 WHERE repo=?", (repo,)
-                    )
+                    self.db.execute("UPDATE catalog SET dirty=1 WHERE repo=?", (repo,))
             updates = []
             for row in self.db.execute("SELECT repo,provider,host FROM catalog").fetchall():
                 ref = RepoRef.from_key(row["repo"])
                 if row["provider"] != ref.provider or row["host"] != ref.host:
                     updates.append((ref.provider, ref.host, row["repo"]))
             if updates:
-                self.db.executemany(
-                    "UPDATE catalog SET provider=?,host=? WHERE repo=?", updates
-                )
+                self.db.executemany("UPDATE catalog SET provider=?,host=? WHERE repo=?", updates)
 
     def _prefix_locked(self, repo: str):
         ref = RepoRef.from_key(repo)
@@ -203,19 +362,13 @@ class Publisher:
         if path.exists():
             existing = path.read_bytes()
             self.last_stats["files_read"] = self.last_stats.get("files_read", 0) + 1
-            self.last_stats["bytes_read"] = (
-                self.last_stats.get("bytes_read", 0) + len(existing)
-            )
+            self.last_stats["bytes_read"] = self.last_stats.get("bytes_read", 0) + len(existing)
             if existing == data:
-                self.last_stats["files_unchanged"] = (
-                    self.last_stats.get("files_unchanged", 0) + 1
-                )
+                self.last_stats["files_unchanged"] = self.last_stats.get("files_unchanged", 0) + 1
                 return False
         atomic(path, data, fsync=fsync)
         self.last_stats["files_written"] = self.last_stats.get("files_written", 0) + 1
-        self.last_stats["bytes_written"] = (
-            self.last_stats.get("bytes_written", 0) + len(data)
-        )
+        self.last_stats["bytes_written"] = self.last_stats.get("bytes_written", 0) + len(data)
         return True
 
     def _store(self, rel: str, data: bytes):
@@ -223,15 +376,42 @@ class Publisher:
         existed = path.exists()
         store(path, data)
         if not existed:
-            self.last_stats["files_written"] = (
-                self.last_stats.get("files_written", 0) + 1
-            )
-            self.last_stats["bytes_written"] = (
-                self.last_stats.get("bytes_written", 0) + len(data)
-            )
+            self.last_stats["files_written"] = self.last_stats.get("files_written", 0) + 1
+            self.last_stats["bytes_written"] = self.last_stats.get("bytes_written", 0) + len(data)
+
+    def _store_search(self, rel: str, data: bytes):
+        path = self.out / rel
+        if path.is_symlink():
+            raise ValueError("immutable object conflict")
+        if path.exists():
+            try:
+                if path.read_bytes() == data:
+                    return
+            except OSError as exc:
+                raise ValueError("immutable object conflict") from exc
+            atomic(path, data)
+            self.last_stats["files_written"] = self.last_stats.get("files_written", 0) + 1
+            self.last_stats["bytes_written"] = self.last_stats.get("bytes_written", 0) + len(data)
+            return
+        self._store(rel, data)
 
     # -- evidence ---------------------------------------------------------
-    def _assessment_document(self, *, repo, sha, report_digest, bundle_digest, path, scanned, risk, action, outcome, complete, missing, expiry=None):
+    def _assessment_document(
+        self,
+        *,
+        repo,
+        sha,
+        report_digest,
+        bundle_digest,
+        path,
+        scanned,
+        risk,
+        action,
+        outcome,
+        complete,
+        missing,
+        expiry=None,
+    ):
         ref = RepoRef.from_key(repo)
         missing_list = missing if isinstance(missing, list) else json.loads(missing or "[]")
         tools = [m.removeprefix("tool: ") for m in missing_list if m.startswith("tool: ")]
@@ -264,7 +444,22 @@ class Publisher:
         }
         return doc
 
-    def _write_assessment(self, *, repo, sha, report_digest, bundle_digest, path, scanned, risk, action, outcome, complete, missing, expiry=None):
+    def _write_assessment(
+        self,
+        *,
+        repo,
+        sha,
+        report_digest,
+        bundle_digest,
+        path,
+        scanned,
+        risk,
+        action,
+        outcome,
+        complete,
+        missing,
+        expiry=None,
+    ):
         if not report_digest:
             return
         doc = self._assessment_document(
@@ -291,15 +486,9 @@ class Publisher:
         decision = doc.get("decision") or {}
         coverage = coverage_summary(meta, decision)
         gaps = coverage["missing_tools"]
-        missing = sorted(
-            set(coverage["missing_checks"]) | set(coverage["required_missing"])
-        )
+        missing = sorted(set(coverage["missing_checks"]) | set(coverage["required_missing"]))
         missing.extend("tool: " + name for name in gaps)
-        complete = (
-            meta.get("complete") is True
-            and not gaps
-            and not coverage["required_missing"]
-        )
+        complete = meta.get("complete") is True and not gaps and not coverage["required_missing"]
         stored = raw
         if path.startswith("evidence/"):
             check = disclosure.disclosure_check(raw)
@@ -323,11 +512,13 @@ class Publisher:
          ON CONFLICT(report) DO UPDATE SET
            path=excluded.path, bundle=excluded.bundle, expiry=excluded.expiry,
            public_digest=excluded.public_digest,
+           quarantined=0,
            attempt_id=COALESCE(excluded.attempt_id, attempt_id)
          WHERE evidence.path IS NOT excluded.path
             OR evidence.bundle IS NOT excluded.bundle
             OR evidence.expiry IS NOT excluded.expiry
             OR evidence.public_digest IS NOT excluded.public_digest
+            OR evidence.quarantined!=0
             OR (excluded.attempt_id IS NOT NULL
                 AND evidence.attempt_id IS NOT excluded.attempt_id)""",
             (
@@ -371,9 +562,7 @@ class Publisher:
         """Only restore an independently approved import digest from the private vault."""
         if not re.fullmatch("[0-9a-f]{64}", manifest):
             raise ValueError("expected approved manifest digest")
-        doc = json.loads(
-            checked(Path(vault) / "imports" / (manifest + ".json"), manifest)
-        )
+        doc = json.loads(checked(Path(vault) / "imports" / (manifest + ".json"), manifest))
         if (
             doc.get("quarantine")
             or doc["orphans"]
@@ -426,7 +615,15 @@ class Publisher:
                 expiry_marked=CASE WHEN head IS excluded.head THEN expiry_marked ELSE 0 END,
                 chosen=CASE WHEN head IS excluded.head THEN chosen END
                 WHERE head IS NOT excluded.head OR unavailable!=excluded.unavailable""",
-                (repo, digest(repo.encode())[:2], head, int(unavailable), now, ref.provider, ref.host),
+                (
+                    repo,
+                    digest(repo.encode())[:2],
+                    head,
+                    int(unavailable),
+                    now,
+                    ref.provider,
+                    ref.host,
+                ),
             )
             self._prefix_locked(repo)
 
@@ -470,29 +667,19 @@ class Publisher:
     def sync(self, state):
         """Show pending when either the scan spec or the latest attempt changes."""
         with self.db:
-            row = self.db.execute(
-                "SELECT value FROM settings WHERE key='spec'"
-            ).fetchone()
+            row = self.db.execute("SELECT value FROM settings WHERE key='spec'").fetchone()
             if not row or row[0] != state.spec:
                 self.db.execute(
                     "UPDATE catalog SET chosen=NULL,dirty=1,generation=generation+1 WHERE chosen IS NOT NULL"
                 )
-                self.db.execute(
-                    "INSERT OR REPLACE INTO settings VALUES('spec',?)", (state.spec,)
-                )
-        checkpoint = self.db.execute(
-            "SELECT value FROM settings WHERE key='checkpoint'"
-        ).fetchone()
+                self.db.execute("INSERT OR REPLACE INTO settings VALUES('spec',?)", (state.spec,))
+        checkpoint = self.db.execute("SELECT value FROM settings WHERE key='checkpoint'").fetchone()
         catalog_id = state.get_meta("catalog_id")
         previous = json.loads(checkpoint[0]) if checkpoint else {}
-        upper = state.conn.execute(
-            "SELECT COALESCE(max(id),0) FROM changes"
-        ).fetchone()[0]
+        upper = state.conn.execute("SELECT COALESCE(max(id),0) FROM changes").fetchone()[0]
         offset = previous.get("offset", 0)
         reset = (
-            previous.get("id") != catalog_id
-            or previous.get("spec") != state.spec
-            or upper < offset
+            previous.get("id") != catalog_id or previous.get("spec") != state.spec or upper < offset
         )
         if not reset and upper == offset:
             with self.db:
@@ -635,9 +822,7 @@ class Publisher:
         if not row or row["report_digest"] != expected:
             raise ValueError("unknown attempt or unapproved report")
         repo, sha = row["repo"], row["sha"]
-        current = self.db.execute(
-            "SELECT * FROM catalog WHERE repo=?", (repo,)
-        ).fetchone()
+        current = self.db.execute("SELECT * FROM catalog WHERE repo=?", (repo,)).fetchone()
         state_repo = state.repository(repo)
         if (
             not current
@@ -676,9 +861,7 @@ class Publisher:
             raise ValueError("unscoped or unredacted report")
         if disclosure.sensitive_field_scan(raw):
             raise ValueError("sensitive fields require a public disclosure derivative")
-        decision = validate(
-            doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"]
-        )
+        decision = validate(doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"])
         coverage = coverage_summary(doc["meta"], doc.get("decision") or {})
         if decision["outcome"] == "ALLOW" and (
             doc["meta"].get("complete") is not True
@@ -747,9 +930,7 @@ class Publisher:
                 raise ValueError("superseded attempt or head changed during signing")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
-            self._add(
-                repo, sha, raw, sig, rel, expiry=expiry, attempt_id=attempt
-            )
+            self._add(repo, sha, raw, sig, rel, expiry=expiry, attempt_id=attempt)
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
                 expiry_marked=0,state_generation=?,state_visibility='public',
@@ -762,18 +943,49 @@ class Publisher:
     # -- read model -------------------------------------------------------
     def _search_index_healthy(self) -> bool:
         path = self.out / "v1/search/index.json"
-        if not path.is_file():
-            return False
         try:
             doc = json.loads(path.read_bytes())
         except (OSError, ValueError):
             return False
-        return (
-            isinstance(doc, dict)
-            and isinstance(doc.get("prefix_map"), dict)
-            and isinstance(doc.get("shards"), dict)
-            and isinstance(doc.get("counts"), dict)
-        )
+        if not _valid_search_index_doc(doc):
+            return False
+        seen: set[str] = set()
+        entries_all: list[dict[str, Any]] = []
+        for prefix, paths in doc["prefix_map"].items():
+            for rel in paths:
+                try:
+                    raw = (self.out / rel).read_bytes()
+                    shard = json.loads(raw)
+                except (OSError, ValueError):
+                    return False
+                if rel != f"v1/search/{digest(raw)}.json":
+                    return False
+                if not _valid_shard_entries(shard, prefix):
+                    return False
+                if len(shard) != doc["shards"][rel]:
+                    return False
+                for entry in shard:
+                    if entry["repo"] in seen:
+                        return False
+                    seen.add(entry["repo"])
+                    entries_all.append(entry)
+        catalog = {
+            row["repo"]: (row["head"], row["provider"] or "unknown", row["host"] or "unknown")
+            for row in self.db.execute("SELECT repo,head,provider,host FROM catalog").fetchall()
+        }
+        if seen != set(catalog):
+            return False
+        for entry in entries_all:
+            head, provider, host = catalog[entry["repo"]]
+            if (
+                entry.get("head") != head
+                or entry.get("provider") != provider
+                or entry.get("host") != host
+            ):
+                return False
+        expected = self._empty_counts()
+        self._adjust_counts(expected, entries_all, 1)
+        return expected == doc["counts"]
 
     def _as_of(self, now: float | None = None) -> str:
         row = self.db.execute(
@@ -788,6 +1000,8 @@ class Publisher:
         if evidence_id is None:
             return None
         row = self.db.execute("SELECT * FROM evidence WHERE id=?", (evidence_id,)).fetchone()
+        if row is not None and row["quarantined"]:
+            return None
         return dict(row) if row else None
 
     def repo_view(self, row, *, now: float | None = None) -> dict[str, Any]:
@@ -796,9 +1010,7 @@ class Publisher:
         selected = self._evidence_row(row["chosen"])
         as_of_epoch = float(now) if now is not None else time.time()
         withdrawn = bool(row["withdrawn"]) if "withdrawn" in row.keys() else False
-        withdrawn_reason = (
-            row["withdrawn_reason"] if "withdrawn_reason" in row.keys() else None
-        )
+        withdrawn_reason = row["withdrawn_reason"] if "withdrawn_reason" in row.keys() else None
         unavailable = bool(row["unavailable"])
         head = row["head"]
         observed_at = row["observed_at"] if "observed_at" in row.keys() else None
@@ -817,14 +1029,9 @@ class Publisher:
                 (repo,),
             ).fetchone()
             has_other_revision = bool(
-                (selected and selected["sha"] != head)
-                or (latest_any and latest_any["sha"] != head)
+                (selected and selected["sha"] != head) or (latest_any and latest_any["sha"] != head)
             )
-            reason = (
-                "new_head_unassessed"
-                if has_other_revision
-                else "assessment_not_selected"
-            )
+            reason = "new_head_unassessed" if has_other_revision else "assessment_not_selected"
         elif expired:
             status, freshness, reason = "stale", "stale", "assessment_expired"
         else:
@@ -861,7 +1068,8 @@ class Publisher:
             )
         history_count = int(
             self.db.execute(
-                "SELECT count(*) FROM evidence WHERE repo=?", (repo,)
+                "SELECT count(*) FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0",
+                (repo,),
             ).fetchone()[0]
         )
         slug_repo = slug(repo)
@@ -873,11 +1081,7 @@ class Publisher:
             "repository": repo,
             "visibility": "public",
             "availability": (
-                "withdrawn"
-                if withdrawn
-                else "unavailable"
-                if unavailable
-                else "available"
+                "withdrawn" if withdrawn else "unavailable" if unavailable else "available"
             ),
             "observed": {"sha": head, "at": observed_at},
             "freshness": freshness,
@@ -932,15 +1136,17 @@ class Publisher:
             "status": status,
             "freshness": freshness,
             "availability": (
-                "withdrawn"
-                if withdrawn
-                else "unavailable"
-                if unavailable
-                else "available"
+                "withdrawn" if withdrawn else "unavailable" if unavailable else "available"
             ),
             "observed_at": row["observed_at"] if "observed_at" in row.keys() else None,
         }
-        if selected and selected["sha"] == head and not unavailable and not withdrawn:
+        if (
+            selected
+            and selected["sha"] == head
+            and not unavailable
+            and not withdrawn
+            and status == "verified_current"
+        ):
             result.update(
                 status=status,
                 assessment=dict(selected),
@@ -962,24 +1168,110 @@ class Publisher:
         try:
             path = (self.out / evidence_row["path"]).resolve()
             if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                self._quarantine_evidence(evidence_row)
                 return None, None
             raw = path.read_bytes()
-            self.last_stats["raw_reports_read"] = (
-                self.last_stats.get("raw_reports_read", 0) + 1
-            )
+            self.last_stats["raw_reports_read"] = self.last_stats.get("raw_reports_read", 0) + 1
             self.last_stats["files_read"] = self.last_stats.get("files_read", 0) + 1
-            self.last_stats["bytes_read"] = (
-                self.last_stats.get("bytes_read", 0) + len(raw)
-            )
+            self.last_stats["bytes_read"] = self.last_stats.get("bytes_read", 0) + len(raw)
+            expected = _evidence_expected_digest(evidence_row)
+            if not expected or digest(raw) != expected:
+                self._quarantine_evidence(evidence_row)
+                return None, None
             doc = json.loads(raw)
+            if not isinstance(doc, dict):
+                raise ValueError("invalid report object")
             if doc.get("schema") == disclosure.PUBLIC_SCHEMA:
                 weight = doc.get("weight") if isinstance(doc.get("weight"), dict) else {}
-                return doc, weight
+                clean = disclosure.sanitize_public_document(doc)
+                if (
+                    disclosure.sensitive_field_scan(doc)
+                    or disclosure.sensitive_field_scan(clean)
+                    or disclosure.canonical(clean) != disclosure.canonical(doc)
+                ):
+                    self._quarantine_evidence(evidence_row)
+                    return None, None
+                return clean, weight
             public = disclosure.project_report(raw)
             weight = weight_summary(doc)
             return public, weight
         except (OSError, ValueError):
+            self._quarantine_evidence(evidence_row)
             return None, None
+
+    def _quarantine_evidence(self, row) -> None:
+        if row is None or ("quarantined" in row.keys() and row["quarantined"]):
+            return
+        rel = row["path"]
+        if Path(rel).is_absolute() or ".." in Path(rel).parts:
+            return
+        source_root = self.out.resolve()
+        rels = [rel]
+        if rel.endswith(".json"):
+            rels.append(rel[:-5] + ".sigstore.json")
+        for item in rels:
+            source = (self.out / item).resolve()
+            if not source.is_relative_to(source_root) or not source.is_file():
+                continue
+            dest = self.quarantine / item
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if dest.exists():
+                if dest.read_bytes() == source.read_bytes():
+                    source.unlink()
+                else:
+                    source_digest = digest(source.read_bytes())
+                    alt = dest.with_name(dest.name + "." + source_digest[:16] + ".conflict")
+                    counter = 1
+                    while alt.exists():
+                        if alt.read_bytes() == source.read_bytes():
+                            source.unlink()
+                            alt = None
+                            break
+                        alt = dest.with_name(
+                            dest.name + f".{source_digest[:16]}.conflict.{counter}"
+                        )
+                        counter += 1
+                    if alt is not None:
+                        shutil.move(str(source), str(alt))
+            else:
+                shutil.move(str(source), str(dest))
+        with self.db:
+            self.db.execute("UPDATE evidence SET quarantined=1 WHERE id=?", (row["id"],))
+            self.db.execute("DELETE FROM chunks WHERE repo=?", (row["repo"],))
+            self.db.execute(
+                "UPDATE catalog SET dirty=1,generation=generation+1 WHERE repo=?",
+                (row["repo"],),
+            )
+
+    def _quarantine_unsafe_public_evidence(self) -> None:
+        rows = self.db.execute(
+            "SELECT * FROM evidence WHERE COALESCE(quarantined,0)=0 AND path LIKE 'evidence/%'"
+        ).fetchall()
+        for row in rows:
+            try:
+                path = (self.out / row["path"]).resolve()
+                if not path.is_relative_to(self.out.resolve()) or not path.is_file():
+                    self._quarantine_evidence(row)
+                    continue
+                raw = path.read_bytes()
+                expected = _evidence_expected_digest(row)
+                if not expected or digest(raw) != expected:
+                    self._quarantine_evidence(row)
+                    continue
+                doc = json.loads(raw)
+            except (OSError, ValueError):
+                self._quarantine_evidence(row)
+                continue
+            if not isinstance(doc, dict) or doc.get("schema") != disclosure.PUBLIC_SCHEMA:
+                self._quarantine_evidence(row)
+                continue
+            clean = disclosure.sanitize_public_document(doc)
+            if (
+                disclosure.sensitive_field_scan(doc)
+                or disclosure.sensitive_field_scan(clean)
+                or disclosure.canonical(clean) != disclosure.canonical(doc)
+            ):
+                self._quarantine_evidence(row)
 
     # -- rendering --------------------------------------------------------
     def _history_chunks(self, repo):
@@ -1001,7 +1293,7 @@ class Publisher:
         after = sealed[-1]["last_id"] if sealed else 0
         while True:
             block = self.db.execute(
-                "SELECT * FROM evidence WHERE repo=? AND id>? ORDER BY id LIMIT ?",
+                "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 AND id>? ORDER BY id LIMIT ?",
                 (repo, after, HISTORY_PAGE_SIZE),
             ).fetchall()
             if not block:
@@ -1060,23 +1352,25 @@ class Publisher:
             table = counts.get(mapping) or {}
             counts[mapping] = {k: v for k, v in sorted(table.items()) if v}
 
-    def _rebuild_search_v1(self, prefixes: set[str], now: float | None = None) -> dict[str, Any]:
+    def _rebuild_search_v1(
+        self,
+        prefixes: set[str],
+        now: float | None = None,
+        *,
+        force_full: bool = False,
+    ) -> dict[str, Any]:
         index_path = self.out / "v1/search/index.json"
-        if index_path.exists():
-            try:
-                index = json.loads(index_path.read_bytes())
-            except ValueError:
-                index = {"prefix_map": {}, "shards": {}}
-        else:
-            index = {"prefix_map": {}, "shards": {}}
+        try:
+            index = json.loads(index_path.read_bytes())
+        except (OSError, ValueError):
+            index = None
+        valid_index = _valid_search_index_doc(index)
+        if not valid_index:
+            index = {"prefix_map": {}, "shards": {}, "counts": {}}
         prefix_map = dict(index.get("prefix_map") or {})
         shards = dict(index.get("shards") or {})
-        incremental = isinstance(index.get("counts"), dict)
-        counts = (
-            json.loads(json.dumps(index["counts"]))
-            if incremental
-            else self._empty_counts()
-        )
+        incremental = not force_full and valid_index
+        counts = json.loads(json.dumps(index["counts"])) if incremental else self._empty_counts()
         if incremental:
             prefixes_to_rebuild = sorted(prefixes)
         else:
@@ -1094,8 +1388,13 @@ class Publisher:
                 failed = False
                 for old in old_paths:
                     try:
-                        old_doc = json.loads((self.out / old).read_bytes())
-                        if not isinstance(old_doc, list):
+                        raw_old = (self.out / old).read_bytes()
+                        old_doc = json.loads(raw_old)
+                        if (
+                            not _valid_shard_entries(old_doc, prefix)
+                            or old != f"v1/search/{digest(raw_old)}.json"
+                            or len(old_doc) != shards.get(old)
+                        ):
                             failed = True
                             break
                         old_entries.extend(old_doc)
@@ -1130,7 +1429,7 @@ class Publisher:
                 chunk = entries[start : start + SHARD_LIMIT]
                 data = encode(chunk)
                 name = f"v1/search/{digest(data)}.json"
-                self._store(name, data)
+                self._store_search(name, data)
                 new_paths.append(name)
                 shards[name] = len(chunk)
             if new_paths:
@@ -1170,9 +1469,7 @@ class Publisher:
         )
         providers = {
             r["provider"] or "unknown": int(r["n"])
-            for r in self.db.execute(
-                "SELECT provider,count(*) AS n FROM catalog GROUP BY provider"
-            )
+            for r in self.db.execute("SELECT provider,count(*) AS n FROM catalog GROUP BY provider")
         }
         eval_epoch = float(now) if now is not None else time.time()
         verified_rows = self.db.execute(
@@ -1214,12 +1511,10 @@ class Publisher:
                 "SELECT * FROM catalog WHERE bucket=? ORDER BY repo",
                 (bucket,),
             ).fetchall()
-            self.last_stats["rows_examined"] = (
-                self.last_stats.get("rows_examined", 0) + len(rows)
-            )
+            self.last_stats["rows_examined"] = self.last_stats.get("rows_examined", 0) + len(rows)
             data = encode([self.summary(r, now=now) for r in rows])
             name = "search/" + digest(data) + ".json"
-            self._store(name, data)
+            self._store_search(name, data)
             refs[bucket] = name
 
     def render(self, full=False, now: float | None = None, freshness: dict[str, Any] | None = None):
@@ -1241,10 +1536,14 @@ class Publisher:
         if renderer_changed:
             with self.db:
                 self.db.execute("UPDATE catalog SET dirty=1")
+            self._quarantine_unsafe_public_evidence()
+            with self.db:
                 self.db.execute(
                     "INSERT OR REPLACE INTO settings VALUES('renderer_version',?)",
                     (str(RENDERER_VERSION),),
                 )
+        elif full:
+            self._quarantine_unsafe_public_evidence()
         pointer = self.out / "manifest.json"
         v1_pointer = self.out / "v1/manifest.json"
         if full or not pointer.exists():
@@ -1293,15 +1592,20 @@ class Publisher:
         for row in dirty:
             repo = row["repo"]
             slug_repo = slug(repo)
-            view = self.repo_view(row, now=now)
             selected = self._evidence_row(row["chosen"])
             public_report, weight = self._public_report(
                 selected if selected and selected["sha"] == row["head"] else None
             )
+            quarantined_selected = False
+            if selected is not None and self._evidence_row(row["chosen"]) is None:
+                selected = None
+                public_report, weight = None, None
+                quarantined_selected = True
+            view = self.repo_view(row, now=now)
             previous = None
             if selected:
                 prev_row = self.db.execute(
-                    "SELECT * FROM evidence WHERE repo=? AND id<? ORDER BY id DESC LIMIT 1",
+                    "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 AND id<? ORDER BY id DESC LIMIT 1",
                     (repo, selected["id"]),
                 ).fetchone()
                 previous = dict(prev_row) if prev_row else None
@@ -1328,9 +1632,7 @@ class Publisher:
                 "pages": history_pages,
             }
             self._write(f"v1/repos/{slug_repo}/latest.json", encode(view))
-            self._write(
-                f"v1/repos/{slug_repo}/history/index.json", encode(history_index)
-            )
+            self._write(f"v1/repos/{slug_repo}/history/index.json", encode(history_index))
             if selected and selected["report"]:
                 self._write_assessment(
                     repo=repo,
@@ -1347,7 +1649,7 @@ class Publisher:
                     expiry=selected["expiry"] if "expiry" in selected else None,
                 )
             records = self.db.execute(
-                "SELECT * FROM evidence WHERE repo=? ORDER BY id DESC LIMIT 50",
+                "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 ORDER BY id DESC LIMIT 50",
                 (repo,),
             ).fetchall()[::-1]
             content = page(
@@ -1364,7 +1666,9 @@ class Publisher:
                 self._write("repo/" + row["alias"] + ".html", content)
             affected_buckets.add(row["bucket"])
             affected_prefixes.add(repo_prefix(repo))
-            processed.append((repo, int(row["generation"] or 0)))
+            processed.append(
+                (repo, int(row["generation"] or 0) + (1 if quarantined_selected else 0))
+            )
         if (
             processed
             or full
@@ -1373,7 +1677,9 @@ class Publisher:
             or not search_index_healthy
         ):
             self._rebuild_legacy_search(affected_buckets, refs, full, now=now)
-            search_doc = self._rebuild_search_v1(affected_prefixes, now=now)
+            search_doc = self._rebuild_search_v1(
+                affected_prefixes, now=now, force_full=not search_index_healthy
+            )
             self._write("index.html", INDEX.encode())
             self._write(
                 "llms.txt",
@@ -1469,7 +1775,7 @@ def page(
     parts = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width,initial-scale=1">',
-        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; img-src \'self\'; connect-src \'self\'; base-uri \'none\'; form-action \'none\'">',
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'\">",
         f"<title>RepoBeagle · {esc(repo)}</title>{STYLE}</head><body>",
         '<a class="skip" href="#main">Skip to content</a>',
         '<header><a href="/">RepoBeagle</a> <span class="muted">continuous security evidence</span></header>',
@@ -1480,7 +1786,7 @@ def page(
     host = view.get("host")
     if provider or host:
         parts.append(
-            f"<p class=\"identity\">Provider <strong>{esc(provider or 'unknown')}</strong> · host <code>{esc(host or 'unknown')}</code></p>"
+            f'<p class="identity">Provider <strong>{esc(provider or "unknown")}</strong> · host <code>{esc(host or "unknown")}</code></p>'
         )
     if sha:
         parts.append(
@@ -1497,7 +1803,7 @@ def page(
         + (f" ({esc(view.get('status_reason'))})" if view.get("status_reason") else "")
         + "</p>"
     )
-    parts.append(f"<p class=\"next\"><strong>Next step:</strong> {esc(_next_step(view))}</p>")
+    parts.append(f'<p class="next"><strong>Next step:</strong> {esc(_next_step(view))}</p>')
     if view.get("status") == "pending":
         parts.append(
             "<p>Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>"
@@ -1505,7 +1811,7 @@ def page(
     if current:
         coverage = current.get("coverage") or {}
         parts.append(
-            f"<section aria-labelledby=\"current\"><h2 id=\"current\">Current assessment</h2>"
+            f'<section aria-labelledby="current"><h2 id="current">Current assessment</h2>'
             f"<p>Current assessment {esc(current.get('risk'))} · {esc(current.get('action'))} · {esc(current.get('outcome'))}</p>"
             f"<p>Scanned {esc(current.get('scanned_at'))} · "
             f"{'complete' if coverage.get('report_complete') else 'partial'} coverage · "
@@ -1514,10 +1820,10 @@ def page(
         )
         evidence = current.get("evidence") or {}
         parts.append(
-            f"<p><a href=\"/{esc(evidence.get('path'))}\">Report JSON</a> · "
-            f"<a href=\"/{esc(evidence.get('bundle_path'))}\">Signature bundle</a> · "
-            f"<a href=\"/{esc(evidence.get('api'))}\">Read model JSON</a></p>"
-            "<p class=\"verify\"><strong>Verification:</strong> verify the bundle with the approved RepoBeagle "
+            f'<p><a href="/{esc(evidence.get("path"))}">Report JSON</a> · '
+            f'<a href="/{esc(evidence.get("bundle_path"))}">Signature bundle</a> · '
+            f'<a href="/{esc(evidence.get("api"))}">Read model JSON</a></p>'
+            '<p class="verify"><strong>Verification:</strong> verify the bundle with the approved RepoBeagle '
             "trust policy before relying on these bytes. A valid signature proves provenance and integrity "
             "under that policy, not that the model is benign.</p></section>"
         )
@@ -1536,14 +1842,10 @@ def page(
                 location += f":{item['line']}"
             evidence_text = item.get("message") or item.get("meaning")
             parts.append(
-                "<article class=\"finding\">"
+                '<article class="finding">'
                 f"<h3>{esc(item.get('severity') or 'unknown')} · {esc(item.get('title') or item.get('rule') or 'finding')}</h3>"
                 f"<p>Rule {esc(item.get('rule') or item.get('id') or 'unknown')}"
-                + (
-                    f" · tool <code>{esc(item.get('tool'))}</code>"
-                    if item.get("tool")
-                    else ""
-                )
+                + (f" · tool <code>{esc(item.get('tool'))}</code>" if item.get("tool") else "")
                 + (f" · location <code>{esc(location)}</code>" if location else "")
                 + "</p>"
                 + (
@@ -1585,7 +1887,9 @@ def page(
     parts.append("</section>")
     # Scanner diagnostics separate from findings.
     coverage = view.get("coverage") or (current.get("coverage") if current else None)
-    parts.append('<section aria-labelledby="diagnostics"><h2 id="diagnostics">Scanner diagnostics</h2>')
+    parts.append(
+        '<section aria-labelledby="diagnostics"><h2 id="diagnostics">Scanner diagnostics</h2>'
+    )
     if coverage:
         parts.append(
             f"<p>Report completeness: {'complete' if coverage.get('report_complete') else 'partial'} · "
@@ -1596,7 +1900,9 @@ def page(
         parts.append("<p>No scanner diagnostics available for this revision.</p>")
     parts.append("</section>")
     # Changes since previous comparable scan.
-    parts.append('<section aria-labelledby="changes"><h2 id="changes">Changes since previous comparable scan</h2>')
+    parts.append(
+        '<section aria-labelledby="changes"><h2 id="changes">Changes since previous comparable scan</h2>'
+    )
     if previous and current:
         diffs = []
         for key, label in (
@@ -1610,8 +1916,11 @@ def page(
             if old != new:
                 diffs.append(f"{label}: {esc(old or 'none')} → {esc(new or 'none')}")
         parts.append(
-            "<p>Previous revision " + esc(previous.get("sha")) + " ("
-            + esc(previous.get("scanned")) + "). "
+            "<p>Previous revision "
+            + esc(previous.get("sha"))
+            + " ("
+            + esc(previous.get("scanned"))
+            + "). "
             + ("; ".join(diffs) if diffs else "No change in risk, action or outcome.")
             + "</p>"
         )
@@ -1633,7 +1942,9 @@ def page(
     )
     parts.append("<dl>")
     for key, label in labels:
-        parts.append(f"<dt>{esc(label)}</dt><dd>{esc(weight.get(key) or 'Not reported by scanner')}</dd>")
+        parts.append(
+            f"<dt>{esc(label)}</dt><dd>{esc(weight.get(key) or 'Not reported by scanner')}</dd>"
+        )
     parts.append("</dl>")
     parts.append(
         "<p>Downloading a file, loading it into a framework and executing repository code are distinct risks. "
@@ -1650,10 +1961,7 @@ def page(
             f'· Missing checks {esc(", ".join(json.loads(r["missing"])) or "none")} · <a href="/{path}">Report</a> · '
             f'<a href="/{path[:-5]}.sigstore.json">Signature</a></p>'
         )
-    parts.extend(
-        f'<a href="/{esc(name)}">History {i + 1}</a> '
-        for i, name in enumerate(chunks)
-    )
+    parts.extend(f'<a href="/{esc(name)}">History {i + 1}</a> ' for i, name in enumerate(chunks))
     parts.append("</section>")
     if public_report and public_report.get("limitations"):
         parts.append('<section aria-labelledby="limits"><h2 id="limits">Limitations</h2><ul>')

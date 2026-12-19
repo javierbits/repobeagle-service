@@ -52,15 +52,18 @@ release_root=""
 data_real_root=""
 data_fd=""
 release_fd=""
+release_dir_fd=""
+created_log=""
+curated_was_empty=0
+curated_marker_meta=""
 
 has_systemctl() {
   command -v systemctl >/dev/null 2>&1
 }
 
 capture_timer_state() {
-  timer_state_file="$data_dir/.timer-state-$$"
+  timer_state_file=$(mktemp "$data_dir/.timer-state-XXXXXX") || return 1
   if has_systemctl; then
-    : > "$timer_state_file"
     for timer in "${timer_units[@]}"; do
       active=$(systemctl --user is-active "$timer" 2>/dev/null || true)
       enabled=$(systemctl --user is-enabled "$timer" 2>/dev/null || true)
@@ -69,12 +72,28 @@ capture_timer_state() {
   fi
 }
 
+stop_units_tolerate_missing() {
+  local unit state rc=0
+  for unit in "$@"; do
+    if ! systemctl --user stop "$unit" >/dev/null 2>&1; then
+      state=$(systemctl --user show "$unit" -p LoadState --value 2>/dev/null || true)
+      if [[ "$state" != "not-found" && "$state" != "masked" ]]; then
+        rc=1
+      fi
+    fi
+  done
+  return "$rc"
+}
+
 restore_previous_timers() {
   local rc=0
   if has_systemctl && [[ -n "$timer_state_file" && -f "$timer_state_file" ]]; then
     systemctl --user daemon-reload >/dev/null 2>&1 || rc=1
     while IFS=$'\t' read -r unit active enabled; do
       [[ -n "$unit" ]] || continue
+      if [[ "$enabled" == "not-found" || "$active" == "unknown" ]]; then
+        continue
+      fi
       if [[ "$enabled" == "enabled" ]]; then
         systemctl --user enable "$unit" >/dev/null 2>&1 || rc=1
       else
@@ -86,6 +105,9 @@ restore_previous_timers() {
         systemctl --user stop "$unit" >/dev/null 2>&1 || rc=1
       fi
     done < "$timer_state_file"
+    if [[ $rc -ne 0 ]]; then
+      stop_units_tolerate_missing "${timer_units[@]}" "${service_units[@]}" || true
+    fi
   fi
   if [[ -n "$timer_state_file" ]]; then
     rm -f "$timer_state_file"
@@ -96,7 +118,7 @@ restore_previous_timers() {
 quiesce_for_compensation() {
   local unit status
   if has_systemctl; then
-    if ! systemctl --user stop "${timer_units[@]}" "${service_units[@]}"; then
+    if ! stop_units_tolerate_missing "${timer_units[@]}" "${service_units[@]}"; then
       return 1
     fi
     for unit in "${service_units[@]}"; do
@@ -174,6 +196,68 @@ verify_data_root_fd() {
 open_release_root_fd() {
   exec {release_fd}<"$release_root" || return 1
   verify_release_root_fd
+}
+
+verify_named_release_fd() {
+  local name=$1 dir_fd=$2
+  python3 - "$release_fd" "$name" "$dir_fd" <<'PY'
+import os
+import sys
+
+root_fd, name, dir_fd = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+try:
+    path_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+except OSError:
+    raise SystemExit("release directory changed during validation")
+try:
+    if not os.path.samestat(os.fstat(dir_fd), os.fstat(path_fd)):
+        raise SystemExit("release directory changed during validation")
+finally:
+    os.close(path_fd)
+PY
+}
+
+rollback_bound() {
+  local target=$1 fd digest rc
+  exec {fd}<"$release_root/$target" || return 1
+  if ! verify_named_release_fd "$target" "$fd"; then
+    exec {fd}<&- 2>/dev/null || true
+    return 1
+  fi
+  digest=$(release_manifest_digest "/proc/self/fd/$fd") || {
+    exec {fd}<&- 2>/dev/null || true
+    return 1
+  }
+  python3 -m rb_service.deploy rollback "$data_dir" "$target" \
+    --expected-manifest-digest "$digest" --expected-fd "$fd" >/dev/null 2>&1
+  rc=$?
+  exec {fd}<&- 2>/dev/null || true
+  return "$rc"
+}
+
+verify_release_dir_fd() {
+  local name=$1
+  python3 - "$release_fd" "$name" "$release_dir_fd" <<'PY'
+import os
+import sys
+
+root_fd, name, dir_fd = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+try:
+    path_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+except OSError:
+    raise SystemExit("release directory changed during validation")
+try:
+    if not os.path.samestat(os.fstat(dir_fd), os.fstat(path_fd)):
+        raise SystemExit("release directory changed during validation")
+finally:
+    os.close(path_fd)
+PY
+}
+
+open_release_dir_fd() {
+  local name=$1
+  exec {release_dir_fd}<"$release_root/$name" || return 1
+  verify_release_dir_fd "$name"
 }
 
 open_data_root_fd() {
@@ -274,47 +358,103 @@ PY
 }
 
 copy_release_file() {
-  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+  python3 - "$release_dir_fd" "$1" "$2" "$created_log" <<'PY'
 import os
 import shutil
 import sys
+import tempfile
 
-fd, rid, rel, dest = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-src = os.path.join(f"/proc/self/fd/{fd}", rid, rel)
-shutil.copyfile(src, dest)
-os.chmod(dest, 0o600)
+fd, rel, dest, log = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+src = os.path.join(f"/proc/self/fd/{fd}", rel)
+parent = os.path.dirname(os.path.abspath(dest))
+if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isfile(dest)):
+    raise SystemExit("unsafe destination: " + dest)
+existed = os.path.lexists(dest)
+tmp_fd, tmp = tempfile.mkstemp(prefix=".copy-", dir=parent)
+try:
+    with os.fdopen(tmp_fd, "wb") as out, open(src, "rb") as inp:
+        shutil.copyfileobj(inp, out)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dest)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+if not existed and log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(os.path.abspath(dest) + "\n")
 PY
 }
 
 copy_release_glob() {
-  python3 - "$release_fd" "$release_id" "$1" "$2" <<'PY'
+  python3 - "$release_dir_fd" "$1" "$2" "$created_log" <<'PY'
 import glob
 import os
 import shutil
 import sys
+import tempfile
 
-fd, rid, pattern, dest_dir = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-base = os.path.join(f"/proc/self/fd/{fd}", rid)
+fd, pattern, dest_dir, log = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+base = f"/proc/self/fd/{fd}"
 matches = sorted(glob.glob(os.path.join(base, pattern)))
 if not matches:
     raise SystemExit("missing release files: " + pattern)
 for src in matches:
     dest = os.path.join(dest_dir, os.path.basename(src))
-    if os.path.exists(dest):
+    if os.path.islink(dest) or (os.path.lexists(dest) and not os.path.isfile(dest)):
+        raise SystemExit("unsafe destination: " + dest)
+    if os.path.lexists(dest):
         continue
-    shutil.copyfile(src, dest)
-    os.chmod(dest, 0o600)
+    tmp_fd, tmp = tempfile.mkstemp(prefix=".copy-", dir=dest_dir)
+    try:
+        with os.fdopen(tmp_fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    if log:
+        with open(log, "a", encoding="utf-8") as handle:
+            handle.write(os.path.abspath(dest) + "\n")
+PY
+}
+
+remove_created_files() {
+  if [[ -z "$created_log" || ! -f "$created_log" ]]; then
+    return 0
+  fi
+  python3 - "$data_dir" "$created_log" <<'PY'
+import os
+import sys
+
+data = os.path.realpath(sys.argv[1])
+log = sys.argv[2]
+tools = os.path.join(data, "tools") + os.sep
+curated = os.path.join(data, "curated.commit")
+for line in open(log, encoding="utf-8"):
+    raw = line.strip()
+    if not raw or os.path.islink(raw):
+        continue
+    path = os.path.realpath(raw)
+    if path != curated and not path.startswith(tools):
+        continue
+    if not os.path.isfile(path):
+        continue
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 PY
 }
 
 stop_timers() {
   if has_systemctl; then
     timers_stopped=1
-    if ! systemctl --user stop "${timer_units[@]}"; then
+    if ! stop_units_tolerate_missing "${timer_units[@]}"; then
       echo "failed to stop service timers" >&2
       return 1
     fi
-    if ! systemctl --user stop "${service_units[@]}"; then
+    if ! stop_units_tolerate_missing "${service_units[@]}"; then
       echo "failed to stop service units" >&2
       return 1
     fi
@@ -363,6 +503,54 @@ restore_runtime_from_backup() {
   fi
 }
 
+release_manifest_digest() {
+  python3 - "$1" <<'PY'
+import hashlib
+import pathlib
+import sys
+
+print(hashlib.sha256((pathlib.Path(sys.argv[1]) / "release.json").read_bytes()).hexdigest())
+PY
+}
+
+restore_empty_curated() {
+  python3 - "$data_dir/curated.commit" "$curated_marker_meta" <<'PY'
+import os
+import sys
+import tempfile
+
+path, meta = sys.argv[1], sys.argv[2]
+if os.path.islink(path):
+    raise SystemExit("curated.commit must not be a symlink")
+mode, uid, gid, atime_ns, mtime_ns = 0o600, None, None, None, None
+if meta:
+    parts = meta.split("\t")
+    if len(parts) != 5:
+        raise SystemExit("invalid curated.commit metadata")
+    mode = int(parts[0], 8)
+    uid, gid = int(parts[1]), int(parts[2])
+    atime_ns, mtime_ns = int(parts[3]), int(parts[4])
+parent = os.path.dirname(os.path.abspath(path))
+fd, tmp = tempfile.mkstemp(prefix=".curated-", dir=parent)
+try:
+    os.close(fd)
+    if uid is not None and gid is not None:
+        os.chown(tmp, uid, gid)
+        restored = os.stat(tmp)
+        if restored.st_uid != uid or restored.st_gid != gid:
+            raise SystemExit("curated.commit ownership restoration failed")
+    os.chmod(tmp, mode)
+    if os.stat(tmp).st_mode & 0o7777 != mode:
+        raise SystemExit("curated.commit mode restoration failed")
+    if atime_ns is not None and mtime_ns is not None:
+        os.utime(tmp, ns=(atime_ns, mtime_ns))
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+PY
+}
+
 cleanup() {
   rc=$?
   trap - EXIT
@@ -373,7 +561,17 @@ cleanup() {
   fi
   if [[ $rc -ne 0 && $timers_stopped -eq 1 ]]; then
     if [[ $switched -eq 1 ]]; then
-      if quiesce_for_compensation; then
+      compensatable=1
+      if [[ "$cmd" == "rollback" ]]; then
+        if [[ -z "$release_fd" || -z "$rollback_previous_release" ]] || ! release_exists_fd "$rollback_previous_release"; then
+          compensatable=0
+        fi
+      else
+        if [[ -z "$release_fd" || -z "$previous_release" ]] || ! release_exists_fd "$previous_release"; then
+          compensatable=0
+        fi
+      fi
+      if [[ $compensatable -eq 1 ]] && quiesce_for_compensation; then
         if [[ "$cmd" == "rollback" ]]; then
           if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
             python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
@@ -381,43 +579,59 @@ cleanup() {
           if [[ -n "$rollback_dir" && -d "$rollback_dir" ]]; then
             python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
           fi
-          if [[ -n "$release_fd" && -n "$rollback_previous_release" ]] && release_exists_fd "$rollback_previous_release"; then
-            python3 -m rb_service.deploy rollback "$data_dir" "$rollback_previous_release" >/dev/null 2>&1 || safe_to_restart=0
-          else
-            safe_to_restart=0
-          fi
+          rollback_bound "$rollback_previous_release" || safe_to_restart=0
         else
-          if [[ -z "$release_fd" || -z "$previous_release" ]] || ! release_exists_fd "$previous_release"; then
-            safe_to_restart=0
-          else
-            if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
-              python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
-            fi
-            python3 -m rb_service.deploy rollback "$data_dir" "$previous_release" >/dev/null 2>&1 || safe_to_restart=0
-            if [[ $migration_done -eq 1 && -n "$backup_path" ]]; then
-              restore_runtime_from_backup || safe_to_restart=0
-            fi
+          if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+            python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
+          fi
+          rollback_bound "$previous_release" || safe_to_restart=0
+          if [[ $safe_to_restart -eq 1 && $migration_done -eq 1 && -n "$backup_path" ]]; then
+            restore_runtime_from_backup || safe_to_restart=0
+          fi
+        fi
+        if [[ $safe_to_restart -eq 1 ]]; then
+          if [[ -n "$created_log" ]]; then
+            remove_created_files || safe_to_restart=0
+          fi
+          if [[ "$curated_was_empty" -eq 1 ]]; then
+            restore_empty_curated || safe_to_restart=0
           fi
         fi
         if [[ $safe_to_restart -eq 1 ]]; then
           restore_previous_timers >/dev/null 2>&1 || safe_to_restart=0
         fi
       else
-        echo "could not confirm writer quiescence; skipping live compensation" >&2
+        if [[ $compensatable -eq 1 ]]; then
+          echo "could not confirm writer quiescence; skipping live compensation" >&2
+        fi
         safe_to_restart=0
       fi
     else
-      if [[ -n "$units_backup_file" && -f "$units_backup_file" ]]; then
+      if [[ -n "$created_log" || "$curated_was_empty" -eq 1 ]]; then
+        if ! quiesce_for_compensation; then
+          echo "could not confirm writer quiescence; skipping live compensation" >&2
+          safe_to_restart=0
+        fi
+      fi
+      if [[ $safe_to_restart -eq 1 && -n "$units_backup_file" && -f "$units_backup_file" ]]; then
         python3 -m rb_service.deploy restore-units "$units_backup_file" "$units" >/dev/null 2>&1 || safe_to_restart=0
       fi
-      if [[ "$cmd" == "rollback" && -n "$rollback_dir" && -d "$rollback_dir" ]]; then
+      if [[ $safe_to_restart -eq 1 && "$cmd" == "rollback" && -n "$rollback_dir" && -d "$rollback_dir" ]]; then
         python3 -m ops.restore --restore-previous "$rollback_dir" --data-dir "$data_dir" >/dev/null 2>&1 || safe_to_restart=0
       fi
-      if [[ "$cmd" == "upgrade" && $migration_done -eq 1 && -n "$backup_path" ]]; then
+      if [[ $safe_to_restart -eq 1 && "$cmd" == "upgrade" && $migration_done -eq 1 && -n "$backup_path" ]]; then
         if restore_runtime_from_backup; then
           echo "restored pre-migration data after failed upgrade" >&2
         else
           safe_to_restart=0
+        fi
+      fi
+      if [[ $safe_to_restart -eq 1 ]]; then
+        if [[ -n "$created_log" ]]; then
+          remove_created_files || safe_to_restart=0
+        fi
+        if [[ "$curated_was_empty" -eq 1 ]]; then
+          restore_empty_curated || safe_to_restart=0
         fi
       fi
       if [[ $safe_to_restart -eq 1 ]]; then
@@ -430,6 +644,9 @@ cleanup() {
   elif [[ $rc -eq 0 ]]; then
     if [[ -n "$timer_state_file" ]]; then rm -f "$timer_state_file"; fi
     if [[ -n "$units_backup_file" ]]; then rm -f "$units_backup_file"; fi
+  fi
+  if [[ -n "$created_log" ]]; then
+    rm -f "$created_log"
   fi
   exit "$rc"
 }
@@ -483,14 +700,25 @@ case "$cmd" in
     check_release_slot "$release_id" || exit 1
     move_release_fd "$staging_name" "$release_id"
     staging_name=""
-    release="/proc/self/fd/$release_fd/$release_id"
+    open_release_dir_fd "$release_id" || exit 1
+    release="$release_root/$release_id"
+    release_fd_path="/proc/self/fd/$release_dir_fd"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy verify "$release"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy check-spec "$release" "$data_dir/spec.json"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy render-units "$release/ops" "$data_dir" >/dev/null
     previous_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
       python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
     modes_before=0
     [[ -f "$data_dir/modes.json" ]] && modes_before=1
+    for guarded in modes.json tools curated.commit writer.lock; do
+      if [[ -L "$data_dir/$guarded" ]]; then
+        echo "$guarded must not be a symlink" >&2
+        exit 1
+      fi
+    done
     capture_timer_state
     stop_timers
     exec 9>"$data_dir/writer.lock"
@@ -510,7 +738,7 @@ case "$cmd" in
     }
     schema_before=$(schema_version)
     migration_done=1
-    python3 - "$data_dir/state.sqlite3" "$release" <<'PY'
+    python3 - "$data_dir/state.sqlite3" "$release_fd_path" <<'PY'
 import sys
 
 sys.path.insert(0, sys.argv[2])
@@ -555,16 +783,55 @@ deploy.record_upgrade(
 PY
     units_backup_file="$data_dir/.units-backup-$release_id-$$.json"
     mkdir -p "$units"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy install-units "$release/ops" "$units" "$data_dir" \
       --backup-file "$units_backup_file" >/dev/null
+    created_log=$(mktemp "$data_dir/.upgrade-created-XXXXXX") || exit 1
     [[ -f "$data_dir/modes.json" ]] || copy_release_file "ops/modes.example.json" "$data_dir/modes.json"
     mkdir -p "$data_dir/tools"
     copy_release_glob "ops/tools/index-*.txt" "$data_dir/tools"
     if [[ ! -s "$data_dir/curated.commit" ]]; then
-      printf '%s\n' "$commit" > "$data_dir/curated.commit"
-      chmod 600 "$data_dir/curated.commit"
+      if [[ -e "$data_dir/curated.commit" ]]; then
+        curated_was_empty=1
+        curated_marker_meta=$(python3 - "$data_dir/curated.commit" <<'PY'
+import os
+import sys
+
+st = os.stat(sys.argv[1])
+print(
+    f"{st.st_mode & 0o7777:o}\t{st.st_uid}\t{st.st_gid}\t"
+    f"{st.st_atime_ns}\t{st.st_mtime_ns}"
+)
+PY
+) || exit 1
+      fi
+      python3 - "$data_dir/curated.commit" "$commit" "$created_log" <<'PY'
+import os
+import sys
+import tempfile
+
+path, commit, log = sys.argv[1:]
+if os.path.islink(path) or (os.path.lexists(path) and not os.path.isfile(path)):
+    raise SystemExit("unsafe curated.commit destination")
+existed = os.path.lexists(path)
+fd, tmp = tempfile.mkstemp(prefix=".curated-", dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(commit.encode() + b"\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+if not existed and log:
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(path + "\n")
+PY
     fi
-    python3 -m rb_service.deploy switch "$data_dir" "$release_id"
+    expected_manifest_digest=$(release_manifest_digest "$release_fd_path") || exit 1
+    python3 -m rb_service.deploy switch "$data_dir" "$release_id" \
+      --expected-manifest-digest "$expected_manifest_digest" \
+      --expected-fd "$release_dir_fd"
     switched=1
     disable_pilot_timer
     flock -u 9
@@ -582,13 +849,17 @@ PY
       echo "unknown release: $release_id" >&2
       exit 1
     }
+    open_release_dir_fd "$release_id" || exit 1
     [[ -n "${RB_BACKUP_SIGNING_KEY:-}" ]] || {
       echo "rollback requires RB_BACKUP_SIGNING_KEY to verify the backup" >&2
       exit 1
     }
-    target_release="/proc/self/fd/$release_fd/$release_id"
+    target_release="$release_root/$release_id"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy verify "$target_release" >/dev/null
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy check-spec "$target_release" "$data_dir/spec.json"
+    verify_release_dir_fd "$release_id" || exit 1
     python3 -m rb_service.deploy render-units "$target_release/ops" "$data_dir" >/dev/null
     current_release=$(python3 -m rb_service.deploy current-release "$data_dir" | \
       python3 -c 'import json,sys; print(json.load(sys.stdin)["release_id"] or "")')
@@ -628,6 +899,12 @@ print(
 PY
 )
     IFS=$'\t' read -r backup_path schema_before schema_after modes_before backup_inventory_digest <<<"$record_line"
+    for guarded in modes.json tools curated.commit writer.lock; do
+      if [[ -L "$data_dir/$guarded" ]]; then
+        echo "$guarded must not be a symlink" >&2
+        exit 1
+      fi
+    done
     capture_timer_state
     stop_timers
     exec 9>"$data_dir/writer.lock"
@@ -650,9 +927,14 @@ PY
       'import json,sys; print(json.load(sys.stdin).get("rollback_dir") or "")')
     units_backup_file="$data_dir/.units-backup-rollback-$$.json"
     mkdir -p "$units"
+    verify_release_dir_fd "$release_id" || exit 1
+    release_fd_path="/proc/self/fd/$release_dir_fd"
+    expected_manifest_digest=$(release_manifest_digest "$release_fd_path") || exit 1
     python3 -m rb_service.deploy install-units "$target_release/ops" "$units" "$data_dir" \
       --backup-file "$units_backup_file" >/dev/null
-    python3 -m rb_service.deploy rollback "$data_dir" "$release_id"
+    python3 -m rb_service.deploy rollback "$data_dir" "$release_id" \
+      --expected-manifest-digest "$expected_manifest_digest" \
+      --expected-fd "$release_dir_fd"
     switched=1
     if [[ "$modes_before" -eq 0 && ! -f "$backup_path/modes.json" ]]; then
       rm -f "$data_dir/modes.json"

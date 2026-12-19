@@ -2,7 +2,7 @@
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
 Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#53
-(issues #43–#45 closed) are on main; main has 303 offline tests passing on
+(issues #43–#45 closed) are on main; main has 315 offline tests passing on
 Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
 cutover, DNS/TLS change, paid infrastructure or live notification channel was
 performed; the service host
@@ -288,6 +288,35 @@ branches before this handback:
 - **Twenty-ninth Codex review findings:** `select_assessment` rejects
   fractional or non-integer attempt IDs and head generations without persisting
   selected evidence.
+- **Final review hardening (18 December 2026):** public finding projection
+  redacts generic credential assignments (quoted, prefixed, structured JSON,
+  authorization headers and numeric values), email addresses and absolute,
+  colon-prefixed and spaced Windows/file URI paths; search-index validation
+  checks document shape, shard digests, entry field types, prefix membership,
+  nested counts, exact shard sets and authoritative catalog coverage before
+  incremental rebuilds, repairs corrupt unaffected shards and omits assessment
+  fields from stale search entries; search status/freshness/availability fields
+  are type-checked before membership, malformed rehashed shards and empty
+  indexes rebuild on no-op renders, and regression coverage exercises list and
+  object values for all three fields; previously projected public evidence is
+  digest-checked before rendering and before constructing public views, unsafe
+  or tampered evidence is quarantined out of the public tree with
+  digest-preserving private copies and conflict preservation, incremental
+  renders publish pending status immediately, rendered snapshots retain their
+  generation so concurrent observations stay dirty, and renderer invalidation
+  rewrites pages; Windows/UNC path redaction covers spaced terminal components
+  and filename punctuation; direct and bound switch/rollback always pin an
+  internal directory descriptor through activation; upgrade tolerates
+  not-loaded systemd units, pins and revalidates the verified release
+  directory, binds switch and rollback (including compensation) to both
+  directory identity and expected manifest bytes, rejects symlinked runtime
+  destinations, copies atomically, waits for compensation eligibility and
+  quiescence before removing created files, and restores empty curated markers
+  with original full mode (including special bits), ownership and
+  access/modification timestamps; install resolves its repository root and
+  rejects
+  symlinked runtime directories; mobile smoke rejects option-like targets and
+  supports disabling the Chromium sandbox.
 
 ## 3. Test results and CI status
 
@@ -327,7 +356,7 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 ### Original offline snapshot
 
-- Local full suite after final edits: **303 tests passed on main on Python 3.11
+- Local full suite after final edits: **315 tests passed on Python 3.11
   and 3.12** after PRs #46–#53 (original stack snapshot: 272 tests;
   `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall
@@ -380,6 +409,9 @@ See `docs/measurements.md`. Summary:
   932 MiB peak RSS) / 0.195 s (100k, 357 SQL, 341 rows examined, 911 MiB peak
   RSS). A change still loads the affected legacy bucket and search prefix
   (worst-case prefix distributions grow with catalog size; no O(1) claim).
+  Final review hardening added shard-content validation to each render; no-op
+  was re-measured at 1k (0.003 s) and 10k (0.0249 s), while the 100k row above
+  predates that validation and was not re-run.
 
 ## 5. What is actually deployed and running
 

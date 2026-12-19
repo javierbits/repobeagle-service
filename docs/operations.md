@@ -64,7 +64,15 @@ SQLite with the new release code, records a private deployment record under
 before/after and modes presence), installs transactionally rendered unit files
 for the selected data directory, copies missing curated lists and writes
 `curated.commit` when absent, then atomically replaces the `current` symlink
-and restarts the safe timers. Automatic curated import uses the separate
+and restarts the safe timers. The upgrade tolerates timers/services not loaded
+on a fresh host, pins the verified release directory descriptor, revalidates
+it before use, binds switch and rollback to both directory identity and
+expected manifest bytes (including compensation rollbacks), rejects symlinked
+runtime destinations, writes copies atomically, waits for compensation
+eligibility and confirmed quiescence before removing files created by a failed
+upgrade, and restores pre-existing empty curated markers with original
+metadata. Automatic
+curated import uses the separate
 bootstrap integration (#48). Timer startup failures are visible; failures
 before or after the switch attempt compensating restoration of units, data,
 release pointer and previously active timers. Compensation first requires

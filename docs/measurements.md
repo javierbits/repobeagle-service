@@ -69,6 +69,11 @@ approximated by event fields, not full provider API simulation.
 | 10,000 | 93.431 s | 50,324 (109.4 MB) | 0 | 0.0026 s / 0 / 3 | 0.076 s | 11 files (109 KiB) / 1 / 54 / 38 rows | 932 MiB |
 | 100,000 | 1,094.67 s | 500,504 (1.01 GiB) | 0 | 0.024 s / 0 / 3 | 0.195 s | 11 files (398 KiB) / 1 / 357 / 341 rows | 911 MiB |
 
+Final review hardening added shard-content validation to each render. No-op was
+re-measured after that change at 1,000 repositories (0.003 s, 0 writes, 3 SQL)
+and 10,000 repositories (0.0249 s, 0 writes, 3 SQL); the 100,000 row above
+predates this validation and was not re-run.
+
 These rows were re-measured 18 December after PR #52 removed the per-repository
 `_as_of()` scan and invalidated stale history/immutable rewrites. The previous
 100k run took 2,878.58 s; the current 100k fixture (`ops/bench_render.py
@@ -95,7 +100,7 @@ to schema 1 with the same counts.
 
 - Baseline (handoff snapshot): 25 tests passing on Python 3.11 and 3.12.
 - Original handoff after PRs A–I plus hardening: 272 tests passing on Python 3.11 and
-  3.12 locally; current main after PRs #46–#53: 303 tests passing on both
+  3.12 locally; current branch after PRs #46–#53 and final review hardening: 315 tests passing on both
   interpreters (`python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`).
 - Use `gh pr checks NUMBER` or `gh run list --branch main` for current CI results.
