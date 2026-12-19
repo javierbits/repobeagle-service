@@ -671,7 +671,8 @@ def run_role(role: str, root: str | Path, *, mode_file: str | Path | None = None
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "role", choices=["discovery", "admission", "worker", "staging", "deploy", "health"]
+        "role",
+        choices=["discovery", "admission", "worker", "staging", "deploy", "live", "health"],
     )
     parser.add_argument("--root", required=True, type=Path)
     parser.add_argument("--mode-file", type=Path)
@@ -732,6 +733,16 @@ def main(argv: list[str] | None = None) -> int:
             account_id=args.account_id,
             project=args.project,
             branch=args.branch,
+            token_file=args.token_file,
+            state_file=args.deploy_state,
+            force=args.force,
+        )
+    elif args.role == "live":
+        if not args.account_id or not args.project or args.token_file is None:
+            parser.error("live requires --account-id, --project and --token-file")
+        kwargs.update(
+            account_id=args.account_id,
+            project=args.project,
             token_file=args.token_file,
             state_file=args.deploy_state,
             force=args.force,
