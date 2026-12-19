@@ -513,6 +513,21 @@ class ReadModelTests(unittest.TestCase):
                 ["my (private) file.txt", "(private)", "file.txt"],
                 True,
             ),
+            r"C:\Users\alice\Sam's private file.txt": (
+                "<path>",
+                ["Sam's private file.txt", "private file.txt"],
+                True,
+            ),
+            r"\\fileserver\share\Sam's private file.txt": (
+                "<path>",
+                ["Sam's private file.txt", "private file.txt"],
+                True,
+            ),
+            r"C:\Users\alice\Sam`s private file.txt": (
+                "<path>",
+                ["Sam`s private file.txt", "private file.txt"],
+                True,
+            ),
             "alice@example.com": ("<email>", ["alice@example.com"], True),
         }
         for snippet, (expected, leaks, publishable) in cases.items():
