@@ -27,7 +27,8 @@ MAX_ASSET_SIZE = 25 * 1024 * 1024
 MAX_BUCKET_BYTES = 32 * 1024 * 1024
 MAX_BUCKET_FILES = 1_000
 IGNORED_FILES = {"_headers", "_redirects", "_routes.json", "_worker.js"}
-IGNORED_DIRS = {".git", ".wrangler", "node_modules", "functions", "search", "manifests"}
+IGNORED_DIRS = {".git", ".wrangler", "node_modules", "functions"}
+LEGACY_ROOT_DIRS = {"search", "manifests"}
 
 
 class CloudflareError(RuntimeError):
@@ -82,6 +83,8 @@ def collect_site(
             if child.is_symlink():
                 raise ValueError("site contains a symlinked directory")
             if name in IGNORED_DIRS:
+                dirs.remove(name)
+            elif current_path == root and name in LEGACY_ROOT_DIRS:
                 dirs.remove(name)
         for name in sorted(names):
             child = current_path / name

@@ -177,10 +177,13 @@ class CloudflareDeployTests(unittest.TestCase):
         (self.site / "manifests").mkdir()
         (self.site / "manifests/old.json").write_text("{}")
         (self.site / "manifest.json").write_text("{}")
+        (self.site / "v1/search").mkdir()
+        (self.site / "v1/search/shard.json").write_text("[]")
         files, _, _, _ = cfdeploy.collect_site(self.site)
         paths = {item["path"] for item in files}
         self.assertIn("index.html", paths)
         self.assertIn("v1/pipeline.json", paths)
+        self.assertIn("v1/search/shard.json", paths)
         self.assertNotIn("manifest.json", paths)
         self.assertFalse(any(path.startswith(("search/", "manifests/")) for path in paths))
 
