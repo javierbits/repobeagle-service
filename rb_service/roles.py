@@ -29,12 +29,13 @@ def role_discovery(
     adapter: Any | None = None,
     now: float | None = None,
     max_pages: int = 3,
+    catalog_pages: int = 0,
     curated_folder: str | Path | None = None,
     curated_commit: str | None = None,
     curated_lookup=None,
     reconcile_limit: int | None = None,
 ) -> dict[str, Any]:
-    """Observe curated sources and recent model listings.  Never enqueues."""
+    """Observe curated sources, recent model listings and the full catalog.  Never enqueues."""
     now = now if now is not None else time.time()
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
     result: dict[str, Any] = {}
@@ -60,6 +61,15 @@ def role_discovery(
             now=now,
             max_pages=max_pages,
         )
+        if catalog_pages > 0:
+            result["catalog"] = discovery.run_sweep(
+                state,
+                adapter,
+                adapter.provider,
+                stream="catalog",
+                now=now,
+                max_pages=catalog_pages,
+            )
     return result
 
 
@@ -548,17 +558,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode-file", type=Path)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--max-pages", type=int, default=3)
+    parser.add_argument("--catalog-pages", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--max-age", type=int, default=1500)
     parser.add_argument("--curated-folder", type=Path)
     parser.add_argument("--curated-commit")
     parser.add_argument("--action")
     parser.add_argument("--max-queue-jobs", type=int)
+    parser.add_argument("--max-provider-share", type=float)
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
     if args.role == "discovery":
+        if args.catalog_pages < 0:
+            parser.error("--catalog-pages must not be negative")
         kwargs.update(
             max_pages=args.max_pages,
+            catalog_pages=args.catalog_pages,
             curated_folder=args.curated_folder,
             curated_commit=args.curated_commit,
         )
@@ -566,12 +582,22 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["limit"] = args.limit or 100
         if args.action:
             kwargs["action"] = args.action
+        config_kwargs: dict[str, Any] = {}
         if args.max_queue_jobs is not None:
             if args.max_queue_jobs < 1:
                 parser.error("--max-queue-jobs must be positive")
-            kwargs["config"] = admission.AdmissionConfig(max_queue_jobs=args.max_queue_jobs)
+            config_kwargs["max_queue_jobs"] = args.max_queue_jobs
+        if args.max_provider_share is not None:
+            if not 0 < args.max_provider_share <= 1:
+                parser.error("--max-provider-share must be in (0, 1]")
+            config_kwargs["max_provider_share"] = args.max_provider_share
+        if config_kwargs:
+            kwargs["config"] = admission.AdmissionConfig(**config_kwargs)
     elif args.role == "worker":
+        if args.workers < 1:
+            parser.error("--workers must be positive")
         kwargs["limit"] = args.limit or 1
+        kwargs["workers"] = args.workers
     elif args.role == "staging":
         kwargs["full"] = args.full
     elif args.role == "health":

@@ -80,14 +80,69 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(self.state.queue_size(), 0)
         self.assertEqual(len(self.state.list_discovery_candidates()), 3)
         # Second sweep starts fresh; same SHAs are new sightings with new sweep id.
-        result2 = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW + 600, max_pages=5)
+        result2 = discovery.run_sweep(
+            self.state, adapter, "huggingface", now=NOW + 600, max_pages=5
+        )
         self.assertEqual(result2["status"], "completed")
         self.assertEqual(len(self.state.list_discovery_candidates(limit=100)), 6)
+
+    def test_catalog_sweep_resumes_dedupes_and_detects_new_revisions(self):
+        pages = {
+            None: ChangePage(
+                records=[record(sha=A, modified=NOW - 10)],
+                next_cursor="page2",
+            ),
+            "page2": ChangePage(
+                records=[record("owner/other", sha=B, modified=NOW - 20)],
+                next_cursor=None,
+            ),
+        }
+        adapter = FakeAdapter(pages)
+        partial = discovery.run_sweep(
+            self.state, adapter, "huggingface", stream="catalog", now=NOW, max_pages=1
+        )
+        self.assertEqual(partial["status"], "incomplete")
+        self.assertEqual(partial["cursor"], "page2")
+        self.assertEqual(partial["candidates"], 1)
+        resumed = discovery.run_sweep(
+            self.state, adapter, "huggingface", stream="catalog", now=NOW + 30, max_pages=3
+        )
+        self.assertEqual(resumed["status"], "completed")
+        self.assertEqual(resumed["candidates"], 1)
+        self.assertEqual(adapter.calls[-1], "page2")
+        rows = self.state.list_discovery_candidates(limit=10)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["source"] for row in rows}, {"catalog"})
+        # A fresh full sweep ignores unchanged repo/SHA pairs.
+        repeat = discovery.run_sweep(
+            self.state, adapter, "huggingface", stream="catalog", now=NOW + 600, max_pages=5
+        )
+        self.assertEqual(repeat["status"], "completed")
+        self.assertEqual(repeat["candidates"], 0)
+        self.assertEqual(repeat["duplicates"], 2)
+        self.assertEqual(len(self.state.list_discovery_candidates(limit=10)), 2)
+        # A changed revision creates one new candidate.
+        pages[None] = ChangePage(
+            records=[record(sha=A, modified=NOW + 700)],
+            next_cursor="page2",
+        )
+        pages["page2"] = ChangePage(
+            records=[record("owner/other", sha=C, modified=NOW + 690)],
+            next_cursor=None,
+        )
+        changed = discovery.run_sweep(
+            self.state, adapter, "huggingface", stream="catalog", now=NOW + 700, max_pages=5
+        )
+        self.assertEqual(changed["status"], "completed")
+        self.assertEqual(changed["candidates"], 2)
+        self.assertEqual(len(self.state.list_discovery_candidates(limit=10)), 4)
 
     def test_page_cap_resume_and_replay_idempotence(self):
         pages = {
             None: ChangePage(records=[record(sha=A, modified=NOW - 10)], next_cursor="page2"),
-            "page2": ChangePage(records=[record("owner/other", sha=B, modified=NOW - 20)], next_cursor=None),
+            "page2": ChangePage(
+                records=[record("owner/other", sha=B, modified=NOW - 20)], next_cursor=None
+            ),
         }
         adapter = FakeAdapter(pages)
         partial = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW, max_pages=1)
@@ -124,27 +179,41 @@ class DiscoveryTests(unittest.TestCase):
             "event_key": "event-1",
         }
         first = self.state.record_discovery_page(
-            "huggingface", "recent", [row],
-            cursor="p2", complete_watermark=None, sweep_id="replay-sweep",
-            sweep_started=utc_iso(NOW), status="in_progress", reason=None,
-            expected_cursor=None, expected_sweep_id=None, check_expected=False, now=utc_iso(NOW),
+            "huggingface",
+            "recent",
+            [row],
+            cursor="p2",
+            complete_watermark=None,
+            sweep_id="replay-sweep",
+            sweep_started=utc_iso(NOW),
+            status="in_progress",
+            reason=None,
+            expected_cursor=None,
+            expected_sweep_id=None,
+            check_expected=False,
+            now=utc_iso(NOW),
         )
         self.assertTrue(first["saved"])
         replay = self.state.record_discovery_page(
-            "huggingface", "recent", [row],
-            cursor="p2", complete_watermark=None, sweep_id="replay-sweep",
-            sweep_started=utc_iso(NOW), status="in_progress", reason=None,
-            expected_cursor="p2", expected_sweep_id="replay-sweep", check_expected=True, now=utc_iso(NOW),
+            "huggingface",
+            "recent",
+            [row],
+            cursor="p2",
+            complete_watermark=None,
+            sweep_id="replay-sweep",
+            sweep_started=utc_iso(NOW),
+            status="in_progress",
+            reason=None,
+            expected_cursor="p2",
+            expected_sweep_id="replay-sweep",
+            check_expected=True,
+            now=utc_iso(NOW),
         )
         self.assertTrue(replay["saved"])
         self.assertEqual(replay["inserted"], 0)
 
     def test_future_timestamps_are_diagnostic_and_do_not_advance_watermark(self):
-        pages = {
-            None: ChangePage(
-                records=[record(sha=A, modified=NOW + 86400)], next_cursor=None
-            )
-        }
+        pages = {None: ChangePage(records=[record(sha=A, modified=NOW + 86400)], next_cursor=None)}
         result = discovery.run_sweep(self.state, FakeAdapter(pages), "huggingface", now=NOW)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(result["future"], 1)
@@ -188,14 +257,12 @@ class DiscoveryTests(unittest.TestCase):
         def handler(cursor, budget):
             calls["n"] += 1
             if calls["n"] == 1:
-                return ChangePage(
-                    records=[record(sha=A, modified=NOW - 10)], next_cursor="page2"
-                )
+                return ChangePage(records=[record(sha=A, modified=NOW - 10)], next_cursor="page2")
             if calls["n"] == 2:
-                return ChangePage(
-                    complete=False, reason="rate limited", error_class="rate_limited"
-                )
-            return ChangePage(records=[record("owner/other", sha=B, modified=NOW - 20)], next_cursor=None)
+                return ChangePage(complete=False, reason="rate limited", error_class="rate_limited")
+            return ChangePage(
+                records=[record("owner/other", sha=B, modified=NOW - 20)], next_cursor=None
+            )
 
         adapter = FakeAdapter({None: handler, "page2": handler})
         first = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW, max_pages=5)
@@ -215,7 +282,9 @@ class DiscoveryTests(unittest.TestCase):
         adapter = FakeAdapter(
             {
                 None: ChangePage(records=[record(sha=A, modified=NOW - 100)], next_cursor="page2"),
-                "page2": ChangePage(records=[record("owner/other", sha=B, modified=NOW - 200)], next_cursor=None),
+                "page2": ChangePage(
+                    records=[record("owner/other", sha=B, modified=NOW - 200)], next_cursor=None
+                ),
             }
         )
         done = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW)
@@ -226,7 +295,9 @@ class DiscoveryTests(unittest.TestCase):
         )
         capped = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW + 600, max_pages=1)
         self.assertEqual(capped["reason"], "page_cap")
-        expired = discovery.run_sweep(self.state, adapter, "huggingface", now=NOW + 900, max_pages=1)
+        expired = discovery.run_sweep(
+            self.state, adapter, "huggingface", now=NOW + 900, max_pages=1
+        )
         self.assertEqual(expired["status"], "incomplete")
         # Cursor was at page2 when the next page failed; reset to complete checkpoint.
         self.assertTrue(expired["reset"])
@@ -256,17 +327,33 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(timed["reason"], "budget_exceeded")
         # Conditional update rejects a second writer with stale expectations.
         ok = self.state.save_discovery_checkpoint(
-            "github", "recent",
-            cursor="p2", complete_watermark=None, sweep_id="s1", sweep_started=utc_iso(NOW),
-            status="in_progress", reason=None,
-            expected_cursor=None, expected_sweep_id=None, check_expected=True, now=utc_iso(NOW),
+            "github",
+            "recent",
+            cursor="p2",
+            complete_watermark=None,
+            sweep_id="s1",
+            sweep_started=utc_iso(NOW),
+            status="in_progress",
+            reason=None,
+            expected_cursor=None,
+            expected_sweep_id=None,
+            check_expected=True,
+            now=utc_iso(NOW),
         )
         self.assertTrue(ok)
         stale = self.state.save_discovery_checkpoint(
-            "github", "recent",
-            cursor="p3", complete_watermark=None, sweep_id="s1", sweep_started=utc_iso(NOW),
-            status="in_progress", reason=None,
-            expected_cursor=None, expected_sweep_id=None, check_expected=True, now=utc_iso(NOW),
+            "github",
+            "recent",
+            cursor="p3",
+            complete_watermark=None,
+            sweep_id="s1",
+            sweep_started=utc_iso(NOW),
+            status="in_progress",
+            reason=None,
+            expected_cursor=None,
+            expected_sweep_id=None,
+            check_expected=True,
+            now=utc_iso(NOW),
         )
         self.assertFalse(stale)
 
@@ -282,6 +369,7 @@ class DiscoveryTests(unittest.TestCase):
         rows = self.state.list_discovery_candidates()
         self.assertEqual(rows[0]["visibility"], "private")
         from rb_service.admission import AdmissionView, decide
+
         decision = decide(
             {
                 "repo": rows[0]["repo"],

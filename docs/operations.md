@@ -9,9 +9,9 @@ Split one-shot roles replace `pilot.cycle` once the shadow run passes:
 
 | Role | Unit | Cadence | Notes |
 | --- | --- | --- | --- |
-| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members + bounded recent sweep; emits candidates only |
-| Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled; queue capped at 30 jobs to match worker throughput |
-| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 10 jobs per pass; requires isolated spec and manages a per-job relay |
+| Discovery | `repobeagle-discovery.service/.timer` | every 10 min | Imports changed `$DATA/tools` lists using `$DATA/curated.commit`, reconciles curated members, runs a bounded recent sweep and a resumable full-catalog sweep; emits candidates only |
+| Admission | `repobeagle-admission.service/.timer` | 2 min after completion | Dry-run by default; durable enqueue only when enabled; queue capped at 200 jobs with provider share 1.0 so full-Hub catalog work is not starved |
+| Scan | `repobeagle-scan.service/.timer` | 2 min after completion | Runs only when `scan_enabled`; bounded to 60 jobs per pass across 4 workers; requires isolated spec and manages a per-job relay |
 | Staging | `repobeagle-staging.service/.timer` | 2 min after completion | Runs only when `publish_enabled`; syncs/renders staging only (never signs or promotes) |
 | Health | `repobeagle-health.service/.timer` | 2 min after completion | Writes heartbeat, metrics and alert state |
 

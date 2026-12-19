@@ -131,11 +131,14 @@ def run_sweep(
                 "complete_watermark": complete_watermark,
                 "cursor": expected_cursor,
             }
+    catalog = stream == "catalog"
     watermark_epoch = _epoch(complete_watermark)
     stop_before = (
-        watermark_epoch - max(0, int(overlap_seconds))
-        if watermark_epoch is not None
-        else None
+        None
+        if catalog
+        else (
+            watermark_epoch - max(0, int(overlap_seconds)) if watermark_epoch is not None else None
+        )
     )
     pages = rows_seen = candidates = duplicates = skipped = future = 0
     last_modified: float | None = (
@@ -282,15 +285,31 @@ def run_sweep(
                 future += 1
             repo_key = record.repo.canonical_key
             row_identity = _row_identity(repo_key, record.sha, modified, record.created_at)
-            event_key = _event_key(
-                provider,
-                repo_key,
-                record.sha,
-                modified,
-                sweep_id,
-                cursor_digest,
-                row_identity,
-            )
+            if catalog:
+                # Full-catalog sightings are deduplicated across sweeps: an
+                # unchanged repo/sha is ignored, while a changed revision
+                # creates a fresh candidate row.
+                row_sweep_id = "catalog"
+                event_key = hashlib.sha256(
+                    f"{provider}\x00{repo_key}\x00{record.sha}\x00{modified}\x00{record.created_at}".encode(
+                        "utf-8"
+                    )
+                ).hexdigest()
+                source = "catalog"
+                row_cursor_digest = None
+            else:
+                row_sweep_id = sweep_id
+                event_key = _event_key(
+                    provider,
+                    repo_key,
+                    record.sha,
+                    modified,
+                    sweep_id,
+                    cursor_digest,
+                    row_identity,
+                )
+                source = "recent"
+                row_cursor_digest = cursor_digest
             page_rows.append(
                 {
                     "provider": provider,
@@ -302,12 +321,12 @@ def run_sweep(
                     "visibility": record.visibility,
                     "future": is_future,
                     "first_observed": now_iso,
-                    "sweep_id": sweep_id,
-                    "cursor_digest": cursor_digest,
+                    "sweep_id": row_sweep_id,
+                    "cursor_digest": row_cursor_digest,
                     "row_identity": row_identity,
                     "event_key": event_key,
                     "state": "future_diagnostic" if is_future else "candidate",
-                    "source": "recent",
+                    "source": source,
                 }
             )
         if aborted:
