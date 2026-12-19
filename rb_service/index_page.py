@@ -260,10 +260,12 @@ h2 { font-size: 1rem; letter-spacing: .08em; text-transform: uppercase; }
 .install .panel { background: rgba(5, 9, 13, .82);
   border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius);
   box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
+.install-btn { border-radius: var(--radius); }
+.logo { border-radius: var(--radius); }
 .install h2 { color: #eaf7f7; }
 .install p { color: var(--muted); font-size: .82rem; }
 .cmd { background: #04080d; border: 1px solid rgba(34, 230, 216, .24);
-  border-radius: 8px; }
+  border-radius: var(--radius); }
 .cmd code { color: #eaf7f7; font-family: inherit; }
 .cmd .copy { border-left: 1px solid rgba(34, 230, 216, .24); color: #22e6d8; }
 .install .alt code { background: #04080d; border-color: rgba(34, 230, 216, .24);
@@ -271,28 +273,29 @@ h2 { font-size: 1rem; letter-spacing: .08em; text-transform: uppercase; }
 main { max-width: 72rem; margin: 1.25rem auto 3rem; padding: 0 1.25rem; }
 .stats { gap: .6rem; margin: 1.25rem 0; }
 .stat { background: rgba(8, 16, 24, .78);
-  border: 1px solid rgba(34, 230, 216, .18); border-radius: 0; padding: .75rem .85rem; }
+  border: 1px solid rgba(34, 230, 216, .18); border-radius: var(--radius); padding: .75rem .85rem; }
 .stat .n { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-weight: 800; font-size: 1.55rem; }
 .stat .l { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em;
   text-transform: uppercase; }
 .note { background: rgba(7, 13, 20, .84);
-  border: 1px solid rgba(34, 230, 216, .16); border-radius: 0;
+  border: 1px solid rgba(34, 230, 216, .16); border-radius: var(--radius);
   color: var(--muted); font-size: .78rem; }
 .toolbar { gap: .6rem; margin: 1rem 0; padding: .9rem;
-  border: 1px solid rgba(34, 230, 216, .16); background: rgba(7, 13, 20, .84); }
+  border: 1px solid rgba(34, 230, 216, .16); border-radius: var(--radius);
+  background: rgba(7, 13, 20, .84); }
 label { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em;
   text-transform: uppercase; }
 input, select { color: #eaf7f7; background: #04080d;
-  border: 1px solid rgba(34, 230, 216, .24); border-radius: 0;
+  border: 1px solid rgba(34, 230, 216, .24); border-radius: var(--radius);
   font-family: inherit; font-size: .82rem; }
 input:focus, select:focus { outline: none; border-color: #22e6d8;
   box-shadow: 0 0 0 2px rgba(34, 230, 216, .15); }
 .filters button, .pager button { color: #eaf7f7; background: #07111a;
-  border: 1px solid rgba(34, 230, 216, .28); border-radius: 0; font-size: .78rem; }
+  border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius); font-size: .78rem; }
 .filters button:hover, .pager button:hover { border-color: #22e6d8; color: #22e6d8; }
 .chips button { color: #eaf7f7; background: #07111a;
-  border: 1px solid rgba(34, 230, 216, .24); border-radius: 0; }
+  border: 1px solid rgba(34, 230, 216, .24); border-radius: var(--radius); }
 .chips button.on { border-color: #ff4fd8; color: #ff4fd8; }
 table { font-size: .82rem; }
 th { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em; }
@@ -300,7 +303,7 @@ th, td { border-bottom: 1px solid rgba(34, 230, 216, .14); }
 tbody tr { background: rgba(7, 13, 20, .7); }
 tbody tr:hover { background: rgba(34, 230, 216, .06); }
 td a { color: #22e6d8; }
-.pill { border-radius: 0; font-family: inherit; font-size: .7rem; }
+.pill { border-radius: var(--radius); font-family: inherit; font-size: .7rem; }
 .pill.GREEN { color: #3ef2a4; }
 .pill.YELLOW { color: #f7c95c; }
 .pill.RED { color: #ff4fd8; }
@@ -311,13 +314,19 @@ footer .links a:hover { color: #22e6d8; }
 .pager { margin: 1rem 0 2rem; }
 .empty { color: #8ea6b5; }
 @media (max-width: 720px) {
-  header { margin: 1rem .6rem 0; padding: .85rem; }
+  header { margin: 1rem .6rem 0; padding: .85rem; flex-wrap: wrap;
+    align-items: flex-start; gap: .75rem; }
+  header > div:not(.actions) { min-width: 0; flex: 1 1 12rem; }
+  header .actions { margin-left: 0; width: 100%; }
+  .install-btn { width: 100%; justify-content: center; }
   .install { padding: 0 .6rem; }
+  .install .panel { padding: .9rem; }
   main { padding: 0 .6rem; }
   footer { padding: 0 .6rem; }
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cmd code { white-space: pre-wrap; overflow-wrap: anywhere; }
   tbody tr { background: rgba(7, 13, 20, .82);
-    border: 1px solid rgba(34, 230, 216, .18); border-radius: 0; }
+    border: 1px solid rgba(34, 230, 216, .18); border-radius: var(--radius); }
   td::before { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em; }
 }
 </style></head><body>
@@ -359,7 +368,7 @@ footer .links a:hover { color: #22e6d8; }
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
 <div class="pipeline-head">
 <div class="pipeline-brand"><span class="mark" aria-hidden="true"><i></i><i></i></span><div><p class="eyebrow">REPOBEAGLE // LIVE SCAN PIPELINE</p><h2 id="pipeline-h">Live scanning pipeline</h2></div></div>
-<div class="pipeline-live" id="pipeline-live"><span class="live-dot"></span><span id="pipeline-live-state">CONNECTING</span><span id="pipeline-meta">Waiting for Faraday…</span></div>
+<div class="pipeline-live" id="pipeline-live"><span class="live-dot"></span><span id="pipeline-live-state">CONNECTING</span><span id="pipeline-meta">Waiting for live data…</span></div>
 </div>
 <div class="live-metrics">
 <div class="live-metric hot"><span class="n" id="pipeline-inprogress">—</span><span class="l">scanning now</span></div>
@@ -553,7 +562,7 @@ GREEN is evidence, not proof.
     const live = byId('pipeline-live');
     if (live) live.classList.remove('offline');
     setText('pipeline-live-state', 'LIVE');
-    byId('pipeline-meta').textContent = 'Faraday · ' + (source || 'live push') + ' · ' + (doc.as_of || '—');
+    byId('pipeline-meta').textContent = 'Live · ' + (source || 'push') + ' · ' + (doc.as_of || '—');
     const fill = (id, rows, emptyId, formatter, limit) => {
       const el = byId(id), emptyEl = byId(emptyId);
       el.replaceChildren();
