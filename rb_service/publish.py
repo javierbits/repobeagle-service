@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 16
+RENDERER_VERSION = 17
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "8"
@@ -1921,36 +1921,25 @@ def page(
     else:
         parts.append('<div class="revision">Exact revision: not resolved</div>')
     observed = view.get("observed") or {}
+    observed_at = esc(observed.get("at") or "unknown")
     status_value = str(view.get("status") or "pending")
-    risk_value = str(current.get("risk") or "").upper() if current else ""
-    status_bits = []
-    if risk_value in ("GREEN", "YELLOW", "RED"):
-        status_bits.append(f'<span class="risk-pill {esc(risk_value)}">{esc(risk_value)}</span>')
-    if status_value == "pending" and not risk_value:
-        status_bits.append('<span class="status-pill pending">PENDING</span>')
-    elif status_value:
-        status_bits.append(
-            f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
-        )
-    parts.append(
-        f'<p class="observed"><span>Observed {esc(observed.get("at") or "unknown")}</span>'
-        + "".join(status_bits)
-        + (f"<span>({esc(view.get('status_reason'))})</span>" if view.get("status_reason") else "")
-        + "</p>"
+    status_reason = (
+        f"<span>({esc(view.get('status_reason'))})</span>" if view.get("status_reason") else ""
     )
-    parts.append(f'<p class="next"><strong>Next step:</strong> {esc(_next_step(view))}</p>')
-    if view.get("status") == "pending":
-        parts.append(
-            '<p class="pending-note">Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>'
-        )
     parts.append("</section>")
+    next_step = f'<p class="next"><strong>Next step:</strong> {esc(_next_step(view))}</p>'
     if current:
         coverage = current.get("coverage") or {}
         risk_class = str(current.get("risk") or "").upper()
+        status_pill = (
+            f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
+            if status_value
+            else ""
+        )
         parts.append(
             f'<section class="card" aria-labelledby="current"><h2 id="current">Current assessment</h2>'
-            f'<p class="assessment-line">Current assessment <span class="risk-pill {esc(risk_class)}">{esc(current.get("risk"))}</span> · {esc(current.get("action"))} · {esc(current.get("outcome"))}</p>'
-            f"<p>Scanned {esc(current.get('scanned_at'))} · "
+            f'<p class="assessment-line">Current assessment <span class="risk-pill {esc(risk_class)}">{esc(current.get("risk"))}</span> {status_pill} · {esc(current.get("action"))} · {esc(current.get("outcome"))}</p>'
+            f"<p>Observed {observed_at} · Scanned {esc(current.get('scanned_at'))} · "
             f"{'complete' if coverage.get('report_complete') else 'partial'} coverage · "
             f"missing checks {esc(', '.join(coverage.get('missing_checks') or []) or 'none')} · "
             f"missing tools {esc(', '.join(coverage.get('missing_tools') or []) or 'none')}</p>"
@@ -1965,9 +1954,23 @@ def page(
             "under that policy, not that the model is benign.</p></section>"
         )
     else:
-        parts.append(
-            '<section class="card"><h2>Assessment status</h2><p>No verified current assessment exists for this exact revision.</p></section>'
+        pending_pill = (
+            '<span class="status-pill pending">PENDING</span>'
+            if status_value == "pending"
+            else f'<span class="status-pill {esc(status_value)}">{esc(status_value)}</span>'
         )
+        parts.append(
+            f'<section class="card"><h2>Assessment status</h2>'
+            f'<p class="observed">{pending_pill}<span>Observed {observed_at}</span>{status_reason}</p>'
+            "<p>No verified current assessment exists for this exact revision.</p>"
+            + (
+                '<p class="pending-note">Awaiting an assessment for the current revision. Earlier results apply only to the revisions below.</p>'
+                if view.get("status") == "pending"
+                else ""
+            )
+            + "</section>"
+        )
+    parts.append(next_step)
     # Findings from the public allowlist projection.
     findings = (public_report or {}).get("findings") or []
     parts.append('<section aria-labelledby="findings"><h2 id="findings">Findings</h2>')
