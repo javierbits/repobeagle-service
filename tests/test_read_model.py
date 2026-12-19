@@ -498,6 +498,7 @@ class ReadModelTests(unittest.TestCase):
             "path:/workspace/alice/key": ("/workspace/alice", "<path>", True),
             r"C:\Users\alice\key": ("alice", "<path>", True),
             r"C:\Program Files\alice\key": ("Program Files", "<path>", True),
+            r"C:\Program Files\alice\my file.txt": ("my file.txt", "<path>", True),
             "alice@example.com": ("alice@example.com", "<email>", True),
         }
         for snippet, (leak, marker, publishable) in cases.items():
@@ -620,6 +621,73 @@ class ReadModelTests(unittest.TestCase):
             if path.is_file():
                 self.assertNotIn("Canary42", path.read_text(errors="ignore"))
 
+    def test_incremental_render_quarantines_bad_selected_evidence_before_view(self):
+        from rb_service import disclosure
+        from rb_service.sources import legacy
+
+        for condition in ("missing", "malformed", "digest"):
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                out = root / "site"
+                pub = Publisher(root / "publisher.sqlite3", out)
+                try:
+                    pub.observe(REPO, A)
+                    doc = raw_doc(
+                        findings=[
+                            {
+                                "rule": "r",
+                                "severity": "high",
+                                "title": "t",
+                                "file": "app.py",
+                                "line": 1,
+                                "message": "first",
+                            }
+                        ]
+                    )
+                    raw = json.dumps(doc).encode()
+                    report_digest = hashlib.sha256(raw).hexdigest()
+                    path = f"evidence/huggingface.co/owner/model/{A}/{report_digest}.json"
+                    pub._add(REPO, A, raw, b"sig", path, alias=legacy(REPO))
+                    row = pub.db.execute(
+                        "SELECT * FROM evidence WHERE report=?", (report_digest,)
+                    ).fetchone()
+                    with pub.db:
+                        pub.db.execute(
+                            "UPDATE catalog SET chosen=?,head=?,dirty=1,generation=generation+1 "
+                            "WHERE repo=?",
+                            (row["id"], A, REPO),
+                        )
+                    self.assertEqual(pub.render(full=True), 1)
+                    stored_path = out / row["path"]
+                    if condition == "missing":
+                        stored_path.unlink()
+                    elif condition == "malformed":
+                        stored_path.write_bytes(b"{bad")
+                    else:
+                        changed = json.loads(stored_path.read_bytes())
+                        changed["findings"][0]["message"] = "changed"
+                        stored_path.write_bytes(disclosure.canonical(changed))
+                    with pub.db:
+                        pub.db.execute(
+                            "UPDATE catalog SET dirty=1,generation=generation+1 WHERE repo=?",
+                            (REPO,),
+                        )
+                    self.assertEqual(pub.render(), 1)
+                    view = json.loads(
+                        (out / "v1/repos/huggingface.co/owner/model/latest.json").read_bytes()
+                    )
+                    self.assertEqual(view["status"], "pending")
+                    self.assertEqual(view["assessments"], [])
+                    current = pub.db.execute(
+                        "SELECT * FROM evidence WHERE id=?", (row["id"],)
+                    ).fetchone()
+                    self.assertEqual(current["quarantined"], 1)
+                    html_text = (out / "repo/huggingface.co/owner/model.html").read_text()
+                    self.assertIn("Awaiting an assessment", html_text)
+                    self.assertNotIn("Current assessment", html_text)
+                finally:
+                    pub.db.close()
+
     def test_tampered_and_conflicting_evidence_fail_closed_without_loss(self):
         from rb_service import disclosure
 
@@ -663,16 +731,27 @@ class ReadModelTests(unittest.TestCase):
     def test_rehashed_malformed_search_entries_and_empty_index_rebuilt(self):
         self.add_evidence(REPO, A)
         self.pub.render(full=True)
-        for mutation in ("page", "provider", "prefix_dict", "empty"):
+        mutations = (
+            "page",
+            "provider",
+            "status",
+            "freshness",
+            "availability",
+            "prefix_dict",
+            "empty",
+        )
+        for mutation in mutations:
             with self.subTest(mutation=mutation):
                 index = json.loads((self.out / "v1/search/index.json").read_bytes())
                 shard_path = index["prefix_map"]["ow"][0]
-                if mutation in ("page", "provider"):
+                if mutation in ("page", "provider", "status", "freshness", "availability"):
                     entries = json.loads((self.out / shard_path).read_bytes())
                     if mutation == "page":
                         entries[0]["page"] = []
-                    else:
+                    elif mutation == "provider":
                         entries[0]["provider"] = ["test"]
+                    else:
+                        entries[0][mutation] = {"invalid": True}
                     data = publish.encode(entries)
                     new_path = f"v1/search/{hashlib.sha256(data).hexdigest()}.json"
                     (self.out / new_path).write_bytes(data)

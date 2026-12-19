@@ -2,7 +2,7 @@
 
 Prepared 18 December 2026 UTC for an independent reviewer. Historical snapshot.
 Status update: stacked PRs, follow-up docs merges and post-review PRs #46–#53
-(issues #43–#45 closed) are on main; main has 313 offline tests passing on
+(issues #43–#45 closed) are on main; main has 314 offline tests passing on
 Python 3.11 and 3.12; the repository is public under Apache-2.0. No production
 cutover, DNS/TLS change, paid infrastructure or live notification channel was
 performed; the service host
@@ -295,16 +295,23 @@ branches before this handback:
   checks document shape, shard digests, entry field types, prefix membership,
   nested counts, exact shard sets and authoritative catalog coverage before
   incremental rebuilds, repairs corrupt unaffected shards and omits assessment
-  fields from stale search entries; previously projected public evidence is
-  digest-checked before rendering, unsafe or tampered evidence is quarantined
-  out of the public tree with digest-preserving private copies and conflict
-  preservation, and renderer invalidation rewrites pages; upgrade tolerates
+  fields from stale search entries; search status/freshness/availability fields
+  are type-checked before membership, malformed rehashed shards and empty
+  indexes rebuild on no-op renders; previously projected public evidence is
+  digest-checked before rendering and before constructing public views, unsafe
+  or tampered evidence is quarantined out of the public tree with
+  digest-preserving private copies and conflict preservation, incremental
+  renders publish pending status immediately, and renderer invalidation rewrites
+  pages; Windows path redaction covers spaced terminal components; direct and
+  bound switch/rollback always pin an internal directory descriptor through
+  activation; upgrade tolerates
   not-loaded systemd units, pins and revalidates the verified release
   directory, binds switch and rollback (including compensation) to both
   directory identity and expected manifest bytes, rejects symlinked runtime
   destinations, copies atomically, waits for compensation eligibility and
   quiescence before removing created files, and restores empty curated markers
-  with original metadata; install resolves its repository root and rejects
+  with original mode, ownership and access/modification timestamps; install
+  resolves its repository root and rejects
   symlinked runtime directories; mobile smoke rejects option-like targets and
   supports disabling the Chromium sandbox.
 
@@ -346,7 +353,7 @@ intermediate heads undeployed because #36 contains fixes across the stack.
 
 ### Original offline snapshot
 
-- Local full suite after final edits: **313 tests passed on Python 3.11
+- Local full suite after final edits: **314 tests passed on Python 3.11
   and 3.12** after PRs #46–#53 (original stack snapshot: 272 tests;
   `python3.11 -m unittest discover -s tests`,
   `python3.12 -m unittest discover -s tests`). Shell syntax and compileall

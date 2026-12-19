@@ -522,13 +522,14 @@ import tempfile
 path, meta = sys.argv[1], sys.argv[2]
 if os.path.islink(path):
     raise SystemExit("curated.commit must not be a symlink")
-mode, uid, gid, mtime_ns = 0o600, None, None, None
+mode, uid, gid, atime_ns, mtime_ns = 0o600, None, None, None, None
 if meta:
     parts = meta.split("\t")
-    if len(parts) != 4:
+    if len(parts) != 5:
         raise SystemExit("invalid curated.commit metadata")
     mode = int(parts[0], 8)
-    uid, gid, mtime_ns = int(parts[1]), int(parts[2]), int(parts[3])
+    uid, gid = int(parts[1]), int(parts[2])
+    atime_ns, mtime_ns = int(parts[3]), int(parts[4])
 parent = os.path.dirname(os.path.abspath(path))
 fd, tmp = tempfile.mkstemp(prefix=".curated-", dir=parent)
 try:
@@ -539,8 +540,8 @@ try:
             os.chown(tmp, uid, gid)
         except PermissionError:
             pass
-    if mtime_ns is not None:
-        os.utime(tmp, ns=(mtime_ns, mtime_ns))
+    if atime_ns is not None and mtime_ns is not None:
+        os.utime(tmp, ns=(atime_ns, mtime_ns))
     os.replace(tmp, path)
 finally:
     if os.path.exists(tmp):
@@ -795,7 +796,10 @@ import os
 import sys
 
 st = os.stat(sys.argv[1])
-print(f"{st.st_mode & 0o7777:o}\t{st.st_uid}\t{st.st_gid}\t{st.st_mtime_ns}")
+print(
+    f"{st.st_mode & 0o7777:o}\t{st.st_uid}\t{st.st_gid}\t"
+    f"{st.st_atime_ns}\t{st.st_mtime_ns}"
+)
 PY
 ) || exit 1
       fi

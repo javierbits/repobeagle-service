@@ -207,11 +207,13 @@ def _valid_shard_entries(entries: Any, prefix: str) -> bool:
         ):
             return False
         status = entry.get("status")
-        if status not in statuses:
+        if not isinstance(status, str) or status not in statuses:
             return False
-        if entry.get("freshness") not in fresh:
+        freshness = entry.get("freshness")
+        if not isinstance(freshness, str) or freshness not in fresh:
             return False
-        if entry.get("availability") not in availability:
+        available = entry.get("availability")
+        if not isinstance(available, str) or available not in availability:
             return False
         observed = entry.get("observed_at")
         if observed is not None and not isinstance(observed, str):
@@ -1590,15 +1592,18 @@ class Publisher:
         for row in dirty:
             repo = row["repo"]
             slug_repo = slug(repo)
-            view = self.repo_view(row, now=now)
             selected = self._evidence_row(row["chosen"])
             public_report, weight = self._public_report(
                 selected if selected and selected["sha"] == row["head"] else None
             )
+            if selected is not None and self._evidence_row(row["chosen"]) is None:
+                selected = None
+                public_report, weight = None, None
+            view = self.repo_view(row, now=now)
             previous = None
             if selected:
                 prev_row = self.db.execute(
-                    "SELECT * FROM evidence WHERE repo=? AND id<? ORDER BY id DESC LIMIT 1",
+                    "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 AND id<? ORDER BY id DESC LIMIT 1",
                     (repo, selected["id"]),
                 ).fetchone()
                 previous = dict(prev_row) if prev_row else None
@@ -1659,7 +1664,10 @@ class Publisher:
                 self._write("repo/" + row["alias"] + ".html", content)
             affected_buckets.add(row["bucket"])
             affected_prefixes.add(repo_prefix(repo))
-            processed.append((repo, int(row["generation"] or 0)))
+            generation_row = self.db.execute(
+                "SELECT generation FROM catalog WHERE repo=?", (repo,)
+            ).fetchone()
+            processed.append((repo, int(generation_row["generation"] or 0)))
         if (
             processed
             or full

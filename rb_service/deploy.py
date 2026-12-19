@@ -286,23 +286,19 @@ def switch_release(
         raise ValueError("invalid expected release descriptor")
     target_fd = None
     try:
-        if expected_fd is not None:
-            target_fd = _open_release_dir(releases_root, release_id, expected_fd)
-            manifest_fd = os.open(
-                RELEASE_MANIFEST,
-                os.O_RDONLY | os.O_NOFOLLOW,
-                dir_fd=target_fd,
-            )
-            with os.fdopen(manifest_fd, "rb") as handle:
-                manifest_raw = handle.read(1024 * 1024 + 1)
-            manifest = verify_release(
-                f"/proc/self/fd/{target_fd}",
-                allow_proc_fd=True,
-                manifest_bytes=manifest_raw,
-            )
-        else:
-            manifest_raw = (target / RELEASE_MANIFEST).read_bytes()
-            manifest = verify_release(target, manifest_bytes=manifest_raw)
+        target_fd = _open_release_dir(releases_root, release_id, expected_fd)
+        manifest_fd = os.open(
+            RELEASE_MANIFEST,
+            os.O_RDONLY | os.O_NOFOLLOW,
+            dir_fd=target_fd,
+        )
+        with os.fdopen(manifest_fd, "rb") as handle:
+            manifest_raw = handle.read(1024 * 1024 + 1)
+        manifest = verify_release(
+            f"/proc/self/fd/{target_fd}",
+            allow_proc_fd=True,
+            manifest_bytes=manifest_raw,
+        )
         verified_manifest_digest = _digest_bytes(manifest_raw)
         if expected_manifest_digest and verified_manifest_digest != expected_manifest_digest:
             raise ValueError("release manifest changed during validation")
@@ -328,16 +324,13 @@ def switch_release(
         if temp_link.exists() or temp_link.is_symlink():
             temp_link.unlink()
         try:
-            if target_fd is not None:
-                check_fd = _open_release_dir(releases_root, release_id, expected_fd)
-                os.close(check_fd)
+            check_fd = _open_release_dir(releases_root, release_id, target_fd)
+            os.close(check_fd)
             os.symlink(os.path.join("releases", release_id), temp_link)
             os.replace(temp_link, current)
             activated = os.open(current, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                if target_fd is not None and not os.path.samestat(
-                    os.fstat(activated), os.fstat(target_fd)
-                ):
+                if not os.path.samestat(os.fstat(activated), os.fstat(target_fd)):
                     raise ValueError("release activation changed during switch")
                 activated_manifest_fd = os.open(
                     RELEASE_MANIFEST,

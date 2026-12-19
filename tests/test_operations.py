@@ -1196,6 +1196,11 @@ class DeployTests(unittest.TestCase):
         self.assertEqual((data / "tools" / "index-repos.txt").read_text(), "custom\n")
         (data / "curated.commit").write_text("")
         (data / "curated.commit").chmod(0o640)
+        os.utime(
+            data / "curated.commit",
+            ns=(1600000000000000000, 1700000000000000000),
+        )
+        marker_before = (data / "curated.commit").stat()
         fail_switch.write_text("1")
         empty_marker_failed = subprocess.run(
             [
@@ -1219,8 +1224,14 @@ class DeployTests(unittest.TestCase):
         self.assertNotEqual(empty_marker_failed.returncode, 0)
         self.assertEqual(os.readlink(data / "current"), os.path.join("releases", "r1"))
         self.assertTrue((data / "curated.commit").is_file())
+        marker_after = (data / "curated.commit").stat()
+        self.assertEqual(marker_after.st_mode & 0o777, 0o640)
+        self.assertEqual(marker_after.st_mode & 0o777, marker_before.st_mode & 0o777)
+        self.assertEqual(marker_after.st_uid, marker_before.st_uid)
+        self.assertEqual(marker_after.st_gid, marker_before.st_gid)
+        self.assertEqual(marker_after.st_atime_ns, marker_before.st_atime_ns)
+        self.assertEqual(marker_after.st_mtime_ns, marker_before.st_mtime_ns)
         self.assertEqual((data / "curated.commit").read_bytes(), b"")
-        self.assertEqual((data / "curated.commit").stat().st_mode & 0o777, 0o640)
         fail_switch.unlink()
         upgraded = subprocess.run(
             [
