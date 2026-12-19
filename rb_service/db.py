@@ -2462,6 +2462,42 @@ class State:
             )
             return int(cur.lastrowid)
 
+    def migrate_spec_queue(self, old_spec: str, new_spec: str, *, now: str | None = None) -> int:
+        """Move pending/retryable queue work to a new spec and reset old retries."""
+        if not isinstance(old_spec, str) or not old_spec:
+            raise ValueError("old spec is required")
+        if not isinstance(new_spec, str) or not new_spec:
+            raise ValueError("new spec is required")
+        if old_spec == new_spec:
+            return 0
+        now = now or utcnow()
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM queue WHERE spec=? AND (repo,sha) IN "
+                "(SELECT repo,sha FROM queue WHERE spec=?)",
+                (old_spec, new_spec),
+            )
+            cursor = self.conn.execute(
+                "UPDATE queue SET spec=?,enqueued_at=?,attempts=0,lease=NULL,claimed_at=NULL,"
+                "expires=NULL,failure=NULL,retry_class=NULL,available_at=NULL,"
+                "lease_generation=0 WHERE spec=?",
+                (new_spec, now, old_spec),
+            )
+            migrated = int(cursor.rowcount)
+            if migrated:
+                self._outbox_locked(
+                    f"spec-migrate:{now}:{old_spec}:{new_spec}",
+                    "spec_queue_migrated",
+                    {
+                        "old_spec": old_spec,
+                        "new_spec": new_spec,
+                        "migrated": migrated,
+                        "observed_at": now,
+                    },
+                    now,
+                )
+            return migrated
+
     def mark_policy_change(
         self,
         old_spec: str | None,

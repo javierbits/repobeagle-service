@@ -7,6 +7,7 @@ import re
 import selectors
 import signal
 import subprocess
+import tempfile
 import time
 import uuid
 from contextlib import contextmanager
@@ -18,6 +19,56 @@ MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 GRACE_SECONDS = 5.0
 RELAY_PORT = 3128
 ACTIONS = ("load", "open", "execute", "download", "install", "extract")
+TOKEN_PATTERN = re.compile(r"[^\s\x00-\x1f=]+")
+
+
+def _read_token_file(path: str | Path | None) -> str | None:
+    if path is None:
+        return None
+    candidate = Path(path).expanduser()
+    try:
+        if candidate.is_symlink() or not candidate.is_file():
+            return None
+        raw = candidate.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not raw or len(raw) > 4096 or not TOKEN_PATTERN.fullmatch(raw):
+        return None
+    return raw
+
+
+@contextmanager
+def _worker_env_file():
+    """Pass provider tokens via a private --env-file, never argv or logs."""
+    entries: list[tuple[str, str]] = []
+    hf_path = os.environ.get("RB_HF_TOKEN_FILE")
+    if hf_path is None:
+        hf_path = str(Path.home() / ".cache" / "huggingface" / "token")
+    hf = _read_token_file(hf_path)
+    if hf:
+        entries.extend((("HF_TOKEN", hf), ("HUGGING_FACE_HUB_TOKEN", hf)))
+    for env_key, names in (
+        ("RB_MODELSCOPE_TOKEN_FILE", ("MODELSCOPE_API_TOKEN",)),
+        ("RB_GITHUB_TOKEN_FILE", ("GITHUB_TOKEN", "GH_TOKEN")),
+    ):
+        token = _read_token_file(os.environ.get(env_key))
+        if token:
+            entries.extend((name, token) for name in names)
+    if not entries:
+        yield None
+        return
+    fd, name = tempfile.mkstemp(prefix="rb-worker-env-", suffix=".env")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for key, value in entries:
+                handle.write(f"{key}={value}\n")
+        yield name
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
 
 
 def _kill_process_group(pid: int) -> None:
@@ -432,65 +483,72 @@ def isolated(repo, sha, spec, timeout):
         raise ValueError("expected an explicit consumer action")
     name = "rb-job-" + uuid.uuid4().hex
     script = 'python3 /opt/repobeagle/repobeagle.py scan "$@" --no-docker --json /tmp/result.json >/dev/null 2>&1; rc=$?; head -c 33554433 /tmp/result.json || exit 4; exit "$rc"'
-    cmd = [
-        "docker",
-        "run",
-        "--rm",
-        "--pull=never",
-        "--name",
-        name,
-        "--label",
-        f"repobeagle.job={name}",
-        "--label",
-        "repobeagle.managed=pilot",
-        "--network",
-        network,
-        "--env",
-        f"https_proxy={proxy}",
-        "--env",
-        f"http_proxy={proxy}",
-        "--env",
-        "NO_PROXY=",
-        "--env",
-        "no_proxy=",
-        "--user",
-        "10001",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges",
-        "--ulimit",
-        "nofile=256:256",
-        "--memory=2g",
-        "--cpus=2",
-        "--pids-limit=128",
-        "--tmpfs",
-        "/tmp:rw,nosuid,nodev,size=1g,mode=1777",
-        "--log-driver=none",
-        "--env",
-        "BEAGLE_NO_UPDATE_CHECK=1",
-        "--env",
-        "NVIDIA_VISIBLE_DEVICES=void",
-        "--entrypoint",
-        "/bin/sh",
-        image,
-        "-c",
-        script,
-        "worker",
-        target(repo),
-        "--ref",
-        revision(sha),
-        *action,
-    ]
-    if spec["profile"] != "balanced":
-        cmd.append("--" + spec["profile"])
-    try:
-        returncode, output = bounded_run(cmd, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES + 1)
-    except subprocess.TimeoutExpired:
-        _kill_container(name)
-        raise
-    except ValueError:
-        _kill_container(name)
-        raise
+    with _worker_env_file() as env_file:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--name",
+            name,
+            "--label",
+            f"repobeagle.job={name}",
+            "--label",
+            "repobeagle.managed=pilot",
+            "--network",
+            network,
+        ]
+        if env_file:
+            cmd.extend(["--env-file", env_file])
+        cmd.extend(
+            [
+                "--env",
+                f"https_proxy={proxy}",
+                "--env",
+                f"http_proxy={proxy}",
+                "--env",
+                "NO_PROXY=",
+                "--env",
+                "no_proxy=",
+                "--user",
+                "10001",
+                "--read-only",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--ulimit",
+                "nofile=256:256",
+                "--memory=2g",
+                "--cpus=2",
+                "--pids-limit=128",
+                "--tmpfs",
+                "/tmp:rw,nosuid,nodev,size=1g,mode=1777",
+                "--log-driver=none",
+                "--env",
+                "BEAGLE_NO_UPDATE_CHECK=1",
+                "--env",
+                "NVIDIA_VISIBLE_DEVICES=void",
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-c",
+                script,
+                "worker",
+                target(repo),
+                "--ref",
+                revision(sha),
+                *action,
+            ]
+        )
+        if spec["profile"] != "balanced":
+            cmd.append("--" + spec["profile"])
+        try:
+            returncode, output = bounded_run(cmd, timeout=timeout, max_bytes=MAX_OUTPUT_BYTES + 1)
+        except subprocess.TimeoutExpired:
+            _kill_container(name)
+            raise
+        except ValueError:
+            _kill_container(name)
+            raise
     if returncode not in range(4) or len(output) > MAX_OUTPUT_BYTES:
         raise ValueError("worker failed or oversized output")
     return returncode, output

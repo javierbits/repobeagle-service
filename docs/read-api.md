@@ -81,8 +81,9 @@ staging output with `Cache-Control: no-store`.
   present. No external assets are loaded.
 - The index uses `/v1/search/index.json` with prefix lookup, provider/risk/
   status/coverage filters, sort by repository/age, reset, empty/unavailable
-  states, 40-row pagination and URL query preservation with `history.replaceState`
-  and `popstate`.
+  states, catalog status counts and `as_of` summary, internal links to the
+  manifest/search/llms endpoints, 40-row pagination and URL query preservation
+  with `history.replaceState` and `popstate`.
 
 ## Measured benchmark (`python3 -m ops.bench_render`)
 
