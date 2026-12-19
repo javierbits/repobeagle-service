@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 23
+RENDERER_VERSION = 24
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "9"
@@ -997,7 +997,11 @@ class Publisher:
             ).fetchone()[0]
         )
         slug_repo = slug(repo)
-        history_page = f"v1/repos/{slug_repo}/history/index.json" if history_count > 1 else None
+        history_page = (
+            f"v1/repos/{slug_repo}/history/index.json"
+            if history_count > HISTORY_PAGE_SIZE
+            else None
+        )
         view = {
             "schema": "repo-view",
             "schema_version": 1,
