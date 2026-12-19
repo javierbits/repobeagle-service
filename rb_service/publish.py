@@ -24,10 +24,10 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 8
+RENDERER_VERSION = 9
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "5"
+UI_VERSION = "6"
 
 
 def utcnow() -> str:
@@ -2091,7 +2091,7 @@ def page(
 STYLE = """<style>
 :root{color-scheme:dark;--bg:#05070a;--panel:#0a1118;--panel2:#0d1821;--fg:#e8f7f7;--muted:#8ea3b1;--cyan:#22e6d8;--magenta:#ff4fd8;--red:#ff5d6c;--amber:#f7c95c;--green:#3ef2a4;--border:rgba(34,230,216,.22);--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 *{box-sizing:border-box}html{background:var(--bg)}
-body{max-width:76rem;margin:auto;padding:1.25rem 5% 3rem;font:16px/1.6 system-ui,sans-serif;color:var(--fg);background:radial-gradient(60rem 30rem at 85% -10%,rgba(255,79,216,.10),transparent 60%),radial-gradient(55rem 28rem at 10% 0,rgba(34,230,216,.10),transparent 60%),var(--bg);overflow-wrap:anywhere}
+body{max-width:76rem;margin:auto;padding:1.25rem 5% 3rem;font:16px/1.6 system-ui,sans-serif;color:var(--fg);background-color:var(--bg);background-image:linear-gradient(rgba(34,230,216,.045) 1px,transparent 1px),linear-gradient(90deg,rgba(34,230,216,.045) 1px,transparent 1px),radial-gradient(60rem 30rem at 85% -10%,rgba(255,79,216,.10),transparent 60%),radial-gradient(55rem 28rem at 10% 0,rgba(34,230,216,.10),transparent 60%);background-size:32px 32px,32px 32px,auto,auto;background-attachment:fixed;overflow-wrap:anywhere}
 a{color:var(--cyan);text-decoration:none}a:hover{text-decoration:underline}
 header a,header strong{white-space:nowrap}
 .topbar{display:flex;flex-wrap:wrap;align-items:center;gap:.55rem .9rem;padding-bottom:.85rem;border-bottom:1px solid var(--border)}

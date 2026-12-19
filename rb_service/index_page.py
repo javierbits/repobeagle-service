@@ -223,6 +223,93 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
   .pager button { flex: 1 1 auto; }
   .pager .info { order: -1; width: 100%; text-align: center; }
 }
+/* Match the live pipeline's cypherpunk command-gate styling across the page. */
+:root { color-scheme: dark; --fg: #eaf7f7; --muted: #8ea6b5; --bg: #04080d;
+  --surface: rgba(8, 16, 24, .82); --border: rgba(34, 230, 216, .18);
+  --accent: #22e6d8; --green: #3ef2a4; --yellow: #f7c95c; --red: #ff4fd8;
+  --radius: 14px; }
+body { margin: 0; color: var(--fg); background-color: var(--bg);
+  background-image:
+    linear-gradient(rgba(34, 230, 216, .045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(34, 230, 216, .045) 1px, transparent 1px),
+    radial-gradient(60rem 30rem at 85% -10%, rgba(255, 79, 216, .10), transparent 60%),
+    radial-gradient(55rem 28rem at 10% 0, rgba(34, 230, 216, .10), transparent 60%);
+  background-size: 32px 32px, 32px 32px, auto, auto; background-attachment: fixed;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+a { color: var(--accent); }
+header { max-width: 72rem; margin: 1.5rem auto 0; padding: 1rem 1.25rem;
+  border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius);
+  background: rgba(5, 9, 13, .82);
+  box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
+.logo { width: 56px; height: 56px; border: 1px solid rgba(34, 230, 216, .35);
+  border-radius: 10px; }
+h1 { font-size: 1.3rem; letter-spacing: .09em; text-transform: uppercase; }
+h2 { font-size: 1rem; letter-spacing: .08em; text-transform: uppercase; }
+.tag { color: var(--muted); font-size: .78rem; letter-spacing: .04em; }
+.install { max-width: 72rem; margin: 1rem auto 0; padding: 0 1.25rem; }
+.install .panel { background: rgba(5, 9, 13, .82);
+  border: 1px solid rgba(34, 230, 216, .28); border-radius: var(--radius);
+  box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
+.install h2 { color: #eaf7f7; }
+.install p { color: var(--muted); font-size: .82rem; }
+.cmd { background: #04080d; border: 1px solid rgba(34, 230, 216, .24);
+  border-radius: 8px; }
+.cmd code { color: #eaf7f7; font-family: inherit; }
+.cmd .copy { border-left: 1px solid rgba(34, 230, 216, .24); color: #22e6d8; }
+.install .alt code { background: #04080d; border-color: rgba(34, 230, 216, .24);
+  color: #eaf7f7; }
+main { max-width: 72rem; margin: 1.25rem auto 3rem; padding: 0 1.25rem; }
+.stats { gap: .6rem; margin: 1.25rem 0; }
+.stat { background: rgba(8, 16, 24, .78);
+  border: 1px solid rgba(34, 230, 216, .18); border-radius: 0; padding: .75rem .85rem; }
+.stat .n { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 800; font-size: 1.55rem; }
+.stat .l { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em;
+  text-transform: uppercase; }
+.note { background: rgba(7, 13, 20, .84);
+  border: 1px solid rgba(34, 230, 216, .16); border-radius: 0;
+  color: var(--muted); font-size: .78rem; }
+.toolbar { gap: .6rem; margin: 1rem 0; padding: .9rem;
+  border: 1px solid rgba(34, 230, 216, .16); background: rgba(7, 13, 20, .84); }
+label { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em;
+  text-transform: uppercase; }
+input, select { color: #eaf7f7; background: #04080d;
+  border: 1px solid rgba(34, 230, 216, .24); border-radius: 0;
+  font-family: inherit; font-size: .82rem; }
+input:focus, select:focus { outline: none; border-color: #22e6d8;
+  box-shadow: 0 0 0 2px rgba(34, 230, 216, .15); }
+.filters button, .pager button { color: #eaf7f7; background: #07111a;
+  border: 1px solid rgba(34, 230, 216, .28); border-radius: 0; font-size: .78rem; }
+.filters button:hover, .pager button:hover { border-color: #22e6d8; color: #22e6d8; }
+.chips button { color: #eaf7f7; background: #07111a;
+  border: 1px solid rgba(34, 230, 216, .24); border-radius: 0; }
+.chips button.on { border-color: #ff4fd8; color: #ff4fd8; }
+table { font-size: .82rem; }
+th { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em; }
+th, td { border-bottom: 1px solid rgba(34, 230, 216, .14); }
+tbody tr { background: rgba(7, 13, 20, .7); }
+tbody tr:hover { background: rgba(34, 230, 216, .06); }
+td a { color: #22e6d8; }
+.pill { border-radius: 0; font-family: inherit; font-size: .7rem; }
+.pill.GREEN { color: #3ef2a4; }
+.pill.YELLOW { color: #f7c95c; }
+.pill.RED { color: #ff4fd8; }
+.src, small, .muted { color: #8ea6b5; }
+footer { color: #8ea6b5; font-size: .78rem; }
+footer .links a { color: #8ea6b5; }
+footer .links a:hover { color: #22e6d8; }
+.pager { margin: 1rem 0 2rem; }
+.empty { color: #8ea6b5; }
+@media (max-width: 720px) {
+  header { margin: 1rem .6rem 0; padding: .85rem; }
+  .install { padding: 0 .6rem; }
+  main { padding: 0 .6rem; }
+  footer { padding: 0 .6rem; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  tbody tr { background: rgba(7, 13, 20, .82);
+    border: 1px solid rgba(34, 230, 216, .18); border-radius: 0; }
+  td::before { color: #8ea6b5; font-size: .67rem; letter-spacing: .1em; }
+}
 </style></head><body>
 <header>
 <img class="logo" src="icon.png" alt="RepoBeagle: a neon circuit-board beagle" width="64" height="64">
