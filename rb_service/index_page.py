@@ -100,15 +100,11 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 .pipeline-brand .mark i { display: block; width: 6px; height: 18px; background: #22e6d8;
   transform: skewY(-18deg); opacity: .92; }
 .pipeline-brand .mark i:last-child { opacity: .42; }
-.pipeline .eyebrow { margin: 0 0 .12rem; color: #22e6d8; font: 600 .68rem/1.2 ui-monospace, monospace;
-  letter-spacing: .14em; text-transform: uppercase; }
 .pipeline-live { display: flex; align-items: center; gap: .45rem; color: #9fb5c4;
   font: .7rem/1.3 ui-monospace, monospace; text-align: right; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #22e6d8; flex: none;
   box-shadow: 0 0 12px #22e6d8; animation: live-pulse 1.8s ease-in-out infinite; }
 .pipeline-live.offline .live-dot { background: var(--red); box-shadow: 0 0 12px var(--red); animation: none; }
-#pipeline-live-state { color: #22e6d8; font-weight: 700; letter-spacing: .12em; }
-.pipeline-live.offline #pipeline-live-state { color: var(--red); }
 .live-metrics { display: grid; gap: .6rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr));
   margin: .9rem 0 1rem; }
 .live-metric { border: 1px solid rgba(34,230,216,.16); background: rgba(8,16,24,.78);
@@ -366,8 +362,8 @@ footer .links a:hover { color: #22e6d8; }
 <p class="note" id="catalog-summary" role="status">Loading catalog summary…</p>
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
 <div class="pipeline-head">
-<div class="pipeline-brand"><span class="mark" aria-hidden="true"><i></i><i></i></span><div><p class="eyebrow">REPOBEAGLE // LIVE SCAN PIPELINE</p><h2 id="pipeline-h">Live scanning pipeline</h2></div></div>
-<div class="pipeline-live" id="pipeline-live"><span class="live-dot"></span><span id="pipeline-live-state">CONNECTING</span><span id="pipeline-meta">Waiting for live data…</span></div>
+<div class="pipeline-brand"><span class="mark" aria-hidden="true"><i></i><i></i></span><h2 id="pipeline-h">Live scanning pipeline</h2></div>
+<div class="pipeline-live" id="pipeline-live"><span class="live-dot"></span><span id="pipeline-meta">Waiting for live data…</span></div>
 </div>
 <div class="live-metrics">
 <div class="live-metric hot"><span class="n" id="pipeline-inprogress">—</span><span class="l">scanning now</span></div>
@@ -559,8 +555,7 @@ GREEN is evidence, not proof.
     setText('pipeline-queue-count', (doc.queued || []).length);
     const live = byId('pipeline-live');
     if (live) live.classList.remove('offline');
-    setText('pipeline-live-state', 'LIVE');
-    byId('pipeline-meta').textContent = 'Live · ' + (source || 'push') + ' · ' + (doc.as_of || '—');
+    byId('pipeline-meta').textContent = doc.as_of || '—';
     const fill = (id, rows, emptyId, formatter, limit) => {
       const el = byId(id), emptyEl = byId(emptyId);
       el.replaceChildren();
@@ -732,7 +727,6 @@ GREEN is evidence, not proof.
     } else {
       const liveEl = byId('pipeline-live');
       if (liveEl) liveEl.classList.add('offline');
-      setText('pipeline-live-state', 'OFFLINE');
       byId('pipeline-meta').textContent = 'Pipeline status unavailable; retrying.';
     }
     clearTimeout(pipelineTimer);
