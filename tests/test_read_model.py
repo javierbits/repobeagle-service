@@ -343,6 +343,8 @@ class ReadModelTests(unittest.TestCase):
             "Install RepoBeagle",
             "Live scanning pipeline",
             'src="icon.png"',
+            'property="og:image" content="https://repobeagle.com/og.png"',
+            'name="twitter:card" content="summary_large_image"',
             "llms.txt",
             "URLSearchParams",
             "popstate",
@@ -351,6 +353,7 @@ class ReadModelTests(unittest.TestCase):
             self.assertIn(needle, index)
         self.assertNotIn("http://", index)
         self.assertIn("https://github.com/javierbits/repobeagle", index)
+        self.assertTrue((self.out / "og.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_index_includes_historical_reports_for_pending_heads(self):
         self.add_evidence(REPO, A)
