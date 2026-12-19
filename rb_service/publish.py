@@ -1094,6 +1094,7 @@ class Publisher:
             ).fetchone()[0]
         )
         slug_repo = slug(repo)
+        history_page = f"v1/repos/{slug_repo}/history/index.json" if history_count > 1 else None
         view = {
             "schema": "repo-view",
             "schema_version": 1,
@@ -1118,14 +1119,14 @@ class Publisher:
             },
             "history": {
                 "latest_sha": head,
-                "page": f"v1/repos/{slug_repo}/history/index.json",
+                "page": history_page,
                 "total": history_count,
                 "page_size": HISTORY_PAGE_SIZE,
             },
             "links": {
                 "page": f"repo/{slug_repo}.html",
                 "latest": f"v1/repos/{slug_repo}/latest.json",
-                "history": f"v1/repos/{slug_repo}/history/index.json",
+                "history": history_page,
             },
         }
         return view
@@ -1738,7 +1739,8 @@ class Publisher:
             }
             self._write(f"v1/repos/{slug_repo}/latest.json", encode(view))
             history_path = f"v1/repos/{slug_repo}/history/index.json"
-            if history_pages:
+            history_linked = bool(history_pages) and view["history"]["page"] is not None
+            if history_linked:
                 self._write(history_path, encode(history_index))
             else:
                 stale = self.out / history_path
@@ -1766,7 +1768,7 @@ class Publisher:
             content = page(
                 view,
                 [dict(r) for r in records],
-                [history_path] if history_pages else [],
+                [history_path] if history_linked else [],
                 public_report=public_report,
                 previous=previous,
                 weight=weight,
