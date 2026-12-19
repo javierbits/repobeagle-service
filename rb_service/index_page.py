@@ -13,11 +13,11 @@ HEADERS = """/*
 INDEX = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>RepoBeagle index: repository and model verdicts</title>
-<meta name="description" content="Check exact revisions, requested actions, coverage and freshness before using a repository or model. A scan is evidence, not proof of safety.">
+<meta name="description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RepoBeagle">
 <meta property="og:title" content="RepoBeagle index">
-<meta property="og:description" content="Look before you load: revision-pinned security evidence for repositories and model weights.">
+<meta property="og:description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them. Don't clone what you haven't sniffed.">
 <meta property="og:image" content="/og.png">
 <style>
 :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
@@ -38,6 +38,8 @@ h1 { margin: 0; font-size: 1.55rem; letter-spacing: -.02em; }
 h2 { font-size: 1.15rem; margin: 1.5rem 0 .5rem; }
 h3 { font-size: .92rem; margin: 0 0 .4rem; color: var(--muted); }
 .tag { margin: .15rem 0 0; color: var(--muted); font-size: .92rem; }
+.tag-detail { margin: .2rem 0 0; color: var(--muted); font-size: .86rem; max-width: 52rem; }
+.tag-quote { margin: .35rem 0 0; color: var(--accent); font-size: .9rem; font-weight: 650; }
 header .actions { margin-left: auto; display: flex; align-items: center; }
 .install-btn { display: inline-flex; align-items: center; gap: .45rem; padding: .55rem 1rem;
   border-radius: 999px; font-weight: 650; font-size: .92rem; color: #061018; text-decoration: none;
@@ -313,7 +315,7 @@ footer .links a:hover { color: #22e6d8; }
 </style></head><body>
 <header>
 <img class="logo" src="icon.png" alt="RepoBeagle: a neon circuit-board beagle" width="64" height="64">
-<div><h1>RepoBeagle</h1><p class="tag">Look before you load — security evidence for repositories and model weights</p></div>
+<div><h1>RepoBeagle</h1><p class="tag">Bad code has a scent.</p><p class="tag-detail">RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.</p><p class="tag-quote">Don't clone what you haven't sniffed.</p></div>
 <div class="actions">
 <a class="install-btn" href="#install"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="M7.5 9.5 12 14l4.5-4.5"/><path d="M4 20h16"/></svg>Install RepoBeagle</a>
 </div>

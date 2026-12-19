@@ -24,10 +24,10 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 12
+RENDERER_VERSION = 13
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "6"
+UI_VERSION = "7"
 
 
 def utcnow() -> str:
