@@ -4,7 +4,7 @@ Description=RepoBeagle admission decision pass
 [Service]
 Type=oneshot
 WorkingDirectory=%h/.local/share/repobeagle-service/current
-ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/admission.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles admission --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json --limit 100
+ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/admission.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles admission --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json --limit 100 --max-queue-jobs 30
 TimeoutStartSec=10min
 UMask=0077
 NoNewPrivileges=true
