@@ -50,7 +50,38 @@ def report_relpath(repo: str, sha: str, report_digest: str) -> str:
 OUTCOMES = ("ALLOW", "REVIEW", "BLOCK", "INSUFFICIENT")
 
 
-def tool_state(result: Any) -> str:
+def _dependency_eligible(meta: dict[str, Any] | None) -> int | None:
+    if not isinstance(meta, dict):
+        return None
+    for container in (meta.get("safety"), meta):
+        if not isinstance(container, dict):
+            continue
+        coverage = container.get("coverage")
+        if not isinstance(coverage, dict):
+            continue
+        dimensions = coverage.get("dimensions") or coverage
+        if not isinstance(dimensions, dict):
+            continue
+        dependency = dimensions.get("dependency")
+        if isinstance(dependency, dict) and "eligible" in dependency:
+            try:
+                return int(dependency.get("eligible") or 0)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _check_not_applicable(meta: dict[str, Any] | None, name: str | None) -> bool:
+    if not isinstance(meta, dict) or not name:
+        return False
+    checks = meta.get("checks")
+    if not isinstance(checks, dict):
+        return False
+    check = checks.get(name)
+    return isinstance(check, dict) and check.get("status") == "not_applicable"
+
+
+def tool_state(result: Any, meta: dict[str, Any] | None = None, name: str | None = None) -> str:
     """Normalize a tool result to an explicit coverage state."""
     if not isinstance(result, dict):
         return "failed"
@@ -79,13 +110,19 @@ def tool_state(result: Any) -> str:
     if status in ("failed", "error") or result.get("error"):
         return "failed"
     if status in ("skipped",) or result.get("skipped") is True:
-        # A skipped tool is not automatically clean; require an explicit
-        # not_applicable/disabled state for it to leave the gap list.
+        # A skipped tool is not automatically clean; require explicit CLI
+        # check evidence that it was not applicable.
+        if _check_not_applicable(meta, name):
+            return "not_applicable"
         return "unavailable"
     if result.get("ok") is True:
         return "successful"
     if result.get("ok") is False:
+        if name == "osv-scanner" and _dependency_eligible(meta) == 0:
+            return "not_applicable"
         return "failed"
+    if name == "osv-scanner" and _dependency_eligible(meta) == 0:
+        return "not_applicable"
     return "failed"
 
 
@@ -93,16 +130,17 @@ def tool_states(meta: dict[str, Any]) -> dict[str, str]:
     tools = meta.get("tools")
     if not isinstance(tools, dict) or not tools:
         return {}
-    return {str(name): tool_state(result) for name, result in sorted(tools.items())}
+    return {
+        str(name): tool_state(result, meta=meta, name=str(name))
+        for name, result in sorted(tools.items())
+    }
 
 
 def tool_gaps(meta):
     tools = meta.get("tools")
     if not isinstance(tools, dict) or not tools:
         return ["tool inventory"]
-    return sorted(
-        name for name, result in tools.items() if tool_state(result) not in SUCCESS_STATES
-    )
+    return sorted(name for name, state in tool_states(meta).items() if state not in SUCCESS_STATES)
 
 
 def coverage_summary(

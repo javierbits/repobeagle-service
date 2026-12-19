@@ -23,10 +23,10 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 3
+RENDERER_VERSION = 4
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
-UI_VERSION = "2"
+UI_VERSION = "3"
 
 
 def utcnow() -> str:
@@ -1996,13 +1996,15 @@ dl{display:grid;grid-template-columns:minmax(8rem,14rem) 1fr;gap:.25rem 1rem}dt{
 INDEX = (
     """<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>RepoBeagle — Repository assessments</title>"""
+<title>RepoBeagle — Repository assessments</title>
+<meta name="description" content="Check exact revisions, requested actions, coverage and freshness before using a repository or model. A scan is evidence, not proof of safety.">"""
     + STYLE
     + """</head><body>
 <a class="skip" href="#rows">Skip to results</a>
 <header><strong>RepoBeagle</strong> <span class="muted">watch commits, verify scans</span></header>
 <h1>Repository assessments</h1>
 <p>Check the exact revision, requested action, coverage and freshness before using a result. A scan is evidence, not proof of safety.</p>
+<p id="catalog-summary" class="muted" role="status">Loading catalog summary…</p>
 <div class="filters">
 <label>Search <input type="search" id="query" placeholder="owner/name or host"></label>
 <label>Provider <select id="provider"><option value="">All</option></select></label>
@@ -2015,6 +2017,7 @@ INDEX = (
 <p id="summary" role="status">Loading catalog…</p>
 <ul id="rows" aria-live="polite"></ul>
 <nav aria-label="Pagination"><button type="button" id="prev" disabled>Previous</button> <button type="button" id="next" disabled>Next</button></nav>
+<footer><a href="v1/manifest.json">Catalog JSON</a> · <a href="v1/search/index.json">Search index</a> · <a href="llms.txt">llms.txt</a></footer>
 <script>
 const byId=id=>document.getElementById(id);
 const input=byId('query'),provider=byId('provider'),risk=byId('risk'),status=byId('status'),coverage=byId('coverage'),sort=byId('sort'),list=byId('rows'),msg=byId('summary');
@@ -2053,6 +2056,15 @@ function render(){
 }
 function syncUrl(){const p=new URLSearchParams();for(const [k,el] of [['q',input],['provider',provider],['risk',risk],['status',status],['coverage',coverage],['sort',sort]])if(el.value)p.set(k,el.value);history.replaceState(null,'',p.toString()?'?'+p:'./')}
 function fromUrl(){const p=new URLSearchParams(location.search);input.value=p.get('q')||'';provider.value=p.get('provider')||'';risk.value=p.get('risk')||'';status.value=p.get('status')||'';coverage.value=p.get('coverage')||'';sort.value=p.get('sort')||'repo'}
+function summaryText(counts,asOf){
+  const c=counts||{},parts=[];
+  if(typeof c.repos==='number')parts.push(c.repos+' repositories');
+  if(typeof c.verified_current==='number')parts.push(c.verified_current+' verified current');
+  if(typeof c.pending==='number')parts.push(c.pending+' pending');
+  for(const [key,label] of [['partial','partial'],['unavailable','unavailable'],['withdrawn','withdrawn'],['never_resolved','never resolved']])if(typeof c[key]==='number'&&c[key])parts.push(c[key]+' '+label);
+  if(asOf)parts.push('as of '+asOf);
+  return parts.join(' · ');
+}
 async function refresh(){start=0;const ok=await loadQuery(input.value);if(!ok){items=[];filtered=[];list.replaceChildren();byId('prev').disabled=true;byId('next').disabled=true;syncUrl();return}render();syncUrl()}
 input.oninput=()=>{refresh()};
 for(const el of [provider,risk,status,coverage,sort])el.onchange=()=>{start=0;render();syncUrl()};
@@ -2062,11 +2074,13 @@ byId('next').onclick=()=>{start+=40;render();syncUrl()};
 window.addEventListener('popstate',async()=>{fromUrl();await refresh();render()});
 (async()=>{
   index=await read('v1/search/index.json');
-  for(const p of Object.keys(index.counts.providers||{})){const o=document.createElement('option');o.value=p;o.textContent=p;provider.append(o)}
+  byId('catalog-summary').textContent=summaryText(index.counts,index.as_of);
+  const providers=index.counts.providers||{};
+  for(const p of Object.keys(providers)){const o=document.createElement('option');o.value=p;o.textContent=p+' ('+providers[p]+')';provider.append(o)}
   fromUrl();
   const ok=await loadQuery(input.value);
   if(ok)render();else{byId('prev').disabled=true;byId('next').disabled=true}
-})().catch(()=>msg.textContent='Catalog unavailable. Retry later or run the CLI locally.');
+})().catch(()=>{byId('catalog-summary').textContent='Catalog unavailable.';msg.textContent='Catalog unavailable. Retry later or run the CLI locally.';});
 </script></body></html>"""
 )
 

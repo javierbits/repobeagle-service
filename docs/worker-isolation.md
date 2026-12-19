@@ -18,6 +18,13 @@
   `--ulimit nofile=256:256`.
 - Each job has a unique `rb-job-<uuid>` name and labels
   `repobeagle.job=<name>`, `repobeagle.managed=pilot`.
+- Provider tokens are never placed in argv or logs. The worker reads the
+  Hugging Face token from `RB_HF_TOKEN_FILE` (default
+  `~/.cache/huggingface/token`) and optional ModelScope/GitHub tokens from
+  `RB_MODELSCOPE_TOKEN_FILE`/`RB_GITHUB_TOKEN_FILE`, writes a mode-0600
+  temporary env file, passes it with Docker `--env-file`, and removes it after
+  the job. This avoids unauthenticated Hub rate limits without exposing tokens
+  in process listings or reports.
 - `bounded_run` uses a new process session, reads stdout non-blocking only up
   to 32 MiB + 1, and kills the process group on cap or timeout. A timeout or
   oversized output triggers `docker kill <unique-name>`; `--rm` removes the

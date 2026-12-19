@@ -107,6 +107,61 @@ class ToolStateTests(unittest.TestCase):
         )
         self.assertEqual(tool_gaps({}), ["tool inventory"])
 
+    def test_cli_not_applicable_and_dependency_coverage_are_respected(self):
+        meta = {
+            "complete": True,
+            "tools": {
+                "semgrep": {"ok": True, "status": "completed"},
+                "guarddog": {"ok": True, "status": "skipped"},
+                "bandit": {"ok": True, "status": "skipped"},
+                "osv-scanner": {"ok": False},
+            },
+            "checks": {
+                "guarddog": {"status": "not_applicable"},
+                "bandit": {"status": "not_applicable"},
+            },
+            "safety": {"coverage": {"dependency": {"eligible": 0}}},
+        }
+        self.assertEqual(
+            tool_states(meta),
+            {
+                "bandit": "not_applicable",
+                "guarddog": "not_applicable",
+                "osv-scanner": "not_applicable",
+                "semgrep": "successful",
+            },
+        )
+        self.assertEqual(tool_gaps(meta), [])
+        report = consumer_report(0, tools=meta["tools"])
+        report["meta"].update(
+            {
+                "checks": meta["checks"],
+                "safety": {
+                    **report["meta"]["safety"],
+                    "coverage": meta["safety"]["coverage"],
+                },
+            }
+        )
+        self.assertEqual(validate(report, REPO, A, 0, "download")["outcome"], "ALLOW")
+        # Dependency manifests make OSV applicable and a failed scan a gap.
+        dependent = {
+            **meta,
+            "safety": {"coverage": {"dependency": {"eligible": 2}}},
+        }
+        self.assertEqual(tool_gaps(dependent), ["osv-scanner"])
+        dependent_report = consumer_report(0, tools=dependent["tools"])
+        dependent_report["meta"].update(
+            {
+                "checks": dependent["checks"],
+                "safety": {
+                    **dependent_report["meta"]["safety"],
+                    "coverage": dependent["safety"]["coverage"],
+                },
+            }
+        )
+        with self.assertRaisesRegex(ScanError, "incomplete tool coverage"):
+            validate(dependent_report, REPO, A, 0, "download")
+
     def test_coverage_separates_completeness_risk_and_outcome(self):
         meta = {
             "complete": True,
@@ -497,6 +552,47 @@ class LeaseAndQueueTests(unittest.TestCase):
 
 
 class IsolationTests(unittest.TestCase):
+    def test_hf_token_file_is_passed_via_env_file_and_removed(self):
+        token_file = Path(tempfile.mkdtemp()) / "token"
+        token_file.write_text("hf_test_token_value\n", encoding="utf-8")
+        token_file.chmod(0o600)
+        self.addCleanup(lambda: token_file.unlink(missing_ok=True))
+        spec = {
+            "image": "scanner@sha256:" + "a" * 64,
+            "network": "rb-restricted-test",
+            "proxy": "http://rb-pilot-relay:3128",
+            "profile": "balanced",
+            "platform": "linux/arm64",
+            "ruleset": "v1",
+            "toolchain": "v1",
+            "policy": "builtin",
+            "selection": "repository",
+            "args": ["--consumer", "--action", "download"],
+        }
+        seen = {}
+
+        def fake_bounded(cmd, **kwargs):
+            index = cmd.index("--env-file")
+            env_path = Path(cmd[index + 1])
+            seen["cmd"] = cmd
+            seen["path"] = env_path
+            seen["mode"] = stat.S_IMODE(env_path.stat().st_mode)
+            seen["content"] = env_path.read_text(encoding="utf-8")
+            return 0, b"{}"
+
+        with (
+            mock.patch.dict(os.environ, {"RB_HF_TOKEN_FILE": str(token_file)}),
+            mock.patch.object(isolation, "_inspect_environment"),
+            mock.patch.object(isolation, "bounded_run", side_effect=fake_bounded),
+        ):
+            rc, out = isolation.isolated(REPO, A, spec, 30)
+        self.assertEqual((rc, out), (0, b"{}"))
+        self.assertEqual(seen["mode"], 0o600)
+        self.assertIn("HF_TOKEN=hf_test_token_value", seen["content"])
+        self.assertIn("HUGGING_FACE_HUB_TOKEN=hf_test_token_value", seen["content"])
+        self.assertNotIn("hf_test_token_value", " ".join(seen["cmd"]))
+        self.assertFalse(seen["path"].exists())
+
     def test_bounded_run_reads_cap_and_times_out(self):
         rc, out = isolation.bounded_run([sys.executable, "-c", "print('ok')"], timeout=5)
         self.assertEqual((rc, out), (0, b"ok\n"))

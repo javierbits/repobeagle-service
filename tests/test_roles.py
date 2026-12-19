@@ -408,6 +408,34 @@ class WebhookAndManualTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(body["repo_hint"])
 
+    def test_spec_change_migrates_queue_and_resets_old_failures(self):
+        self.state.enqueue("owner/model", A, spec="old-spec")
+        self.state.enqueue("owner/other", B, spec="old-spec")
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE queue SET attempts=5,failure='ScanError',retry_class='scanner',"
+                "lease='dead',expires='2000-01-01T00:00:00Z' WHERE repo='owner/model'"
+            )
+        self.state.enqueue("owner/model", A, spec="new-spec")
+        result = manual.apply_spec_change(
+            self.state,
+            old_spec="old-spec",
+            new_spec="new-spec",
+            reason="scanner upgrade",
+            now=TS,
+        )
+        self.assertEqual(result["queue_migrated"], 1)
+        rows = self.state.conn.execute(
+            "SELECT repo,spec,attempts,failure,lease,enqueued_at FROM queue ORDER BY repo"
+        ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([row["repo"] for row in rows], ["owner/model", "owner/other"])
+        self.assertEqual({row["spec"] for row in rows}, {"new-spec"})
+        self.assertEqual(rows[1]["attempts"], 0)
+        self.assertIsNone(rows[1]["failure"])
+        self.assertIsNone(rows[1]["lease"])
+        self.assertEqual(rows[1]["enqueued_at"], TS)
+
     def test_manual_requests_and_policy_change_invalidate_and_enqueue(self):
         self.state.record_observation("owner/model", A, observed_at=TS)
         self.state.register_spec(
