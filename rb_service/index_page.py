@@ -16,9 +16,17 @@ INDEX = """<!doctype html>
 <meta name="description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="RepoBeagle">
+<meta property="og:url" content="https://repobeagle.com/">
 <meta property="og:title" content="RepoBeagle — Security scans for untrusted repositories and AI models">
 <meta property="og:description" content="Bad code has a scent. RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them. Don't clone what you haven't sniffed.">
-<meta property="og:image" content="/og.png">
+<meta property="og:image" content="https://repobeagle.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="RepoBeagle — Security scans for untrusted repositories and AI models">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="RepoBeagle — Security scans for untrusted repositories and AI models">
+<meta name="twitter:description" content="Bad code has a scent. Don't clone what you haven't sniffed.">
+<meta name="twitter:image" content="https://repobeagle.com/og.png">
 <style>
 :root { color-scheme: light dark; --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
   --surface: #f6f8fa; --border: #d1d9e0; --accent: #0969da; --green: #1a7f37;

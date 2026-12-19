@@ -1628,6 +1628,10 @@ class Publisher:
         if not icon_path.is_file():
             raise ValueError("missing index logo")
         self._write("icon.png", icon_path.read_bytes())
+        og_path = Path(__file__).with_name("og.png")
+        if not og_path.is_file():
+            raise ValueError("missing index og image")
+        self._write("og.png", og_path.read_bytes())
         self._write("_headers", HEADERS.encode())
         pipeline_path = self.out / "v1/pipeline.json"
         if not pipeline_path.exists():
