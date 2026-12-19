@@ -354,6 +354,14 @@ GREEN is evidence, not proof.
     return '—';
   };
   const historicalCount = () => items.filter(x => x.historical).length;
+  const knownRisks = () => {
+    const risks = {GREEN: 0, YELLOW: 0, RED: 0};
+    items.forEach(x => {
+      const value = x.risk || (x.historical && x.historical.risk);
+      if (Object.prototype.hasOwnProperty.call(risks, value)) risks[value] += 1;
+    });
+    return risks;
+  };
   function summaryText(c, asOfValue) {
     const parts = [];
     if (typeof c.repos === 'number') parts.push(c.repos + ' repositories');
@@ -371,7 +379,7 @@ GREEN is evidence, not proof.
   }
   function setText(id, value) { const el = byId(id); if (el) el.textContent = value == null ? '—' : String(value); }
   function renderStats() {
-    const risks = counts.risks || {};
+    const risks = knownRisks();
     setText('stat-repos', counts.repos);
     setText('stat-current', counts.verified_current);
     setText('stat-pending', counts.pending);
@@ -381,6 +389,7 @@ GREEN is evidence, not proof.
     setText('stat-red', risks.RED || 0);
     catalog.textContent = summaryText(counts, asOf) +
       (historicalCount() ? ' · ' + historicalCount() + ' historical reports' : '') +
+      (historicalCount() ? ' · Verdicts include the latest historical report for pending revisions.' : '') +
       ' · Static analysis only; GREEN is evidence, not proof of safety.';
   }
   const LIVE_URL = 'https://repobeagle-live.pages.dev/pipeline.json';
@@ -493,7 +502,8 @@ GREEN is evidence, not proof.
       const hay = [x.repo, x.provider, x.host, x.status, x.risk, x.outcome, x.action, h.risk, h.outcome, h.action].join(' ').toLowerCase();
       if (needle && hay.indexOf(needle) === -1) return false;
       if (provider.value && x.provider !== provider.value) return false;
-      if (risk.value && x.risk !== risk.value) return false;
+      const knownRisk = x.risk || (x.historical && x.historical.risk);
+      if (risk.value && knownRisk !== risk.value) return false;
       if (status.value === 'historical') { if (!x.historical) return false; }
       else if (status.value && x.status !== status.value) return false;
       if (coverage.value === 'complete' && x.complete !== true) return false;
