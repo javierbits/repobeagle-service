@@ -531,6 +531,16 @@ class ReadModelTests(unittest.TestCase):
                 ["//home/alice", "/home/alice", "private.txt"],
                 True,
             ),
+            "path://home/alice/private.txt": (
+                "path:<path>",
+                ["/home/alice", "private.txt"],
+                True,
+            ),
+            "path:///home/alice/private.txt": (
+                "path:<path>",
+                ["/home/alice", "private.txt"],
+                True,
+            ),
             "file:///home/alice/Sam's-private.txt": (
                 "<path>",
                 ["file:///home", "Sam's-private.txt", "private.txt"],
