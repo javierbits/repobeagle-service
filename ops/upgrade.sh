@@ -488,6 +488,21 @@ start_timers() {
       echo "failed to start service timers" >&2
       return 1
     fi
+    # Restore opt-in scan/staging timers that were active before the upgrade.
+    if [[ -n "$timer_state_file" && -f "$timer_state_file" ]]; then
+      while IFS=$'\t' read -r unit active enabled; do
+        case "$unit" in
+          repobeagle-scan.timer|repobeagle-staging.timer)
+            if [[ "$active" == "active" || "$enabled" == "enabled" ]]; then
+              if ! systemctl --user enable --now "$unit"; then
+                echo "failed to restore service timer: $unit" >&2
+                return 1
+              fi
+            fi
+            ;;
+        esac
+      done < "$timer_state_file"
+    fi
   fi
 }
 

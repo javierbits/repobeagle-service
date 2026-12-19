@@ -746,6 +746,7 @@ class DeployTests(unittest.TestCase):
         systemctl_log = work / "systemctl.log"
         fail_stop = work / "fail-stop"
         fail_enable = work / "fail-enable"
+        scan_active = work / "scan-active"
         systemctl = fakebin / "systemctl"
         systemctl.write_text(
             "#!/bin/sh\n"
@@ -756,10 +757,10 @@ class DeployTests(unittest.TestCase):
             f'if [ "$cmd" = enable ] && [ -f {fail_enable} ]; then exit 1; fi\n'
             'case "$cmd" in\n'
             "  is-active)\n"
-            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo active; else echo inactive; fi\n'
+            f'    if [ "$unit" = repobeagle-pilot.timer ] || {{ [ "$unit" = repobeagle-scan.timer ] && [ -f {scan_active} ]; }}; then echo active; else echo inactive; fi\n'
             "    ;;\n"
             "  is-enabled)\n"
-            '    if [ "$unit" = repobeagle-pilot.timer ]; then echo enabled; else echo disabled; fi\n'
+            f'    if [ "$unit" = repobeagle-pilot.timer ] || {{ [ "$unit" = repobeagle-scan.timer ] && [ -f {scan_active} ]; }}; then echo enabled; else echo disabled; fi\n'
             "    ;;\n"
             "esac\n"
             "exit 0\n"
@@ -879,6 +880,7 @@ class DeployTests(unittest.TestCase):
         self.assertIn("start repobeagle-pilot.timer", systemctl_log.read_text())
         self.assertIn("recovery incomplete", stop_failed.stderr)
         fail_stop.unlink()
+        scan_active.write_text("1")
         upgraded = subprocess.run(
             [
                 "bash",
@@ -909,6 +911,8 @@ class DeployTests(unittest.TestCase):
         self.assertIn("%h/.local/share/repobeagle-service", units.read_text())
         self.assertTrue((data / "tools/index-repos.txt").is_file())
         self.assertTrue((data / "curated.commit").is_file())
+        self.assertIn("enable --now repobeagle-scan.timer", systemctl_log.read_text())
+        scan_active.unlink()
         # Another valid signed backup with a different source commit must be rejected.
         alt_dest = work / "alt-backups"
         alt_dest.mkdir()
