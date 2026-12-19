@@ -1741,7 +1741,7 @@ class Publisher:
             self._write("index.html", INDEX.encode())
             self._write(
                 "llms.txt",
-                b"RepoBeagle index. Read /v1/manifest.json for the read model, /v1/search/index.json for prefix shards and /manifest.json for legacy search shards.\n",
+                b"RepoBeagle index. Read /v1/manifest.json for the read model, /v1/index.json for the catalog table and /v1/search/index.json for prefix shards.\n",
             )
             legacy_manifest = encode({"schema": 1, "shards": refs})
             self._store("manifests/" + digest(legacy_manifest) + ".json", legacy_manifest)
