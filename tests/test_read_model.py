@@ -371,6 +371,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("x.historical", index)
         self.assertIn("knownRisks", index)
         self.assertIn("Verdicts include the latest historical report", index)
+        self.assertNotIn('id="stat-historical"', index)
 
     def test_report_page_escaping_weights_links_and_crawl(self):
         findings = [
