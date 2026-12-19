@@ -1738,6 +1738,7 @@ class DeployTests(unittest.TestCase):
             "%h/.local/share/repobeagle-service/app",
             local,
         )
+        self.assertNotIn("Environment=PYTHONPATH", local)
 
 
 class BackupRestoreGcCostTests(unittest.TestCase):

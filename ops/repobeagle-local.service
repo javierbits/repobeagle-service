@@ -3,8 +3,7 @@ Description=RepoBeagle loopback staging catalog
 
 [Service]
 WorkingDirectory=%h/.local/share/repobeagle-service
-Environment=PYTHONPATH=%h/.local/share/repobeagle-service/current:%h/.local/share/repobeagle-service/app
-ExecStart=/usr/bin/python3 -sB -m rb_service.pilot serve %h/.local/share/repobeagle-service
+ExecStart=/usr/bin/env PYTHONPATH=%h/.local/share/repobeagle-service/current:%h/.local/share/repobeagle-service/app /usr/bin/python3 -sB -m rb_service.pilot serve %h/.local/share/repobeagle-service
 Restart=on-failure
 RestartSec=10
 UMask=0077
