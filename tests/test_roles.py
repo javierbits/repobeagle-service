@@ -298,8 +298,13 @@ class RoleTests(unittest.TestCase):
                     next_cursor=None,
                 )
 
-        result = roles.role_discovery(self.state, adapter=Adapter(), now=NOW)
+        result = roles.role_discovery(self.state, adapter=Adapter(), now=NOW, catalog_pages=1)
         self.assertEqual(result["recent"]["status"], "completed")
+        self.assertEqual(result["catalog"]["status"], "completed")
+        self.assertEqual(
+            {row["source"] for row in self.state.list_discovery_candidates(limit=10)},
+            {"recent", "catalog"},
+        )
         self.assertEqual(self.state.queue_size(), 0)
         health = roles.role_health(self.state, spec="legacy", max_age=1500, now=utc_iso(NOW))
         self.assertIn("ok", health)

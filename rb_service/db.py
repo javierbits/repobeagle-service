@@ -2236,7 +2236,8 @@ class State:
             rows = self.conn.execute(
                 "SELECT * FROM discovery_candidates WHERE state='candidate' "
                 "OR (state='deferred' AND (deferred_until IS NULL OR deferred_until<=?)) "
-                "ORDER BY CASE WHEN source='curated' THEN 0 ELSE 1 END, "
+                "ORDER BY CASE source WHEN 'curated' THEN 0 WHEN 'recent' THEN 1 "
+                "WHEN 'catalog' THEN 2 ELSE 3 END, "
                 "CASE WHEN state='deferred' THEN 0 ELSE 1 END, id LIMIT ?",
                 (now, int(limit)),
             ).fetchall()
