@@ -552,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--curated-folder", type=Path)
     parser.add_argument("--curated-commit")
     parser.add_argument("--action")
+    parser.add_argument("--max-queue-jobs", type=int)
     parser.add_argument("--full", action="store_true")
     args = parser.parse_args(argv)
     kwargs: dict[str, Any] = {}
@@ -565,6 +566,10 @@ def main(argv: list[str] | None = None) -> int:
         kwargs["limit"] = args.limit or 100
         if args.action:
             kwargs["action"] = args.action
+        if args.max_queue_jobs is not None:
+            if args.max_queue_jobs < 1:
+                parser.error("--max-queue-jobs must be positive")
+            kwargs["config"] = admission.AdmissionConfig(max_queue_jobs=args.max_queue_jobs)
     elif args.role == "worker":
         kwargs["limit"] = args.limit or 1
     elif args.role == "staging":
