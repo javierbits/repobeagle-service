@@ -479,7 +479,19 @@ class Publisher:
         )
         self._write(f"v1/assessments/{report_digest}.json", encode(doc))
 
-    def _add(self, repo, sha, raw, sig, path, alias=None, expiry=None, attempt_id=None):
+    def _add(
+        self,
+        repo,
+        sha,
+        raw,
+        sig,
+        path,
+        alias=None,
+        expiry=None,
+        attempt_id=None,
+        *,
+        redacted_ok=False,
+    ):
         revision(sha)
         identity(repo)
         doc = json.loads(raw)
@@ -493,7 +505,7 @@ class Publisher:
         stored = raw
         if path.startswith("evidence/"):
             check = disclosure.disclosure_check(raw)
-            if check["issues"] or check["public_issues"]:
+            if check["public_issues"] or (check["issues"] and not redacted_ok):
                 raise ValueError("sensitive fields require a public disclosure derivative")
             stored = check["public_bytes"]
         rh, bh, ph = digest(raw), digest(sig), digest(stored)
@@ -860,8 +872,6 @@ class Publisher:
         doc = json.loads(raw)
         if not row["action"] or doc["meta"].get("pii_redacted") is not True:
             raise ValueError("unscoped or unredacted report")
-        if disclosure.sensitive_field_scan(raw):
-            raise ValueError("sensitive fields require a public disclosure derivative")
         decision = validate(doc, repo, sha, OUTCOMES.index(row["outcome"]), row["action"])
         coverage = coverage_summary(doc["meta"], doc.get("decision") or {})
         if decision["outcome"] == "ALLOW" and (
@@ -872,7 +882,7 @@ class Publisher:
         ):
             raise ValueError("incomplete evidence cannot be promoted as ALLOW")
         check = disclosure.disclosure_check(raw)
-        if check["issues"] or check["public_issues"]:
+        if check["public_issues"]:
             raise ValueError("sensitive fields require a public disclosure derivative")
         public_bytes = check["public_bytes"]
         with tempfile.TemporaryDirectory() as td:
@@ -932,7 +942,16 @@ class Publisher:
                 raise ValueError("superseded attempt or head changed during signing")
             self.db.execute("INSERT INTO releases VALUES(?,?)", (repo, attempt))
             rel = f"evidence/{slug(repo)}/{sha}/{expected}/{digest(sig)}.json"
-            self._add(repo, sha, raw, sig, rel, expiry=expiry, attempt_id=attempt)
+            self._add(
+                repo,
+                sha,
+                raw,
+                sig,
+                rel,
+                expiry=expiry,
+                attempt_id=attempt,
+                redacted_ok=True,
+            )
             if not self.db.execute(
                 """UPDATE catalog SET chosen=(SELECT id FROM evidence WHERE report=?),
                 expiry_marked=0,state_generation=?,state_visibility='public',
