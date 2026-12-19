@@ -117,6 +117,37 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(len(self.state.admission_decisions()), 1)
         self.assertEqual(self.state.list_discovery_candidates(), [])
 
+    def test_admission_skips_resolver_when_queue_capacity_is_full(self):
+        self.seed_candidate()
+        self.state.enqueue("owner/other", B, reason="test")
+        called = []
+
+        def resolver(repo):
+            called.append(repo)
+            return {"sha": A, "visibility": "public"}
+
+        enabled = modes.effective_modes(
+            {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
+        )
+        result = roles.role_admission(
+            self.state,
+            action="load",
+            resolver=resolver,
+            modes=enabled,
+            now=NOW,
+            config=admission.AdmissionConfig(
+                max_queue_jobs=1,
+                curated_reserve_slots=0,
+                max_provider_share=1.0,
+            ),
+        )
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(result["decisions"], {"defer": 1})
+        self.assertEqual(called, [])
+        deferred = self.state.list_discovery_candidates(state="deferred")
+        self.assertEqual(len(deferred), 1)
+        self.assertIsNotNone(deferred[0]["deferred_until"])
+
     def test_worker_and_staging_roles_are_gated(self):
         default = modes.load_modes()
         called = []
