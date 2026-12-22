@@ -1,0 +1,7 @@
+[Unit]
+Description=RepoBeagle live public pipeline snapshot
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-service/current
+ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -m rb_service.pipeline --root %h/.local/share/repobeagle-service --output /srv/repobeagle-live/pipeline.json --limit 60

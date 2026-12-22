@@ -5,7 +5,7 @@ from pathlib import Path
 
 from rb_service import cfdeploy, live, modes, roles
 from rb_service.db import State
-from rb_service.pipeline import pipeline_snapshot, write_pipeline
+from rb_service.pipeline import pipeline_snapshot, refresh_pipeline, write_pipeline
 
 A = "a" * 40
 B = "b" * 40
@@ -57,6 +57,30 @@ class PipelineTests(unittest.TestCase):
         doc = pipeline_snapshot(self.state)
         self.assertEqual(doc["counts"]["queued"], 0)
         self.assertEqual(doc["queued"], [])
+
+    def test_refresh_pipeline_writes_dedicated_feed_with_new_timestamp_and_row(self):
+        import stat
+
+        output = self.root / "live" / "pipeline.json"
+        self.state.enqueue("owner/active", A, priority=10)
+        first = refresh_pipeline(self.root, output, now=1_797_508_800.0, limit=10)
+        self.assertEqual(first["as_of"], "2026-12-17T12:00:00Z")
+        self.assertEqual(first["counts"]["queued"], 1)
+        self.assertEqual(first["queued"][0]["repo"], "owner/active")
+        self.assertEqual(first["in_progress"], [])
+        self.assertTrue(output.is_file())
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o644)
+        self.assertNotIn("lease", output.read_text())
+        self.assertNotIn("failure", output.read_text())
+        self.state.claim(1)
+        second = refresh_pipeline(self.root, output, now=1_797_508_805.0, limit=10)
+        self.assertEqual(second["as_of"], "2026-12-17T12:00:05Z")
+        self.assertEqual(second["counts"]["queued"], 0)
+        self.assertEqual(second["counts"]["in_progress"], 1)
+        self.assertEqual(second["in_progress"][0]["repo"], "owner/active")
+        self.assertEqual(json.loads(output.read_text())["as_of"], second["as_of"])
+        leftovers = list((self.root / "live").glob(".rb-publish-*"))
+        self.assertEqual(leftovers, [])
 
 
 class CloudflareDeployTests(unittest.TestCase):

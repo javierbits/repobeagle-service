@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 25
+RENDERER_VERSION = 26
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "9"
@@ -38,7 +38,7 @@ def encode(doc):
     return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
-def atomic(path, data, *, fsync=True):
+def atomic(path, data, *, fsync=True, mode=None):
     if path.exists() and path.read_bytes() == data:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -47,6 +47,8 @@ def atomic(path, data, *, fsync=True):
     ) as t:
         t.write(data)
         t.flush()
+        if mode is not None:
+            os.fchmod(t.fileno(), mode)
         if fsync:
             os.fsync(t.fileno())
     os.replace(t.name, path)
