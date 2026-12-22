@@ -1,0 +1,21 @@
+[Unit]
+Description=RepoBeagle loopback read API (Contabo)
+After=network-online.target mysql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/repobeagle-service/current
+Environment=PYTHONPATH=%h/.local/share/repobeagle-service/api-app:%h/.local/share/repobeagle-service/current
+EnvironmentFile=%h/.config/repobeagle/api.env
+ExecStart=%h/.local/share/repobeagle-service/venv/bin/python -m api
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+MemoryMax=768M
+CPUQuota=100%
+TasksMax=64
+
+[Install]
+WantedBy=default.target

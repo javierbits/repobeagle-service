@@ -1,0 +1,15 @@
+[Unit]
+Description=RepoBeagle Contabo encrypted backup bundle
+After=network-online.target mysql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-service/current
+ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -m ops.contabo_backup create --config %h/.config/repobeagle/contabo-backup.json
+TimeoutStartSec=60min
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=64

@@ -4,3 +4,9 @@ data/
 public/
 .pytest_cache/
 .venv/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+infra/oracle/terraform.tfvars
+infra/oracle/*.auto.tfvars

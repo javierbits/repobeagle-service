@@ -1,0 +1,28 @@
+# Copy to a private path outside version control and fill from live tenancy
+# checks. Never commit real OCIDs, private hostnames or passwords.
+compartment_id      = "ocid1.compartment.oc1..replace-with-verified-compartment"
+region              = "us-ashburn-1"
+availability_domain = "replace-with-home-region-ad"
+
+# Operator-selected Ubuntu ARM64 images for the two A1 VMs (scanner and API).
+scanner_image_id = "ocid1.image.oc1..replace-with-verified-arm64-image"
+api_image_id     = "ocid1.image.oc1..replace-with-verified-arm64-image"
+
+mysql_admin_username = "repobeagle_admin"
+# Supply mysql_admin_password only via TF_VAR_mysql_admin_password or a
+# private tfvars file with mode 0600. Do not put it in this example.
+# mysql_admin_password = ""
+
+# Optional break-glass public key; never a private key.
+# ssh_public_key = "ssh-ed25519 AAAA... operator@example.invalid"
+
+# Optional private management/bastion CIDR. Empty means no inbound SSH rule.
+management_source_cidr = ""
+
+# Verify the link-local DNS/NTP endpoint and supported MySQL version in the
+# target tenancy before applying.
+dns_ntp_cidr  = "169.254.169.254/32"
+
+oci_tags = {
+  "owner" = "operator-placeholder"
+}

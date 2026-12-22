@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Operator firewall template. Replace MGMT_CIDR with the operator's source CIDR
+# before applying; never expose MySQL (3306), FastAPI (8080) or private controls.
+set -euo pipefail
+MGMT_CIDR="${MGMT_CIDR:-<REPLACE_WITH_OPERATOR_CIDR>}"
+
+ufw default deny incoming
+ufw default allow outgoing
+ufw allow from "$MGMT_CIDR" to any port 22 proto tcp
+ufw allow 80/tcp
+ufw allow 443/tcp
+ufw --force enable
+ufw status verbose

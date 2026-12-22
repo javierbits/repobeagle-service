@@ -355,9 +355,9 @@ footer .links a:hover { color: #22e6d8; }
 <div class="stat"><span class="n" id="stat-repos">—</span><span class="l">repositories</span></div>
 <div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
 <div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending</span></div>
-<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">GREEN</span></div>
-<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">YELLOW</span></div>
-<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">RED</span></div>
+<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">current GREEN</span></div>
+<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">current YELLOW</span></div>
+<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">current RED</span></div>
 </section>
 <p class="note" id="catalog-summary" role="status">Loading catalog summary…</p>
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
@@ -397,14 +397,14 @@ footer .links a:hover { color: #22e6d8; }
 <input id="query" placeholder="e.g. llama, RED, gguf, owner/model" autocomplete="off"></label>
 <div class="filters">
 <label>Provider <select id="provider"><option value="">All</option></select></label>
-<label>Risk <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
+<label>Risk (current or historical) <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
 <label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option><option value="historical">has historical report</option></select></label>
 <label>Coverage <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
 <label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
 <button type="button" id="reset">Reset</button>
 </div>
 </div>
-<table><thead><tr><th>repository</th><th>source</th><th>verdict</th><th>assessment / legacy report</th><th>coverage</th><th>revision</th></tr></thead>
+<table><thead><tr><th>repository</th><th>source</th><th>verdict</th><th>assessment / historical report</th><th>coverage</th><th>revision</th></tr></thead>
 <tbody id="rows"></tbody></table>
 <p class="empty" id="empty">No repositories match this filter.</p>
 <nav class="pager" aria-label="Pagination">
@@ -458,7 +458,7 @@ GREEN is evidence, not proof.
   const knownRisks = () => {
     const risks = {GREEN: 0, YELLOW: 0, RED: 0};
     items.forEach(x => {
-      const value = x.risk || (x.historical && x.historical.risk);
+      const value = x.risk;
       if (Object.prototype.hasOwnProperty.call(risks, value)) risks[value] += 1;
     });
     return risks;
@@ -603,8 +603,9 @@ GREEN is evidence, not proof.
       if (risk.value && knownRisk !== risk.value) return false;
       if (status.value === 'historical') { if (!x.historical) return false; }
       else if (status.value && x.status !== status.value) return false;
-      if (coverage.value === 'complete' && x.complete !== true) return false;
-      if (coverage.value === 'partial' && x.complete !== false) return false;
+      const complete = x.complete != null ? x.complete : (x.historical ? x.historical.complete : null);
+      if (coverage.value === 'complete' && complete !== true) return false;
+      if (coverage.value === 'partial' && complete !== false) return false;
       return true;
     });
     if (sort.value === 'age') {

@@ -1,0 +1,80 @@
+{
+  "schema": "oracle-capacity-inventory",
+  "schema_version": 1,
+  "observed_at": "2026-12-20T12:00:00Z",
+  "tenancy": {
+    "home_region": "us-ashburn-1",
+    "target_region": "us-ashburn-1",
+    "always_free_confirmed": true,
+    "always_free_checked_on": "2026-12-20",
+    "shape_available": {
+      "VM.Standard.A1.Flex": true,
+      "MySQL.Free": true
+    },
+    "cost_estimate": {
+      "monthly_usd": 0,
+      "currency": "USD",
+      "confirmed_zero": true
+    }
+  },
+  "existing_usage": {
+    "a1_ocpus": 0,
+    "a1_memory_gb": 0,
+    "boot_volume_gb": 0,
+    "orphaned_disk_gb": 0,
+    "other_block_volume_gb": 0,
+    "mysql_data_gb": 0
+  },
+  "proposed": {
+    "scanner": {
+      "shape": "VM.Standard.A1.Flex",
+      "arch": "arm64",
+      "ocpus": 1,
+      "memory_gb": 6,
+      "boot_gb": 150,
+      "workers": 1
+    },
+    "api": {
+      "shape": "VM.Standard.A1.Flex",
+      "arch": "arm64",
+      "ocpus": 1,
+      "memory_gb": 6,
+      "boot_gb": 50,
+      "workers": 1
+    },
+    "mysql": {
+      "shape": "MySQL.Free",
+      "data_and_logs_gb": 50,
+      "public": false,
+      "tls": true,
+      "separate_api_select_account": true,
+      "publisher_write_account": true
+    }
+  },
+  "images": {
+    "scanner_image_id": "ocid1.image.oc1.example.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "api_image_id": "ocid1.image.oc1.example.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "availability_domain": "example:us-ashburn-1-AD-1"
+  },
+  "reserve": {
+    "gib": 32
+  },
+  "backup": {
+    "independent": true,
+    "off_host": true,
+    "encrypted": true,
+    "restore_tested": true,
+    "estimated_backup_gb": 100,
+    "free_gb": 200
+  },
+  "replacements": {
+    "overlapping": false
+  },
+  "exposure": {
+    "public_ingress": false,
+    "api_bind": "loopback",
+    "outbound_https": true,
+    "dns": true,
+    "time_sync": true
+  }
+}

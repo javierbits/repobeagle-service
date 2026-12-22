@@ -24,7 +24,7 @@ from .providers import RepoRef
 from .sources import identity, legacy, revision
 from .worker import OUTCOMES, coverage_summary, tool_gaps, validate
 
-RENDERER_VERSION = 24
+RENDERER_VERSION = 25
 SHARD_LIMIT = 500
 HISTORY_PAGE_SIZE = 50
 UI_VERSION = "9"
@@ -42,7 +42,9 @@ def atomic(path, data, *, fsync=True):
     if path.exists() and path.read_bytes() == data:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as t:
+    with tempfile.NamedTemporaryFile(
+        dir=path.parent, prefix=".rb-publish-", suffix=".tmp", delete=False
+    ) as t:
         t.write(data)
         t.flush()
         if fsync:
@@ -929,6 +931,27 @@ class Publisher:
             return None
         return dict(row) if row else None
 
+    def _historical_summary(self, repo: str) -> dict[str, Any] | None:
+        prior = self.db.execute(
+            "SELECT * FROM evidence WHERE repo=? AND COALESCE(quarantined,0)=0 "
+            "ORDER BY id DESC LIMIT 1",
+            (repo,),
+        ).fetchone()
+        if prior is None:
+            return None
+        return {
+            "sha": prior["sha"],
+            "revision": prior["sha"],
+            "risk": prior["risk"],
+            "action": prior["action"],
+            "outcome": prior["outcome"],
+            "scanned": prior["scanned"],
+            "scanned_at": prior["scanned"],
+            "complete": bool(prior["complete"]),
+            "path": prior["path"],
+            "status": "historical",
+        }
+
     def repo_view(self, row, *, now: float | None = None) -> dict[str, Any]:
         repo = row["repo"]
         ref = RepoRef.from_key(repo)
@@ -1037,6 +1060,10 @@ class Publisher:
                 "history": history_page,
             },
         }
+        if not withdrawn and not unavailable:
+            historical = self._historical_summary(repo)
+            if historical is not None:
+                view["historical"] = historical
         return view
 
     def summary(self, row, *, now: float | None = None):
@@ -1090,6 +1117,10 @@ class Publisher:
             result.update(provider=ref.provider, host=ref.host)
         except ValueError:
             result.update(provider="unknown", host="unknown")
+        if not withdrawn and not unavailable:
+            historical = self._historical_summary(row["repo"])
+            if historical is not None:
+                result["historical"] = historical
         return result
 
     def _public_report(self, evidence_row):
@@ -1437,29 +1468,10 @@ class Publisher:
 
     def _write_index_v1(self, now: float | None = None):
         rows = self.db.execute("SELECT * FROM catalog ORDER BY repo").fetchall()
-        historical = {
-            row["repo"]: row
-            for row in self.db.execute(
-                "SELECT * FROM evidence WHERE COALESCE(quarantined,0)=0 "
-                "AND id IN (SELECT MAX(id) FROM evidence "
-                "WHERE COALESCE(quarantined,0)=0 GROUP BY repo)"
-            ).fetchall()
-        }
         entries = []
         for row in rows:
             summary = self.summary(row, now=now)
-            prior = historical.get(row["repo"])
-            prior_doc = None
-            if prior is not None:
-                prior_doc = {
-                    "sha": prior["sha"],
-                    "risk": prior["risk"],
-                    "action": prior["action"],
-                    "outcome": prior["outcome"],
-                    "scanned": prior["scanned"],
-                    "complete": bool(prior["complete"]),
-                    "path": prior["path"],
-                }
+            prior_doc = summary.get("historical")
             entries.append(
                 {
                     "repo": summary.get("repo"),
@@ -1670,6 +1682,13 @@ class Publisher:
                 public_report=public_report,
                 previous=previous,
                 weight=weight,
+                current_evidence_id=(
+                    selected["id"]
+                    if view["status"] == "verified_current"
+                    and selected is not None
+                    and selected["sha"] == row["head"]
+                    else None
+                ),
             )
             canonical = f"repo/{slug_repo}.html"
             self._write(canonical, content)
@@ -1773,6 +1792,7 @@ def page(
     public_report=None,
     previous=None,
     weight=None,
+    current_evidence_id=None,
 ):
     esc = lambda text: html.escape(str(text))
     view = status if isinstance(status, dict) and status.get("schema") == "repo-view" else None
@@ -1996,11 +2016,20 @@ def page(
     )
     parts.append("</section>")
     parts.append('<section aria-labelledby="history"><h2 id="history">Assessment history</h2>')
-    parts.append("<p>Results apply only to the listed revision and scan scope.</p>")
+    parts.append(
+        "<p>Results apply only to the listed revision and scan scope. "
+        "Historical entries are prior results, not current verification.</p>"
+    )
     for r in reversed(rows):
         path = esc(r["path"])
+        current = current_evidence_id is not None and r["id"] == current_evidence_id
+        label = (
+            "Current assessment"
+            if current
+            else "Historical — prior result, not current verification"
+        )
         parts.append(
-            f"<p>{esc(r['scanned'])} · {esc(r['sha'])} · {esc(r['risk'])} · "
+            f"<p><strong>{label}</strong> · {esc(r['scanned'])} · {esc(r['sha'])} · {esc(r['risk'])} · "
             f"{esc(r['action'] or 'advisory')} {esc(r['outcome'] or '')} · {'complete' if r['complete'] else 'partial'} "
             f'· Missing checks {esc(", ".join(json.loads(r["missing"])) or "none")} · <a href="/{path}">Report</a> · '
             f'<a href="/{path[:-5]}.sigstore.json">Signature</a></p>'
