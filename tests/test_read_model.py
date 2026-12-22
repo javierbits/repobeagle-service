@@ -384,6 +384,15 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("has historical report", index)
         self.assertIn("x.historical", index)
         self.assertIn("knownRisks", index)
+        self.assertIn("lastVerdict", index)
+        self.assertIn("indexCounts", index)
+        self.assertIn("with a public report", index)
+        self.assertIn("last published verdict per repository with a report", index)
+        self.assertIn("read('v1/index.json')", index)
+        self.assertNotIn(
+            "Promise.all([read('v1/index.json'), read('v1/search/index.json')])", index
+        )
+        self.assertIn("stamp(liveDoc) > stamp(localDoc)", index)
         self.assertNotIn('id="stat-historical"', index)
         search_index = json.loads((self.out / "v1/search/index.json").read_bytes())
         shard_entries = []

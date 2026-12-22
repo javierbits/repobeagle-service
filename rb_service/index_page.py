@@ -352,12 +352,13 @@ footer .links a:hover { color: #22e6d8; }
 <main>
 <p class="intro">RepoBeagle sniffs out suspicious repositories, malicious scripts and dangerous model files before you trust them.</p>
 <section class="stats" aria-label="Catalog statistics">
-<div class="stat"><span class="n" id="stat-repos">—</span><span class="l">repositories</span></div>
+<div class="stat"><span class="n" id="stat-repos">—</span><span class="l">tracked repositories</span></div>
+<div class="stat"><span class="n" id="stat-scanned">—</span><span class="l">with a public report</span></div>
 <div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
-<div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending</span></div>
-<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">current GREEN</span></div>
-<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">current YELLOW</span></div>
-<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">current RED</span></div>
+<div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending (no current)</span></div>
+<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">last GREEN</span></div>
+<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">last YELLOW</span></div>
+<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">last RED</span></div>
 </section>
 <p class="note" id="catalog-summary" role="status">Loading catalog summary…</p>
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
@@ -397,9 +398,9 @@ footer .links a:hover { color: #22e6d8; }
 <input id="query" placeholder="e.g. llama, RED, gguf, owner/model" autocomplete="off"></label>
 <div class="filters">
 <label>Provider <select id="provider"><option value="">All</option></select></label>
-<label>Risk (current or historical) <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
+<label>Last verdict (current or historical) <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
 <label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option><option value="historical">has historical report</option></select></label>
-<label>Coverage <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
+<label>Coverage (current or historical) <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
 <label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
 <button type="button" id="reset">Reset</button>
 </div>
@@ -449,6 +450,7 @@ GREEN is evidence, not proof.
     return x.status || 'pending';
   };
   const pillText = x => x.risk || x.status || 'pending';
+  const lastVerdict = x => x.risk || (x.historical && x.historical.risk) || null;
   const coverageText = x => {
     if (x.complete === true) return 'complete';
     if (x.complete === false) return 'partial';
@@ -456,39 +458,64 @@ GREEN is evidence, not proof.
     return '—';
   };
   const knownRisks = () => {
-    const risks = {GREEN: 0, YELLOW: 0, RED: 0};
+    const risks = {GREEN: 0, YELLOW: 0, RED: 0, unknown: 0};
     items.forEach(x => {
-      const value = x.risk;
+      const value = lastVerdict(x);
       if (Object.prototype.hasOwnProperty.call(risks, value)) risks[value] += 1;
+      else if (value) risks.unknown += 1;
     });
     return risks;
   };
-  function summaryText(c, asOfValue) {
+  function indexCounts(list) {
+    const c = {
+      repos: list.length, verified_current: 0, pending: 0, stale: 0, withdrawn: 0,
+      unavailable: 0, never_resolved: 0, scanned: 0, providers: {}
+    };
+    list.forEach(x => {
+      const s = x.status || 'pending';
+      if (s === 'verified_current') c.verified_current += 1;
+      else if (s === 'withdrawn') c.withdrawn += 1;
+      else if (s === 'unavailable') c.unavailable += 1;
+      else if (s === 'never_resolved') c.never_resolved += 1;
+      else if (s === 'stale') { c.stale += 1; c.pending += 1; }
+      else c.pending += 1;
+      if (lastVerdict(x)) c.scanned += 1;
+      const p = x.provider || 'unknown';
+      c.providers[p] = (c.providers[p] || 0) + 1;
+    });
+    return c;
+  }
+  function summaryText(c, risks, asOfValue) {
     const parts = [];
-    if (typeof c.repos === 'number') parts.push(c.repos + ' repositories');
+    if (typeof c.repos === 'number') parts.push(c.repos + ' tracked repositories');
+    if (typeof c.scanned === 'number') parts.push(c.scanned + ' with a public report');
     if (typeof c.verified_current === 'number') parts.push(c.verified_current + ' verified current');
-    if (typeof c.pending === 'number') parts.push(c.pending + ' pending');
+    if (typeof c.pending === 'number') parts.push(c.pending + ' pending (includes historical entries without a current assessment)');
     if (typeof c.stale === 'number' && c.stale) parts.push(c.stale + ' stale');
     if (typeof c.withdrawn === 'number' && c.withdrawn) parts.push(c.withdrawn + ' withdrawn');
     if (typeof c.unavailable === 'number' && c.unavailable) parts.push(c.unavailable + ' unavailable');
     if (typeof c.never_resolved === 'number' && c.never_resolved) parts.push(c.never_resolved + ' never resolved');
+    parts.push('last published verdict per repository with a report (current preferred, otherwise latest historical): GREEN ' +
+      (risks.GREEN || 0) + ' · YELLOW ' + (risks.YELLOW || 0) + ' · RED ' + (risks.RED || 0) +
+      (risks.unknown ? ' · unknown ' + risks.unknown : ''));
     const providers = c.providers || {};
-    const source = Object.keys(providers).map(k => providers[k] + ' ' + providerLabel(k)).join(' · ');
+    const source = Object.keys(providers).sort().map(k => providers[k] + ' ' + providerLabel(k)).join(' · ');
     if (source) parts.push(source);
-    if (asOfValue) parts.push('as of ' + asOfValue);
+    if (asOfValue) parts.push('index as of ' + asOfValue);
     return parts.join(' · ');
   }
   function setText(id, value) { const el = byId(id); if (el) el.textContent = value == null ? '—' : String(value); }
   function renderStats() {
     const risks = knownRisks();
     setText('stat-repos', counts.repos);
+    setText('stat-scanned', counts.scanned);
     setText('stat-current', counts.verified_current);
     setText('stat-pending', counts.pending);
     setText('stat-green', risks.GREEN || 0);
     setText('stat-yellow', risks.YELLOW || 0);
     setText('stat-red', risks.RED || 0);
-    catalog.textContent = summaryText(counts, asOf) +
-      ' · Static analysis only; GREEN is evidence, not proof of safety.';
+    catalog.textContent = summaryText(counts, risks, asOf) +
+      ' · Verified current is freshness; last verdict includes historical entries and is not proof of safety.';
   }
   const LIVE_URL = 'https://repobeagle-live.pages.dev/pipeline.json';
   let pipelineTimer = null;
@@ -599,7 +626,7 @@ GREEN is evidence, not proof.
       const hay = [x.repo, x.provider, x.host, x.status, x.risk, x.outcome, x.action, h.risk, h.outcome, h.action].join(' ').toLowerCase();
       if (needle && hay.indexOf(needle) === -1) return false;
       if (provider.value && x.provider !== provider.value) return false;
-      const knownRisk = x.risk || (x.historical && x.historical.risk);
+      const knownRisk = lastVerdict(x);
       if (risk.value && knownRisk !== risk.value) return false;
       if (status.value === 'historical') { if (!x.historical) return false; }
       else if (status.value && x.status !== status.value) return false;
@@ -641,7 +668,15 @@ GREEN is evidence, not proof.
           td.appendChild(pill);
         } else if (label === 'assessment') {
           if (x.action && x.outcome) {
-            td.textContent = x.action + ' · ' + x.outcome;
+            const report = x.historical && x.historical.path;
+            if (report) {
+              const a = document.createElement('a');
+              a.href = '/' + report;
+              a.textContent = 'current ' + x.action + ' · ' + x.outcome;
+              td.appendChild(a);
+            } else {
+              td.textContent = 'current ' + x.action + ' · ' + x.outcome;
+            }
           } else if (x.historical) {
             const a = document.createElement('a');
             a.href = '/' + x.historical.path;
@@ -712,16 +747,24 @@ GREEN is evidence, not proof.
   next.addEventListener('click', () => { if (start + PER_PAGE < filtered.length) { start += PER_PAGE; render(); syncUrl(); } });
   window.addEventListener('popstate', () => { fromUrl(); apply(false); });
   async function refreshPipeline() {
-    let doc = null, live = false;
-    try {
-      const response = await fetch(LIVE_URL, {cache: 'no-store', mode: 'cors'});
-      if (response.ok) { doc = await response.json(); live = true; }
-    } catch (err) {}
-    if (!doc) {
-      try { doc = await read('v1/pipeline.json'); } catch (err) {}
+    const [liveResult, localResult] = await Promise.allSettled([
+      fetch(LIVE_URL, {cache: 'no-store', mode: 'cors'}).then(r => r.ok ? r.json() : null),
+      read('v1/pipeline.json')
+    ]);
+    const liveDoc = liveResult.status === 'fulfilled' ? liveResult.value : null;
+    const localDoc = localResult.status === 'fulfilled' ? localResult.value : null;
+    const stamp = d => (d && d.as_of) ? Date.parse(d.as_of) : -Infinity;
+    let doc = null, source = 'static fallback';
+    if (liveDoc && localDoc) {
+      if (stamp(liveDoc) > stamp(localDoc)) { doc = liveDoc; source = 'live push'; }
+      else { doc = localDoc; }
+    } else if (localDoc) {
+      doc = localDoc;
+    } else if (liveDoc) {
+      doc = liveDoc; source = 'live push';
     }
     if (doc) {
-      renderPipeline(doc, live ? 'live push' : 'static fallback');
+      renderPipeline(doc, source);
     } else {
       const liveEl = byId('pipeline-live');
       if (liveEl) liveEl.classList.add('offline');
@@ -732,10 +775,10 @@ GREEN is evidence, not proof.
   }
   (async () => {
     try {
-      const [indexDoc, searchDoc] = await Promise.all([read('v1/index.json'), read('v1/search/index.json')]);
+      const indexDoc = await read('v1/index.json');
       items = indexDoc.items || [];
-      counts = searchDoc.counts || {};
-      asOf = searchDoc.as_of || indexDoc.as_of || '';
+      counts = indexCounts(items);
+      asOf = indexDoc.as_of || '';
       const providers = counts.providers || {};
       for (const p of Object.keys(providers).sort()) {
         const o = document.createElement('option');
