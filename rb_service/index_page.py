@@ -354,11 +354,11 @@ footer .links a:hover { color: #22e6d8; }
 <section class="stats" aria-label="Catalog statistics">
 <div class="stat"><span class="n" id="stat-repos">—</span><span class="l">tracked repositories</span></div>
 <div class="stat"><span class="n" id="stat-scanned">—</span><span class="l">with a public report</span></div>
-<div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified current</span></div>
-<div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">pending (no current)</span></div>
-<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">last GREEN</span></div>
-<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">last YELLOW</span></div>
-<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">last RED</span></div>
+<div class="stat"><span class="n GREEN" id="stat-green">—</span><span class="l">green reports</span></div>
+<div class="stat"><span class="n YELLOW" id="stat-yellow">—</span><span class="l">yellow reports</span></div>
+<div class="stat"><span class="n RED" id="stat-red">—</span><span class="l">red reports</span></div>
+<div class="stat"><span class="n" id="stat-current">—</span><span class="l">verified for current revision</span></div>
+<div class="stat"><span class="n pending" id="stat-pending">—</span><span class="l">no current verification</span></div>
 </section>
 <p class="note" id="catalog-summary" role="status">Loading catalog summary…</p>
 <section class="pipeline" id="pipeline" aria-labelledby="pipeline-h">
@@ -398,8 +398,8 @@ footer .links a:hover { color: #22e6d8; }
 <input id="query" placeholder="e.g. llama, RED, gguf, owner/model" autocomplete="off"></label>
 <div class="filters">
 <label>Provider <select id="provider"><option value="">All</option></select></label>
-<label>Last verdict (current or historical) <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
-<label>Status <select id="status"><option value="">All</option><option>verified_current</option><option>pending</option><option>stale</option><option>unavailable</option><option>withdrawn</option><option>never_resolved</option><option value="historical">has historical report</option></select></label>
+<label>Verdict (latest report) <select id="risk"><option value="">All</option><option>GREEN</option><option>YELLOW</option><option>RED</option></select></label>
+<label>Status <select id="status"><option value="">All</option><option value="verified_current">verified for current revision</option><option value="pending">no current verification</option><option value="stale">stale</option><option value="unavailable">unavailable</option><option value="withdrawn">withdrawn</option><option value="never_resolved">never resolved</option><option value="historical">has historical report</option></select></label>
 <label>Coverage (current or historical) <select id="coverage"><option value="">All</option><option>complete</option><option>partial</option></select></label>
 <label>Sort <select id="sort"><option value="repo">Repository</option><option value="age">Age</option></select></label>
 <button type="button" id="reset">Reset</button>
@@ -489,15 +489,15 @@ GREEN is evidence, not proof.
     const parts = [];
     if (typeof c.repos === 'number') parts.push(c.repos + ' tracked repositories');
     if (typeof c.scanned === 'number') parts.push(c.scanned + ' with a public report');
-    if (typeof c.verified_current === 'number') parts.push(c.verified_current + ' verified current');
-    if (typeof c.pending === 'number') parts.push(c.pending + ' pending (includes historical entries without a current assessment)');
+    parts.push('reports by latest verdict (one per repository with a report): GREEN ' +
+      (risks.GREEN || 0) + ' · YELLOW ' + (risks.YELLOW || 0) + ' · RED ' + (risks.RED || 0) +
+      (risks.unknown ? ' · unknown ' + risks.unknown : ''));
+    if (typeof c.verified_current === 'number') parts.push(c.verified_current + ' verified for the current revision');
+    if (typeof c.pending === 'number') parts.push(c.pending + ' without a current verification');
     if (typeof c.stale === 'number' && c.stale) parts.push(c.stale + ' stale');
     if (typeof c.withdrawn === 'number' && c.withdrawn) parts.push(c.withdrawn + ' withdrawn');
     if (typeof c.unavailable === 'number' && c.unavailable) parts.push(c.unavailable + ' unavailable');
     if (typeof c.never_resolved === 'number' && c.never_resolved) parts.push(c.never_resolved + ' never resolved');
-    parts.push('last published verdict per repository with a report (current preferred, otherwise latest historical): GREEN ' +
-      (risks.GREEN || 0) + ' · YELLOW ' + (risks.YELLOW || 0) + ' · RED ' + (risks.RED || 0) +
-      (risks.unknown ? ' · unknown ' + risks.unknown : ''));
     const providers = c.providers || {};
     const source = Object.keys(providers).sort().map(k => providers[k] + ' ' + providerLabel(k)).join(' · ');
     if (source) parts.push(source);
@@ -515,7 +515,7 @@ GREEN is evidence, not proof.
     setText('stat-yellow', risks.YELLOW || 0);
     setText('stat-red', risks.RED || 0);
     catalog.textContent = summaryText(counts, risks, asOf) +
-      ' · Verified current is freshness; last verdict includes historical entries and is not proof of safety.';
+      ' · Verified means a report matches the current revision; a verdict is the most recent report for that repository (current if verified, otherwise historical) and is not proof of safety.';
   }
   let pipelineTimer = null;
   function outcomeFor(row) {

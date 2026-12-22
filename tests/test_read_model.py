@@ -433,7 +433,7 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("lastVerdict", index)
         self.assertIn("indexCounts", index)
         self.assertIn("with a public report", index)
-        self.assertIn("last published verdict per repository with a report", index)
+        self.assertIn("reports by latest verdict (one per repository with a report)", index)
         self.assertIn("read('v1/index.json')", index)
         self.assertNotIn(
             "Promise.all([read('v1/index.json'), read('v1/search/index.json')])", index
