@@ -3,8 +3,8 @@ Description=RepoBeagle bounded scan worker pass
 
 [Timer]
 OnStartupSec=1min
-OnUnitInactiveSec=2min
-AccuracySec=15s
+OnUnitInactiveSec=15s
+AccuracySec=5s
 Persistent=true
 
 [Install]

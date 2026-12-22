@@ -4,7 +4,7 @@ HEADERS = """/*
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
-  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self' https://repobeagle-live.pages.dev; base-uri 'none'; form-action 'none'
+  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'
   Cache-Control: public, max-age=0, must-revalidate
 /og.png
   Cache-Control: public, max-age=86400
@@ -517,7 +517,6 @@ GREEN is evidence, not proof.
     catalog.textContent = summaryText(counts, risks, asOf) +
       ' · Verified current is freshness; last verdict includes historical entries and is not proof of safety.';
   }
-  const LIVE_URL = 'https://repobeagle-live.pages.dev/pipeline.json';
   let pipelineTimer = null;
   function outcomeFor(row) {
     if (['ALLOW', 'REVIEW', 'BLOCK'].includes(row.outcome)) return row.outcome;
@@ -577,8 +576,6 @@ GREEN is evidence, not proof.
     setText('pipeline-failed', c.failed || 0);
     setText('pipeline-active-count', (doc.in_progress || []).length);
     setText('pipeline-queue-count', (doc.queued || []).length);
-    const live = byId('pipeline-live');
-    if (live) live.classList.remove('offline');
     byId('pipeline-meta').textContent = doc.as_of || '—';
     const fill = (id, rows, emptyId, formatter, limit) => {
       const el = byId(id), emptyEl = byId(emptyId);
@@ -668,15 +665,7 @@ GREEN is evidence, not proof.
           td.appendChild(pill);
         } else if (label === 'assessment') {
           if (x.action && x.outcome) {
-            const report = x.historical && x.historical.path;
-            if (report) {
-              const a = document.createElement('a');
-              a.href = '/' + report;
-              a.textContent = 'current ' + x.action + ' · ' + x.outcome;
-              td.appendChild(a);
-            } else {
-              td.textContent = 'current ' + x.action + ' · ' + x.outcome;
-            }
+            td.textContent = 'current ' + x.action + ' · ' + x.outcome;
           } else if (x.historical) {
             const a = document.createElement('a');
             a.href = '/' + x.historical.path;
@@ -747,24 +736,17 @@ GREEN is evidence, not proof.
   next.addEventListener('click', () => { if (start + PER_PAGE < filtered.length) { start += PER_PAGE; render(); syncUrl(); } });
   window.addEventListener('popstate', () => { fromUrl(); apply(false); });
   async function refreshPipeline() {
-    const [liveResult, localResult] = await Promise.allSettled([
-      fetch(LIVE_URL, {cache: 'no-store', mode: 'cors'}).then(r => r.ok ? r.json() : null),
-      read('v1/pipeline.json')
-    ]);
-    const liveDoc = liveResult.status === 'fulfilled' ? liveResult.value : null;
-    const localDoc = localResult.status === 'fulfilled' ? localResult.value : null;
-    const stamp = d => (d && d.as_of) ? Date.parse(d.as_of) : -Infinity;
-    let doc = null, source = 'static fallback';
-    if (liveDoc && localDoc) {
-      if (stamp(liveDoc) > stamp(localDoc)) { doc = liveDoc; source = 'live push'; }
-      else { doc = localDoc; }
-    } else if (localDoc) {
-      doc = localDoc;
-    } else if (liveDoc) {
-      doc = liveDoc; source = 'live push';
-    }
+    let doc = null;
+    try { doc = await read('v1/pipeline.json'); } catch (err) {}
     if (doc) {
-      renderPipeline(doc, source);
+      const stamp = doc.as_of ? Date.parse(doc.as_of) : NaN;
+      const age = Number.isFinite(stamp) ? Math.max(0, Math.round((Date.now() - stamp) / 1000)) : null;
+      const stale = age === null || age > 30;
+      renderPipeline(doc, stale ? 'stale snapshot' : 'same-origin snapshot');
+      const liveEl = byId('pipeline-live');
+      if (liveEl) liveEl.classList.toggle('offline', stale);
+      byId('pipeline-meta').textContent = (doc.as_of || 'unknown') +
+        (age === null ? ' · age unknown' : (stale ? ' · stale ' : ' · live ') + age + 's ago');
     } else {
       const liveEl = byId('pipeline-live');
       if (liveEl) liveEl.classList.add('offline');

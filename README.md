@@ -4,33 +4,30 @@
 [![Service CI](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/javierbits/repobeagle-service/actions/workflows/test.yml)
 [![Python 3.11 and 3.12](https://img.shields.io/badge/Python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](#requirements)
 [![License](https://img.shields.io/badge/License-Apache--2.0-F5C2E7)](LICENSE)
-[![Public index](https://img.shields.io/badge/RepoBeagle-public%20index-14D4C5)](https://repobeagle.javierbits.com/)
+[![Live catalog](https://img.shields.io/badge/RepoBeagle-live%20catalog-14D4C5)](https://repobeagle.com/)
 [![Support on Ko-fi](https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/javierbits)
 
 # RepoBeagle Service
 
 **Does the last scan still cover the commit you’re about to download?** RepoBeagle Service tracks changes to code and model repositories on GitHub, Hugging Face and ModelScope. It runs the [RepoBeagle CLI](https://github.com/javierbits/repobeagle) against exact revisions and keeps the evidence behind each verdict.
 
-[Staging runbook](docs/staging.md) · [Private Linux pilot](docs/pilot.md) · [Operations](docs/operations.md) · [Read API](docs/read-api.md) · [Release trust](docs/release-trust.md) · [Migration plan](docs/index-migration.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
-
-> [!NOTE]
-> **In staging.** The [public index](https://repobeagle.javierbits.com/) still uses the CLI index workflow. Once the service is ready to publish, operators must disable that fallback and drain existing runs before switching over. You can keep using the CLI on its own.
+[Live catalog](https://repobeagle.com/) · [Contabo deployment](docs/contabo-deployment.md) · [Contabo runbook](docs/contabo-runbook.md) · [Operations](docs/operations.md) · [Read API](docs/read-api.md) · [Release trust](docs/release-trust.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
 
 ## What happens when a repository changes?
 
-Suppose a model author uploads new weights after a scan. The previous report stays in the history. The staging catalog marks the new revision as pending until it has reviewed evidence for that revision.
+Suppose a model author uploads new weights after a scan. The previous report stays in the history. The live catalog marks the new revision as pending until it has reviewed evidence for that revision.
 
 | Step | What the service does |
 | --- | --- |
 | Discover | Checks tracked repositories in batches and resolves each revision to a commit SHA. |
 | Queue | Uses SQLite to track work by repository, commit and scan configuration. A ruleset change can trigger a fresh scan of the same commit. |
 | Scan | Runs the CLI, checks the reported commit against the requested SHA and records gaps in scanner coverage. |
-| Review | Keeps raw results private. Operators review new evidence before signing it for staging. |
+| Review | Keeps raw results private. Operators review new evidence before signing and publishing it. |
 | Update | Rebuilds affected catalog entries and search data while preserving earlier signed reports. |
 
 ## Local pilot
 
-The original pilot below follows the Hugging Face Hub and builds a private preview. For the multi-provider scheduler, isolated workers, signed history and recovery procedures, follow the [staging runbook](docs/staging.md).
+The original pilot below follows the Hugging Face Hub and builds a private preview. For the current multi-provider scheduler, isolated workers, signed history, deployment and recovery procedures, follow the [Contabo deployment guide](docs/contabo-deployment.md) and [Contabo runbook](docs/contabo-runbook.md).
 
 > [!WARNING]
 > The pilot’s `public/` directory contains raw reports. Keep it outside any web root. The examples use `--no-docker` and run scanners directly on the host.
@@ -93,7 +90,7 @@ older rulesets/tools are not reused by RepoBeagle's own index; for this service,
 - `results/<owner>/<name>/<sha>/<report-digest>.json` — immutable raw report.
 - `changes.json` — recent verdict changes.
 
-Use this directory for local preview only. Production promotion requires separate disclosure review and signature verification.
+Use this directory for local preview only. Publication requires separate disclosure review and signature verification.
 
 ## Safety and limits
 

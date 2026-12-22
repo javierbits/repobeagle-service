@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the public pipeline snapshot every five seconds
+
+[Timer]
+OnStartupSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

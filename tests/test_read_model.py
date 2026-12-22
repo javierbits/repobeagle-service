@@ -348,7 +348,6 @@ class ReadModelTests(unittest.TestCase):
             'id="reset"',
             'id="catalog-summary"',
             "summaryText",
-            "repobeagle-live.pages.dev",
             "pipeline-meta",
             "k === 'sort' && el.value === 'repo'",
             "v1/manifest.json",
@@ -366,6 +365,10 @@ class ReadModelTests(unittest.TestCase):
         ):
             self.assertIn(needle, index)
         self.assertNotIn("http://", index)
+        self.assertNotIn("repobeagle-live.pages.dev", index)
+        self.assertNotIn("repobeagle-live.pages.dev", publish.HEADERS)
+        self.assertIn("stale ", index)
+        self.assertIn("same-origin snapshot", index)
         self.assertIn("https://github.com/javierbits/repobeagle", index)
         self.assertTrue((self.out / "og.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
@@ -392,7 +395,8 @@ class ReadModelTests(unittest.TestCase):
         self.assertNotIn(
             "Promise.all([read('v1/index.json'), read('v1/search/index.json')])", index
         )
-        self.assertIn("stamp(liveDoc) > stamp(localDoc)", index)
+        self.assertNotIn("repobeagle-live.pages.dev", index)
+        self.assertIn("read('v1/pipeline.json')", index)
         self.assertNotIn('id="stat-historical"', index)
         search_index = json.loads((self.out / "v1/search/index.json").read_bytes())
         shard_entries = []

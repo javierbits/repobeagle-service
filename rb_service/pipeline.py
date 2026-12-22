@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
+import json
+import sqlite3
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import specs
 from .publish import atomic, encode
 
 
@@ -124,3 +129,63 @@ def write_pipeline(
     doc = pipeline_snapshot(state, now=now, limit=limit)
     atomic(Path(out) / "v1/pipeline.json", encode(doc))
     return doc
+
+
+class _ReadOnlyState:
+    def __init__(self, conn: sqlite3.Connection, spec: str):
+        self.conn = conn
+        self.spec = spec
+
+
+def refresh_pipeline(
+    root: str | Path,
+    output: str | Path,
+    *,
+    now: float | None = None,
+    limit: int = 60,
+) -> dict[str, Any]:
+    """Write the dedicated same-origin public pipeline snapshot.
+
+    Read-only SQLite connection: this feed never takes the writer lock or
+    modifies scan state, and its file lives outside the rsync-managed site.
+    """
+    root = Path(root)
+    state_path = root / "state.sqlite3"
+    if not state_path.is_file():
+        raise FileNotFoundError(f"state database is missing: {state_path}")
+    spec_path = root / "spec.json"
+    spec_value = specs.spec_id(spec_path) if spec_path.is_file() else "legacy"
+    conn = sqlite3.connect(f"file:{state_path.resolve()}?mode=ro", uri=True, timeout=2.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=2000")
+        doc = pipeline_snapshot(_ReadOnlyState(conn, spec_value), now=now, limit=limit)
+    finally:
+        conn.close()
+    atomic(Path(output), encode(doc), mode=0o644)
+    return doc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--limit", type=int, default=60)
+    parser.add_argument("--now", type=float)
+    args = parser.parse_args(argv)
+    try:
+        doc = refresh_pipeline(args.root, args.output, now=args.now, limit=args.limit)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True))
+        return 1
+    print(
+        json.dumps(
+            {"ok": True, "as_of": doc["as_of"], "counts": doc["counts"]},
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
