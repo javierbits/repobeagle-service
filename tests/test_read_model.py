@@ -372,6 +372,49 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("https://github.com/javierbits/repobeagle", index)
         self.assertTrue((self.out / "og.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_llms_txt_orientates_agents_with_routes_and_semantics(self):
+        self.add_evidence(REPO, A)
+        self.pub.render()
+        text = (self.out / "llms.txt").read_text()
+        manifest = json.loads((self.out / "v1/manifest.json").read_bytes())
+        self.assertTrue(text.startswith("# RepoBeagle\n"))
+        self.assertIn(f"Catalog as of {manifest['as_of']}:", text)
+        self.assertIn("1 repositories", text)
+        self.assertIn("1 verified_current", text)
+        self.assertIn("YELLOW 1", text)
+        self.assertIn("REVIEW 1", text)
+        for needle in (
+            "## How to look up a repository",
+            "## Read model routes",
+            "## Status values (precedence order)",
+            "## Assessment semantics",
+            "## Trust and limits",
+            "https://repobeagle.com/v1/manifest.json",
+            "https://repobeagle.com/v1/index.json",
+            "https://repobeagle.com/v1/search/index.json",
+            "https://repobeagle.com/v1/repos/{host}/{owner}/{name}/latest.json",
+            "https://repobeagle.com/v1/repos/{host}/{owner}/{name}/history/index.json",
+            "https://repobeagle.com/repo/{host}/{owner}/{name}.html",
+            "https://repobeagle.com/v1/pipeline.json",
+            "https://repobeagle-live.pages.dev/pipeline.json",
+            "verified_current",
+            "pending",
+            "stale",
+            "unavailable",
+            "withdrawn",
+            "never_resolved",
+            "ALLOW",
+            "REVIEW",
+            "BLOCK",
+            "INSUFFICIENT",
+            "cannot",
+            "detect poisoned tensors",
+            "GREEN is evidence, not proof",
+            "https://github.com/javierbits/repobeagle",
+        ):
+            self.assertIn(needle, text)
+        self.assertNotIn("http://", text)
+
     def test_index_includes_historical_reports_for_pending_heads(self):
         self.add_evidence(REPO, A)
         self.pub.observe(REPO, B)
