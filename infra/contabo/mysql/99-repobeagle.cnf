@@ -1,0 +1,14 @@
+[mysqld]
+# Single-host private MySQL. Only loopback TCP and the local socket are used.
+bind-address = 127.0.0.1
+mysqlx-bind-address = 127.0.0.1
+require_secure_transport = ON
+local_infile = OFF
+skip_name_resolve = ON
+max_connections = 64
+innodb_buffer_pool_size = 2G
+
+# Generate these on the host outside Git; keep the key mode 0600 owned by mysql.
+ssl_ca = /etc/mysql/repobeagle/ca.pem
+ssl_cert = /etc/mysql/repobeagle/server-cert.pem
+ssl_key = /etc/mysql/repobeagle/server-key.pem

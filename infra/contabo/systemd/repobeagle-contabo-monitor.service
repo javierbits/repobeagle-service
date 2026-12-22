@@ -1,0 +1,16 @@
+[Unit]
+Description=RepoBeagle Contabo monitoring and alert evaluation
+After=network-online.target mysql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/repobeagle-service/current
+ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 %h/.local/share/repobeagle-service/venv/bin/python -m ops.contabo_monitor --config %h/.config/repobeagle/contabo-monitor.json --out %h/.local/share/repobeagle-monitor/status.json
+SuccessExitStatus=1
+TimeoutStartSec=2min
+UMask=0077
+NoNewPrivileges=true
+Nice=15
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=32

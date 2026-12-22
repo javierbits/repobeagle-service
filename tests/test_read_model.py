@@ -90,6 +90,20 @@ class ReadModelTests(unittest.TestCase):
         self.pub = Publisher(self.root / "publisher.sqlite3", self.out)
         self.addCleanup(self.pub.db.close)
 
+    def test_atomic_temp_name_is_narrowly_excludable(self):
+        path = self.out / "nested" / "page.html"
+        seen = {}
+        real_replace = publish.os.replace
+
+        def capture(source, destination):
+            seen["name"] = Path(source).name
+            return real_replace(source, destination)
+
+        with mock.patch.object(publish.os, "replace", side_effect=capture):
+            publish.atomic(path, b"data")
+        self.assertRegex(seen["name"], r"^\.rb-publish-.+\.tmp$")
+        self.assertEqual(path.read_bytes(), b"data")
+
     def add_evidence(self, repo=REPO, sha=A, doc=None, *, expiry=None, alias=True):
         doc = doc or raw_doc(repo=repo, sha=sha)
         raw = json.dumps(doc).encode()
@@ -370,7 +384,30 @@ class ReadModelTests(unittest.TestCase):
         self.assertIn("has historical report", index)
         self.assertIn("x.historical", index)
         self.assertIn("knownRisks", index)
+        self.assertIn("lastVerdict", index)
+        self.assertIn("indexCounts", index)
+        self.assertIn("with a public report", index)
+        self.assertIn("last published verdict per repository with a report", index)
+        self.assertIn("read('v1/index.json')", index)
+        self.assertNotIn(
+            "Promise.all([read('v1/index.json'), read('v1/search/index.json')])", index
+        )
+        self.assertIn("stamp(liveDoc) > stamp(localDoc)", index)
         self.assertNotIn('id="stat-historical"', index)
+        search_index = json.loads((self.out / "v1/search/index.json").read_bytes())
+        shard_entries = []
+        for path in search_index["prefix_map"][publish.repo_prefix(REPO)]:
+            shard_entries.extend(json.loads((self.out / path).read_bytes()))
+        entry = next(item for item in shard_entries if item["repo"] == REPO)
+        self.assertEqual(entry["status"], "pending")
+        self.assertEqual(entry["historical"]["sha"], A)
+        self.assertEqual(entry["historical"]["risk"], "YELLOW")
+        self.assertEqual(entry["historical"]["status"], "historical")
+        page_text = (self.out / "repo/huggingface.co/owner/model.html").read_text()
+        self.assertIn("Historical — prior result, not current verification", page_text)
+        self.assertIn("YELLOW", page_text)
+        self.assertIn("download REVIEW", page_text)
+        self.assertIn("Report</a>", page_text)
 
     def test_report_page_escaping_weights_links_and_crawl(self):
         findings = [

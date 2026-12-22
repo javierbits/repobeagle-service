@@ -1,0 +1,9 @@
+{
+  "schema": "historical-writer-freeze",
+  "schema_version": 1,
+  "frozen": true,
+  "frozen_at": "2026-12-20T12:00:00Z",
+  "legacy_writer_stopped": true,
+  "service_writer_stopped": true,
+  "writer_id": "operator-change-window"
+}

@@ -1,0 +1,41 @@
+-- Operator template only. Substitute strong unique passwords privately on the
+-- host; never commit real credentials. Accounts are loopback-only and TLS-only.
+CREATE USER IF NOT EXISTS 'catalog_api'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_API_PASSWORD>' REQUIRE SSL;
+CREATE USER IF NOT EXISTS 'catalog_writer'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_PUBLISHER_PASSWORD>' REQUIRE SSL;
+CREATE USER IF NOT EXISTS 'catalog_migrator'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_MIGRATOR_PASSWORD>' REQUIRE SSL;
+CREATE USER IF NOT EXISTS 'history_importer'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_HISTORY_PASSWORD>' REQUIRE SSL;
+CREATE USER IF NOT EXISTS 'history_migrator'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_HISTORY_MIGRATOR_PASSWORD>' REQUIRE SSL;
+CREATE USER IF NOT EXISTS 'backup_reader'@'127.0.0.1'
+  IDENTIFIED BY '<REPLACE_WITH_BACKUP_PASSWORD>' REQUIRE SSL;
+
+-- Public API: read-only public projection, no private history privileges.
+GRANT SELECT ON repobeagle_catalog.* TO 'catalog_api'@'127.0.0.1';
+
+-- Publisher/projection writer: public catalog only.
+GRANT SELECT, INSERT, UPDATE, DELETE ON repobeagle_catalog.*
+  TO 'catalog_writer'@'127.0.0.1';
+
+-- Versioned migration account: public catalog schema only; no history access.
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+  ON repobeagle_catalog.* TO 'catalog_migrator'@'127.0.0.1';
+
+-- Historical preservation importer: private history only.
+GRANT SELECT, INSERT, UPDATE, DELETE ON repobeagle_history.*
+  TO 'history_importer'@'127.0.0.1';
+
+-- Versioned private history migration account: private history schema only.
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, REFERENCES
+  ON repobeagle_history.* TO 'history_migrator'@'127.0.0.1';
+
+-- Dump reader: read-only on both schemas for encrypted off-host backups.
+GRANT SELECT, LOCK TABLES, SHOW VIEW, TRIGGER, EVENT ON repobeagle_catalog.*
+  TO 'backup_reader'@'127.0.0.1';
+GRANT SELECT, LOCK TABLES, SHOW VIEW, TRIGGER, EVENT ON repobeagle_history.*
+  TO 'backup_reader'@'127.0.0.1';
+
+FLUSH PRIVILEGES;

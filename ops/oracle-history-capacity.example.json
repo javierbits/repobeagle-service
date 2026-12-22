@@ -1,0 +1,20 @@
+{
+  "schema": "historical-capacity",
+  "schema_version": 1,
+  "observed_at": "2026-12-20T12:00:00Z",
+  "mysql": {
+    "data_logs_capacity_gb": 50,
+    "used_gb": 0,
+    "log_overhead_ratio": 0.35
+  },
+  "staging": {
+    "free_gb": 200
+  },
+  "off_host_backup": {
+    "free_gb": 200,
+    "independent": true,
+    "off_host": true,
+    "encrypted": true,
+    "restore_tested": true
+  }
+}

@@ -22,8 +22,107 @@ SQLITE_DBS = (
     ("vault/archive.sqlite3", "vault/archive.sqlite3"),
     ("vault/publisher.sqlite3", "vault/publisher.sqlite3"),
 )
-COPY_DIRS = ("raw", "site", "tools", "vault/objects", "vault/imports", "vault/quarantine")
+COPY_DIRS = ("raw", "site", "tools", "vault")
 COPY_FILES = ("spec.json", "snapshot", "import.json", "modes.json")
+
+CREDENTIAL_IGNORE = (
+    ".env",
+    ".env.*",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    "secrets",
+    "credentials",
+    "keys",
+    "private-keys",
+    "signing",
+    "signers",
+    "tokens",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "*.jks",
+    "*.kdbx",
+    "*.token",
+    "*.secret",
+    "*.credential",
+    "*.credentials",
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+    "credentials.json",
+    "secrets.json",
+    "signing-key*",
+    "signing_key*",
+)
+
+
+def _credential_rel(rel: str) -> bool:
+    parts = [part.casefold() for part in rel.split("/")]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if any(
+        part
+        in {
+            ".env",
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            "secrets",
+            "credentials",
+            "keys",
+            "private-keys",
+            "signing",
+            "signers",
+            "tokens",
+        }
+        for part in parts[:-1]
+    ):
+        return True
+    if basename in {
+        ".env",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials.json",
+        "secrets.json",
+        "signing-key",
+        "signing_key",
+    }:
+        return True
+    return (
+        basename.startswith(".env.")
+        or basename.startswith(("signing-key", "signing_key"))
+        or basename.endswith(
+            (
+                ".pem",
+                ".key",
+                ".p12",
+                ".pfx",
+                ".jks",
+                ".kdbx",
+                ".token",
+                ".secret",
+                ".credential",
+                ".credentials",
+            )
+        )
+    )
+
+
+def _sqlite_rels(root: Path) -> list[str]:
+    found = []
+    for path in sorted(root.rglob("*.sqlite3")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if not _credential_rel(rel):
+            found.append(rel)
+    return found
 
 
 def _digest(path: Path) -> str:
@@ -97,23 +196,40 @@ def backup(
             raise RuntimeError("insufficient space for backup and reserve")
         out = Path(tempfile.mkdtemp(prefix="repobeagle-backup-", dir=dest))
         databases = {}
-        for rel, target_rel in SQLITE_DBS:
+        data_rels = {rel for rel, _ in SQLITE_DBS if (data_dir / rel).is_file()}
+        data_rels.update(_sqlite_rels(data_dir))
+        for rel in sorted(data_rels):
             source = data_dir / rel
-            if source.is_file():
-                databases[rel] = _backup_sqlite(source, out / target_rel)
+            if source.is_file() and not _credential_rel(rel):
+                databases[rel] = _backup_sqlite(source, out / rel)
         observer_db = None
         if observer_dir is not None:
-            source = observer_dir / "observations.sqlite3"
-            if source.is_file():
-                observer_db = "observer/observations.sqlite3"
-                databases["observer"] = _backup_sqlite(source, out / observer_db)
+            for rel in _sqlite_rels(observer_dir):
+                source = observer_dir / rel
+                db_key = "observer" if rel == "observations.sqlite3" else f"observer/{rel}"
+                target_rel = f"observer/{rel}"
+                databases[db_key] = _backup_sqlite(source, out / target_rel)
+                observer_db = target_rel
+            if observer_dir.is_dir():
+                shutil.copytree(
+                    observer_dir,
+                    out / "observer",
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(
+                        "*.sqlite3", "*.sqlite3-*", "*-wal", "*-shm", *CREDENTIAL_IGNORE
+                    ),
+                    symlinks=False,
+                )
         for rel in COPY_DIRS:
             source = data_dir / rel
             if source.is_dir():
                 shutil.copytree(
                     source,
                     out / rel,
-                    ignore=shutil.ignore_patterns("*.sqlite3", "*.sqlite3-*", "*-wal", "*-shm"),
+                    dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(
+                        "*.sqlite3", "*.sqlite3-*", "*-wal", "*-shm", *CREDENTIAL_IGNORE
+                    ),
                     symlinks=False,
                 )
         for rel in COPY_FILES:

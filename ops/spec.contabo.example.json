@@ -1,0 +1,17 @@
+{
+  "image": "ghcr.io/javierbits/repobeagle@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "network": "rb-restricted-contabo",
+  "proxy": "http://rb-contabo-relay:3128",
+  "platform": "linux/amd64",
+  "selection": "repository",
+  "ruleset": "92559dde022f",
+  "toolchain": "fe41595ee23898b9355627256d2663d5b79ad161",
+  "scanner_version": "1.206.0",
+  "policy": "builtin",
+  "profile": "balanced",
+  "args": [
+    "--consumer",
+    "--action",
+    "open"
+  ]
+}

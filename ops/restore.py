@@ -24,6 +24,17 @@ def _digest(path: Path) -> str:
     return h.hexdigest()
 
 
+def _safe_db_rel(rel: str) -> bool:
+    return (
+        isinstance(rel, str)
+        and rel.endswith(".sqlite3")
+        and not rel.startswith("/")
+        and "\\" not in rel
+        and "\x00" not in rel
+        and all(part not in ("", ".", "..") for part in rel.split("/"))
+    )
+
+
 def _verify_inventory_bytes(
     backup_dir: Path, *, require_signature: bool = True
 ) -> tuple[dict, bytes]:
@@ -74,17 +85,11 @@ def _verify_inventory_bytes(
     databases = inventory.get("databases")
     if not isinstance(databases, dict):
         raise ValueError("missing database inventory")
-    recognized_databases = {
-        "state.sqlite3",
-        "vault/archive.sqlite3",
-        "vault/publisher.sqlite3",
-        "observer/observations.sqlite3",
-    }
     declared_files = set()
     for name, meta in databases.items():
-        rel = "observer/observations.sqlite3" if name == "observer" else name
-        if rel not in recognized_databases:
-            raise ValueError("unknown declared database: " + str(name))
+        rel = "observer/observations.sqlite3" if name == "observer" else str(name)
+        if not _safe_db_rel(rel):
+            raise ValueError("unsafe declared database: " + str(name))
         if rel not in expected_files:
             raise ValueError("missing required database: " + str(name))
         declared_files.add(rel)
@@ -104,7 +109,9 @@ def _verify_inventory_bytes(
                 or count < 0
             ):
                 raise ValueError("invalid database table count inventory")
-    undeclared = sorted(recognized_databases & set(expected_files) - declared_files)
+    undeclared = sorted(
+        {rel for rel in expected_files if rel.endswith(".sqlite3")} - declared_files
+    )
     if undeclared:
         raise ValueError("database file missing from database inventory: " + undeclared[0])
     return inventory, data
@@ -307,15 +314,6 @@ def restore_runtime_data(
         databases = inventory.get("databases")
         if not isinstance(databases, dict) or "state.sqlite3" not in databases:
             raise ValueError("backup missing state.sqlite3")
-        allowed_databases = {
-            "state.sqlite3",
-            "vault/archive.sqlite3",
-            "vault/publisher.sqlite3",
-            "observer",
-        }
-        unknown_databases = set(databases) - allowed_databases
-        if unknown_databases:
-            raise ValueError("unknown declared database: " + sorted(unknown_databases)[0])
         for rel in ("state.sqlite3", "vault/archive.sqlite3", "vault/publisher.sqlite3"):
             if rel in databases:
                 if not (backup_dir / rel).is_file():
@@ -496,21 +494,9 @@ def rehearse(
             shutil.copyfile(path, target)
     report: dict = {"ok": True, "discrepancies": []}
     databases = {}
-    for rel, target_rel in (
-        ("state.sqlite3", "state.sqlite3"),
-        ("vault/archive.sqlite3", "vault/archive.sqlite3"),
-        ("vault/publisher.sqlite3", "vault/publisher.sqlite3"),
-    ):
-        path = dest / target_rel
-        if path.is_file() or rel in inventory.get("databases", {}):
-            databases[rel] = _check_db(
-                path, (inventory.get("databases", {}).get(rel) or {}).get("tables")
-            )
-    if "observer" in inventory.get("databases", {}):
-        databases["observer"] = _check_db(
-            dest / "observer" / "observations.sqlite3",
-            inventory["databases"]["observer"].get("tables"),
-        )
+    for name, meta in inventory.get("databases", {}).items():
+        rel = "observer/observations.sqlite3" if name == "observer" else name
+        databases[name] = _check_db(dest / rel, (meta or {}).get("tables"))
     report["databases"] = databases
 
     # Verify immutable raw evidence referenced by scan attempts.
