@@ -29,6 +29,7 @@ ALLOWED_PATTERNS = (
     "ops/spec.json",
     "ops/modes.example.json",
     "ops/tools/index-*.txt",
+    "migrations/*/*.sql",
 )
 
 

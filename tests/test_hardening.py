@@ -509,6 +509,8 @@ class DeployProvenanceTests(unittest.TestCase):
         root = Path(td.name) / "src"
         (root / "rb_service").mkdir(parents=True)
         (root / "ops" / "tools").mkdir(parents=True)
+        (root / "migrations" / "mysql").mkdir(parents=True)
+        (root / "migrations" / "mysql" / "0001.sql").write_text("SELECT 1;\n")
         (root / "rb_service" / "x.py").write_text("VALUE = 1\n")
         (root / "rb_service" / "providers").mkdir()
         (root / "rb_service" / "providers" / "__init__.py").write_text("VALUE = 1\n")
@@ -532,6 +534,7 @@ class DeployProvenanceTests(unittest.TestCase):
         manifest = deploy.stage_release(root, dest, commit=head)
         self.assertEqual(manifest["commit"], head)
         self.assertIn("rb_service/providers/__init__.py", manifest["files"])
+        self.assertIn("migrations/mysql/0001.sql", manifest["files"])
         upgrade = (Path(__file__).resolve().parent.parent / "ops" / "upgrade.sh").read_text()
         self.assertIn("PYTHONDONTWRITEBYTECODE=1", upgrade)
         with self.assertRaisesRegex(ValueError, "commit does not match"):

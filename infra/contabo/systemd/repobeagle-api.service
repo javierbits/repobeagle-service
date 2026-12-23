@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=%h/.local/share/repobeagle-service/current
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 Environment=PYTHONPATH=%h/.local/share/repobeagle-service/api-app:%h/.local/share/repobeagle-service/current
 EnvironmentFile=%h/.config/repobeagle/api.env
 ExecStart=%h/.local/share/repobeagle-service/venv/bin/python -m api
