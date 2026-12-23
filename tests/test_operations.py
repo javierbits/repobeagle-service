@@ -121,6 +121,19 @@ class HealthTests(unittest.TestCase):
             disk_reserve_gib=0,
         )
         self.assertIn("failed_jobs", bad["reasons"])
+        # Deterministic containment failures stay visible without alerting as retries.
+        with self.state.conn:
+            self.state.conn.execute("UPDATE queue SET retry_class='containment'")
+        contained = health.components(
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            disk_reserve_gib=0,
+        )
+        self.assertNotIn("failed_jobs", contained["reasons"])
+        self.assertEqual(contained["components"]["queue"]["containment_failed"], 1)
         # Discovery stale.
         self.state.set_meta("last_poll:legacy", "2020-01-01T00:00:00Z")
         stale = health.components(
