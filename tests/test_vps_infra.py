@@ -58,7 +58,7 @@ class VPSInfraTests(unittest.TestCase):
         self.assertIn("autoindex off;", text)
         self.assertNotIn("0.0.0.0:8080", text)
 
-    def test_units_are_private_and_single_worker(self):
+    def test_units_are_private_and_parallel_workers(self):
         units = INFRA / "systemd"
         api = (units / "repobeagle-api.service").read_text()
         self.assertIn("EnvironmentFile=%h/.config/repobeagle/api.env", api)
@@ -66,8 +66,8 @@ class VPSInfraTests(unittest.TestCase):
         self.assertIn("venv/bin/python -m api", api)
         self.assertNotIn("RB_ORACLE_MYSQL_DSN=", api)
         scan = (units / "repobeagle-scan.service").read_text()
-        self.assertIn("--workers 1", scan)
-        self.assertIn("--limit 6", scan)
+        self.assertIn("--workers 2", scan)
+        self.assertIn("--limit 12", scan)
         self.assertNotIn("--limit 60", scan)
         scan_timer = (ROOT / "ops" / "repobeagle-scan.timer").read_text()
         self.assertIn("OnUnitInactiveSec=15s", scan_timer)

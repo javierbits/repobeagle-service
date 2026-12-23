@@ -26,7 +26,7 @@ cutover gates pass.
   `rb-restricted-vps` with the existing relay restriction. The image is
   digest-pinned, verified with cosign against the RepoBeagle image workflow
   identity, and qualified as `linux/amd64` before enabling scans. The VPS
-  scan unit uses one worker.
+  scan unit uses two bounded workers.
 - Secrets: MySQL DSNs, backup signing key, history signing key, evidence
   signing key, Hugging Face provider token, GPG keyring and Cloudflare
   credentials live outside Git in mode-0600 files or private keyrings. They are
@@ -39,7 +39,7 @@ cutover gates pass.
 | `infra/vps/mysql/` | Loopback/TLS server config, database bootstrap and least-privilege grant template |
 | `infra/vps/firewall/` | UFW template; only 22/80/443 inbound |
 | `infra/vps/nginx/repobeagle.conf` | HTTPS frontend and loopback API proxy |
-| `infra/vps/systemd/` | API, single-worker scan, encrypted backup, monitoring, public catalog projection and public-sync units |
+| `infra/vps/systemd/` | API, parallel scan, encrypted backup, monitoring, public catalog projection and public-sync units |
 | `ops/vps_preflight.py` | Offline inventory validator for host, MySQL, API, Docker, backup, monitoring, rollback and scope |
 | `ops/vps_image_check.py` | Read-only Docker image/network qualification; rejects non-amd64 and unpinned images |
 | `ops/vps_backup.py` | Sealed service backup + public/private MySQL dumps -> signed envelope -> OpenPGP archive; verify/copy/restore |

@@ -99,10 +99,10 @@ python3 -m venv /home/repobeagle/.local/share/repobeagle-service/venv
 
 Install the role units needed on VPS (discovery, admission, staging,
 health, scan timer) plus the VPS units from `infra/vps/systemd/`
-(API, single-worker scan override, encrypted backup, monitor, public sync,
+(API, parallel scan override, encrypted backup, monitor, public sync,
 auto-deploy) in `~repobeagle/.config/systemd/user/`. Do not install or enable
 the Cloudflare Pages deploy/live units or the finite observer timer. Use the
-VPS single-worker scan unit.
+VPS parallel scan unit.
 
 Enable `repobeagle-autodeploy.timer` so merges to the public `main` branch are
 staged as immutable releases, migrated, switched atomically, and followed by an
@@ -138,7 +138,7 @@ python3 -m ops.vps_image_check \
 
 Qualification fails closed for arm64, missing repo digest, non-isolated
 network or unpinned images. The VPS spec uses `platform: linux/amd64`,
-`network: rb-restricted-vps`, the relay proxy and one worker.
+`network: rb-restricted-vps`, the relay proxy and two bounded workers.
 
 ## 5. Historical preservation before cutover
 
