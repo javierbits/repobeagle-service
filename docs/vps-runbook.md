@@ -138,7 +138,7 @@ python3 -m ops.vps_image_check \
 
 Qualification fails closed for arm64, missing repo digest, non-isolated
 network or unpinned images. The VPS spec uses `platform: linux/amd64`,
-`network: rb-restricted-vps`, the relay proxy and two bounded workers.
+`network: rb-restricted-vps`, the relay proxy and three bounded workers.
 
 ## 5. Historical preservation before cutover
 

@@ -26,7 +26,7 @@ cutover gates pass.
   `rb-restricted-vps` with the existing relay restriction. The image is
   digest-pinned, verified with cosign against the RepoBeagle image workflow
   identity, and qualified as `linux/amd64` before enabling scans. The VPS
-  scan unit uses two bounded workers.
+  scan unit uses three bounded workers.
 - Secrets: MySQL DSNs, backup signing key, history signing key, evidence
   signing key, Hugging Face provider token, GPG keyring and Cloudflare
   credentials live outside Git in mode-0600 files or private keyrings. They are
