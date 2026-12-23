@@ -37,7 +37,8 @@ The original pilot below follows the Hugging Face Hub and builds a private previ
 - Python 3.11+ (stdlib only)
 - A working `repobeagle` command (or set `RB_SERVICE_REPOBEAGLE` to the CLI path, e.g.
   `python3 /path/to/repobeagle/repobeagle.py`)
-- Optional `HF_TOKEN` for Hub API / clone rate limits
+- Optional `HF_TOKEN` or token file (`RB_HF_TOKEN_FILE`, default
+  `~/.cache/huggingface/token`) for Hub API / clone rate limits
 - Docker for the pinned scanner image; pass `--no-docker` to scan locally
 
 ### Quick start
