@@ -26,13 +26,34 @@ def event(repo=REPO, sha=A, **fields):
     return base
 
 
+class QueueAgingTests(unittest.TestCase):
+    def test_aged_low_priority_beats_new_high_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = State(Path(td) / "state.sqlite3")
+            try:
+                state.enqueue("old/model", A, priority=10)
+                state.conn.execute(
+                    "UPDATE queue SET enqueued_at=? WHERE repo=?",
+                    ("2026-12-23T00:00:00Z", "old/model"),
+                )
+                state.enqueue("new/model", B, priority=50)
+                row = state.claim(1, now="2026-12-23T10:00:00Z")[0]
+                self.assertEqual(row["repo"], "old/model")
+            finally:
+                state.close()
+
+
 class DecisionTests(unittest.TestCase):
     def test_priority_bands_aging_and_popularity(self):
         cfg = AdmissionConfig()
-        self.assertEqual(decide(event(incident=True), AdmissionView(), cfg, now=NOW)["priority"], 100)
+        self.assertEqual(
+            decide(event(incident=True), AdmissionView(), cfg, now=NOW)["priority"], 100
+        )
         trusted = decide(
             event(previously_trusted=True, change_class="code_or_loader_change"),
-            AdmissionView(), cfg, now=NOW,
+            AdmissionView(),
+            cfg,
+            now=NOW,
         )
         self.assertEqual(trusted["priority"], 100)
         watched = decide(event(watched=True), AdmissionView(), cfg, now=NOW)
@@ -46,12 +67,12 @@ class DecisionTests(unittest.TestCase):
         # Aging raises priority after waiting; popularity affects urgency only.
         aged = decide(
             event(watched=True, observed_at=admission._iso(NOW - 7200)),
-            AdmissionView(), cfg, now=NOW,
+            AdmissionView(),
+            cfg,
+            now=NOW,
         )
         self.assertEqual(aged["priority"], 82)
-        popular = decide(
-            event(curated=True, stars=1_000_000), AdmissionView(), cfg, now=NOW
-        )
+        popular = decide(event(curated=True, stars=1_000_000), AdmissionView(), cfg, now=NOW)
         self.assertEqual(popular["priority"], 55)
         self.assertFalse(popular["trust_granted"])
 
@@ -65,15 +86,15 @@ class DecisionTests(unittest.TestCase):
             event(action=None),
         ):
             self.assertEqual(decide(bad, view, cfg, now=NOW)["decision"], "hold")
-        future = decide(
-            event(eligible_at=admission._iso(NOW + 600)), view, cfg, now=NOW
-        )
+        future = decide(event(eligible_at=admission._iso(NOW + 600)), view, cfg, now=NOW)
         self.assertEqual((future["decision"], future["reason"]), ("defer", "not_yet_eligible"))
         self.assertEqual(future["earliest_eligible"], admission._iso(NOW + 600))
 
         reuse_view = AdmissionView(valid_evidence={(REPO, A, "legacy")})
         reused = decide(event(), reuse_view, cfg, now=NOW)
-        self.assertEqual((reused["decision"], reused["reason"]), ("reuse", "valid_current_evidence"))
+        self.assertEqual(
+            (reused["decision"], reused["reason"]), ("reuse", "valid_current_evidence")
+        )
 
         merge_view = AdmissionView(active_work={(REPO, A, "legacy")})
         merged = decide(event(), merge_view, cfg, now=NOW)
@@ -94,16 +115,19 @@ class DecisionTests(unittest.TestCase):
             now=NOW,
         )
         self.assertEqual(not_repairable["decision"], "defer")
-        pending = decide(
-            event(previous_head=B), AdmissionView(), cfg, now=NOW
-        )
+        pending = decide(event(previous_head=B), AdmissionView(), cfg, now=NOW)
         self.assertTrue(pending["assessment_pending"])
 
     def test_capacity_circuits_and_reserved_regressions(self):
         cfg = AdmissionConfig(
-            max_queue_jobs=4, max_queue_bytes=10_000, max_per_publisher=2,
-            max_provider_share=0.5, reserve_priority=80, reserve_slots=2,
-            reserve_bytes=2_000, curated_reserve_slots=0,
+            max_queue_jobs=4,
+            max_queue_bytes=10_000,
+            max_per_publisher=2,
+            max_provider_share=0.5,
+            reserve_priority=80,
+            reserve_slots=2,
+            reserve_bytes=2_000,
+            curated_reserve_slots=0,
         )
         full = AdmissionView(pending_jobs=4, pending_bytes=5_000)
         deferred = decide(event(), full, cfg, now=NOW)
@@ -114,13 +138,9 @@ class DecisionTests(unittest.TestCase):
             "queue_byte_cap",
         )
         burst = AdmissionView(pending_jobs=1, by_publisher={"owner": 2})
-        self.assertEqual(
-            decide(event(), burst, cfg, now=NOW)["reason"], "publisher_burst_cap"
-        )
+        self.assertEqual(decide(event(), burst, cfg, now=NOW)["reason"], "publisher_burst_cap")
         fair = AdmissionView(pending_jobs=1, by_provider={"huggingface": 2})
-        self.assertEqual(
-            decide(event(), fair, cfg, now=NOW)["reason"], "provider_fair_share"
-        )
+        self.assertEqual(decide(event(), fair, cfg, now=NOW)["reason"], "provider_fair_share")
         # A watched regression bypasses normal caps using the reserved slots.
         reserved = decide(
             event(watched=True),
@@ -171,7 +191,9 @@ class AdmissionStateTests(unittest.TestCase):
         self.assertEqual(self.state.queue_size(), 1)
         self.assertEqual(len(self.state.admission_decisions()), 1)
         self.assertEqual(
-            self.state.conn.execute("SELECT count(*) FROM events_outbox WHERE kind='job_enqueued'").fetchone()[0],
+            self.state.conn.execute(
+                "SELECT count(*) FROM events_outbox WHERE kind='job_enqueued'"
+            ).fetchone()[0],
             1,
         )
         # Replaying the same event key does not duplicate the queue row or decision.
@@ -273,9 +295,7 @@ class SimulationTests(unittest.TestCase):
         self.assertGreater(result["starved"], 0) if result["wait_seconds"]["max"] > 3600 else None
 
     def test_hot_publisher_and_spike_fairness(self):
-        cfg = AdmissionConfig(
-            max_queue_jobs=20, max_per_publisher=2, max_provider_share=0.5
-        )
+        cfg = AdmissionConfig(max_queue_jobs=20, max_per_publisher=2, max_provider_share=0.5)
         events = [
             event(repo="hot/model", sha=f"{i:040x}", observed_at=admission._iso(NOW))
             for i in range(50)
@@ -299,8 +319,11 @@ class SimulationTests(unittest.TestCase):
 
         # High-priority regressions use reserved slots while untracked work defers.
         cfg2 = AdmissionConfig(
-            max_queue_jobs=2, reserve_slots=2, reserve_priority=80,
-            max_per_publisher=10, max_provider_share=1.0,
+            max_queue_jobs=2,
+            reserve_slots=2,
+            reserve_priority=80,
+            max_per_publisher=10,
+            max_provider_share=1.0,
             curated_reserve_slots=0,
         )
         spike = [
