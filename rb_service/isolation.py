@@ -14,44 +14,26 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .sources import revision, target
+from .tokens import hf_token, read_token_file
 
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 GRACE_SECONDS = 5.0
 RELAY_PORT = 3128
 ACTIONS = ("load", "open", "execute", "download", "install", "extract")
-TOKEN_PATTERN = re.compile(r"[^\s\x00-\x1f=]+")
-
-
-def _read_token_file(path: str | Path | None) -> str | None:
-    if path is None:
-        return None
-    candidate = Path(path).expanduser()
-    try:
-        if candidate.is_symlink() or not candidate.is_file():
-            return None
-        raw = candidate.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return None
-    if not raw or len(raw) > 4096 or not TOKEN_PATTERN.fullmatch(raw):
-        return None
-    return raw
 
 
 @contextmanager
 def _worker_env_file():
     """Pass provider tokens via a private --env-file, never argv or logs."""
     entries: list[tuple[str, str]] = []
-    hf_path = os.environ.get("RB_HF_TOKEN_FILE")
-    if hf_path is None:
-        hf_path = str(Path.home() / ".cache" / "huggingface" / "token")
-    hf = _read_token_file(hf_path)
+    hf = hf_token()
     if hf:
         entries.extend((("HF_TOKEN", hf), ("HUGGING_FACE_HUB_TOKEN", hf)))
     for env_key, names in (
         ("RB_MODELSCOPE_TOKEN_FILE", ("MODELSCOPE_API_TOKEN",)),
         ("RB_GITHUB_TOKEN_FILE", ("GITHUB_TOKEN", "GH_TOKEN")),
     ):
-        token = _read_token_file(os.environ.get(env_key))
+        token = read_token_file(os.environ.get(env_key))
         if token:
             entries.extend((name, token) for name in names)
     if not entries:

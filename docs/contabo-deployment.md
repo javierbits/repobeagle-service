@@ -28,9 +28,9 @@ cutover gates pass.
   identity, and qualified as `linux/amd64` before enabling scans. The Contabo
   scan unit uses one worker.
 - Secrets: MySQL DSNs, backup signing key, history signing key, evidence
-  signing key, GPG keyring and Cloudflare credentials live outside Git in
-  mode-0600 files or private keyrings. They are never written to argv, logs,
-  status output or the repository.
+  signing key, Hugging Face provider token, GPG keyring and Cloudflare
+  credentials live outside Git in mode-0600 files or private keyrings. They are
+  never written to argv, logs, status output or the repository.
 
 ## Components
 
