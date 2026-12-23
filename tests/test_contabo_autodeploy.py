@@ -44,6 +44,7 @@ class AutoDeployTests(unittest.TestCase):
         origin = self.root / "origin"
         origin.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=origin, check=True)
+        subprocess.run(["git", "checkout", "-q", "-b", "main"], cwd=origin, check=True)
         subprocess.run(
             ["git", "config", "user.email", "test@example.invalid"],
             cwd=origin,
