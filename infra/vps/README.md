@@ -11,7 +11,7 @@ stored here.
 - `firewall/ufw.sh.example`: deny incoming, allow SSH/HTTP/HTTPS only.
 - `nginx/repobeagle.conf`: HTTPS static frontend plus `/v1/` and
   `/openapi.json` proxy to loopback FastAPI.
-- `systemd/`: API, single-worker amd64 scan override, encrypted backup,
+- `systemd/`: API, parallel amd64 scan override, encrypted backup,
   monitoring and public-site sync units/timers.
 
 See `docs/vps-deployment.md` and `docs/vps-runbook.md` for the full

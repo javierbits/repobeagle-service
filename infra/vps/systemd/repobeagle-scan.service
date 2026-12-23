@@ -1,14 +1,14 @@
 [Unit]
-Description=RepoBeagle bounded scan worker pass (VPS single worker)
+Description=RepoBeagle bounded scan worker pass (VPS parallel workers)
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/.local/share/repobeagle-service/current
-ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/scan.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles worker --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json --workers 1 --limit 6
+ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /usr/bin/flock -n %h/.local/share/repobeagle-service/scan.lock /usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 RB_SERVICE_MODE_FILE=%h/.local/share/repobeagle-service/modes.json /usr/bin/python3 -m rb_service.roles worker --root %h/.local/share/repobeagle-service --mode-file %h/.local/share/repobeagle-service/modes.json --workers 2 --limit 12
 TimeoutStartSec=35min
 UMask=0077
 NoNewPrivileges=true
 Nice=15
-MemoryMax=2G
-CPUQuota=150%
+MemoryMax=3G
+CPUQuota=250%
 TasksMax=64
