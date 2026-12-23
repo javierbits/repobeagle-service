@@ -107,6 +107,33 @@ class HealthTests(unittest.TestCase):
             disk_reserve_gib=0,
         )
         self.assertIn("oldest_ready_exceeded", old["reasons"])
+        # Delayed and leased work is not counted as oldest ready.
+        with self.state.conn:
+            self.state.conn.execute("UPDATE queue SET available_at='2099-01-01T00:00:00Z'")
+        delayed = health.components(
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            goal_queue_age=900,
+            disk_reserve_gib=0,
+        )
+        self.assertNotIn("oldest_ready_exceeded", delayed["reasons"])
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE queue SET available_at=NULL, lease='x', expires='2099-01-01T00:00:00Z'"
+            )
+        leased = health.components(
+            self.state.conn,
+            "legacy",
+            root=self.root,
+            now=NOW,
+            max_age=1500,
+            goal_queue_age=900,
+            disk_reserve_gib=0,
+        )
+        self.assertNotIn("oldest_ready_exceeded", leased["reasons"])
         # Failed jobs and expired leases.
         with self.state.conn:
             self.state.conn.execute(
