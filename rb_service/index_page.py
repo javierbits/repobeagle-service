@@ -155,9 +155,11 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
 #pipeline-active li.active { position: relative; overflow: hidden; border-color: rgba(34,230,216,.42);
   border-left-color: #22e6d8; box-shadow: 0 0 18px rgba(34,230,216,.08); }
 #pipeline-active li.active::after { content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 36%;
-  pointer-events: none; background: linear-gradient(100deg, transparent, rgba(34,230,216,.24), transparent);
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, #22e6d8 40%, #eaf7f7 55%, transparent) bottom / 100% 3px no-repeat,
+    linear-gradient(90deg, transparent, rgba(34,230,216,.28), transparent);
   transform: translateX(-130%) skewX(-18deg);
-  animation: row-scan 2.1s linear infinite; animation-delay: calc(var(--i, 0) * -.7s); }
+  animation: row-scan 1.8s linear infinite; animation-delay: calc(var(--i, 0) * -.6s); }
 #pipeline-active li.active code::before { content: "● "; color: #22e6d8;
   text-shadow: 0 0 8px rgba(34,230,216,.85); animation: active-dot 1.1s ease-in-out infinite; }
 #pipeline-queue li::before { content: "›"; color: #22e6d8; opacity: .55; flex: none;
@@ -205,8 +207,8 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
   100% { transform: translateX(430%) skewX(-18deg); } }
 @keyframes hot-count { 0%, 100% { opacity: 1; } 50% { opacity: .62; } }
 @keyframes rail-sweep { to { left: 110%; } }
-@keyframes row-scan { 0% { transform: translateX(-130%) skewX(-18deg); }
-  100% { transform: translateX(390%) skewX(-18deg); } }
+@keyframes row-scan { 0% { transform: translateX(-100%) skewX(-18deg); }
+  100% { transform: translateX(280%) skewX(-18deg); } }
 @keyframes active-dot { 0%, 100% { opacity: 1; } 50% { opacity: .3; } }
 @keyframes queue-chevron { 0%, 100% { transform: translateX(0); opacity: .35; }
   50% { transform: translateX(3px); opacity: 1; } }
@@ -214,10 +216,17 @@ main { max-width: 72rem; margin: 1.5rem auto 3rem; padding: 0 1.25rem; }
   50% { opacity: .58; filter: brightness(1.55); } }
 @media (max-width: 820px) { .live-grid { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) {
-  .pipeline::before, .pipeline::after, .pipeline *, .pipeline *::before, .pipeline *::after {
-    animation: none !important;
+  .pipeline::before, .pipeline-brand .mark i, #pipeline-queue li::before, .lane-cell.on {
+    animation: none;
   }
-  .live-dot::after { display: none; }
+  .pipeline::after, .live-dot::after, .live-metric.hot::after, .rail-sweep {
+    display: none; animation: none;
+  }
+  .live-dot, #pipeline-active li.active code::before { animation: active-dot 2.6s ease-in-out infinite; }
+  #pipeline-active li.active::after {
+    transform: none; width: 100%; top: auto; height: 3px; background: #22e6d8;
+    animation: active-dot 2s ease-in-out infinite;
+  }
 }
 .toolbar { display: flex; flex-wrap: wrap; gap: .5rem; align-items: flex-end;
   justify-content: space-between; margin: 1rem 0; }
@@ -594,6 +603,7 @@ GREEN is evidence, not proof.
     if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
     if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
     ctx.fillStyle = 'rgba(255,255,255,.05)';
@@ -634,7 +644,11 @@ GREEN is evidence, not proof.
   function startSpark(rows) {
     sparkRows = (rows || []).slice().reverse();
     drawSpark(performance.now());
-    if (prefersReducedMotion()) return;
+    if (prefersReducedMotion()) {
+      if (sparkRaf !== null) cancelAnimationFrame(sparkRaf);
+      sparkRaf = null;
+      return;
+    }
     if (!sparkRaf) {
       const tick = now => {
         if (now - lastSparkFrame >= 33) {
@@ -645,6 +659,11 @@ GREEN is evidence, not proof.
       };
       sparkRaf = requestAnimationFrame(tick);
     }
+  }
+  if (motionQuery && motionQuery.addEventListener) {
+    motionQuery.addEventListener('change', () => {
+      if (pipelineDoc) startSpark(pipelineDoc.recent);
+    });
   }
   function renderLanes(rows) {
     const buckets = {ALLOW: [], REVIEW: [], BLOCK: []};

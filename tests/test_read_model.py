@@ -364,6 +364,14 @@ class ReadModelTests(unittest.TestCase):
             "history.replaceState",
         ):
             self.assertIn(needle, index)
+        reduced = index.split("@media (prefers-reduced-motion: reduce) {", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("animation: none !important", reduced)
+        self.assertRegex(
+            reduced,
+            r"#pipeline-active li\.active::after\s*\{[^}]*transform: none;"
+            r"[^}]*animation: active-dot",
+        )
+        self.assertIn("cancelAnimationFrame(sparkRaf)", index)
         self.assertNotIn("http://", index)
         self.assertNotIn("repobeagle-live.pages.dev", index)
         self.assertNotIn("repobeagle-live.pages.dev", publish.HEADERS)
