@@ -896,8 +896,8 @@ GENERATION_TABLES = (
 )
 
 
-def _prune_generations(conn: Connection, *, keep: int = 5) -> list[int]:
-    """Delete old retired generations while keeping the active and recent rollback set."""
+def _prune_generations(conn: Connection, *, keep: int = 5, max_delete: int = 25) -> list[int]:
+    """Delete old retired generations in bounded per-generation transactions."""
     keep = max(1, int(keep))
     state = _get_state(conn)
     active = int(state["active_generation"]) if state else None
@@ -912,13 +912,16 @@ def _prune_generations(conn: Connection, *, keep: int = 5) -> list[int]:
             keep_ids.add(int(row["generation"]))
     deleted: list[int] = []
     for row in rows:
+        if len(deleted) >= max(0, int(max_delete)):
+            break
         generation = int(row["generation"])
         if generation in keep_ids or row["status"] not in ("retired", "failed"):
             continue
-        for table in GENERATION_TABLES:
-            conn.execute(f"DELETE FROM {table} WHERE generation=%s", (generation,))
-        conn.execute("DELETE FROM catalog_imports WHERE generation=%s", (generation,))
-        conn.execute("DELETE FROM catalog_generations WHERE generation=%s", (generation,))
+        with conn.transaction():
+            for table in GENERATION_TABLES:
+                conn.execute(f"DELETE FROM {table} WHERE generation=%s", (generation,))
+            conn.execute("DELETE FROM catalog_imports WHERE generation=%s", (generation,))
+            conn.execute("DELETE FROM catalog_generations WHERE generation=%s", (generation,))
         deleted.append(generation)
     return deleted
 
@@ -996,8 +999,7 @@ def project(
     if existing is not None and existing["status"] == "complete":
         state = _get_state(conn)
         counts = json.loads(existing["counts_json"] or "{}")
-        with conn.transaction():
-            pruned = _prune_generations(conn)
+        pruned = _prune_generations(conn)
         return {
             "ok": True,
             "reused": True,
@@ -1048,7 +1050,7 @@ def project(
         with conn.transaction():
             counts = _reconcile(conn, generation, source)
             activation = _activate(conn, generation, digest, counts, now_iso)
-            pruned = _prune_generations(conn)
+        pruned = _prune_generations(conn)
     except Exception as exc:
         try:
             conn.rollback()
