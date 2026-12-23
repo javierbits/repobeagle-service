@@ -10,6 +10,6 @@ TimeoutStartSec=120min
 UMask=0077
 NoNewPrivileges=true
 Nice=15
-MemoryMax=4G
+MemoryMax=6G
 CPUQuota=150%
 TasksMax=64
