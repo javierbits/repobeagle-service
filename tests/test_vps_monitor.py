@@ -77,10 +77,10 @@ class VPSMonitorTests(unittest.TestCase):
     def write_heartbeat(self):
         (self.data / "heartbeat.json").write_text(json.dumps(self.heartbeat), encoding="utf-8")
 
-    def write_manifest(self, created_at, *, artifact_bytes=None):
+    def write_manifest(self, created_at, *, artifact_bytes=None, schema="vps-backup-manifest"):
         data = artifact_bytes if artifact_bytes is not None else self.artifact.read_bytes()
         manifest = {
-            "schema": "vps-backup-manifest",
+            "schema": schema,
             "schema_version": 1,
             "created_at": created_at,
             "format": "tar.gz.gpg",
@@ -139,6 +139,11 @@ class VPSMonitorTests(unittest.TestCase):
         self.assertEqual(
             status["checks"]["spec"]["spec_digest"], status["checks"]["spec"]["spec_digest"]
         )
+
+    def test_monitor_accepts_generic_backup_schema_suffix(self):
+        self.write_manifest("2026-12-22T12:00:00Z", schema="legacy-backup-manifest")
+        status = collect(self.config, probes=self.probes, now=NOW)
+        self.assertTrue(status["checks"]["backup"]["ok"], status)
 
     def test_api_backup_disk_and_heartbeat_failures_alert(self):
         probes = dict(self.probes)

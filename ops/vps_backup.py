@@ -370,8 +370,14 @@ def _safe_extract_tar(archive: Path, dest: Path) -> None:
 def _validate_manifest_fields(manifest: Any) -> dict[str, Any]:
     if not isinstance(manifest, dict):
         raise BackupError("manifest must be a JSON object")
+    schema = manifest.get("schema")
     version = manifest.get("schema_version")
-    if manifest.get("schema") != "vps-backup-manifest" or isinstance(version, bool) or version != 1:
+    if (
+        not isinstance(schema, str)
+        or not schema.endswith("-backup-manifest")
+        or isinstance(version, bool)
+        or version != 1
+    ):
         raise BackupError("unrecognized backup manifest")
     if manifest.get("format") != "tar.gz.gpg" or manifest.get("encryption") != "openpgp":
         raise BackupError("unsupported backup encryption format")
@@ -438,9 +444,11 @@ def verify_ciphertext(manifest: dict[str, Any], artifact_path: str | Path) -> di
 def _validate_envelope(envelope: Any) -> dict[str, Any]:
     if not isinstance(envelope, dict):
         raise BackupError("envelope must be a JSON object")
+    schema = envelope.get("schema")
     version = envelope.get("schema_version")
     if (
-        envelope.get("schema") != "vps-backup-envelope"
+        not isinstance(schema, str)
+        or not schema.endswith("-backup-envelope")
         or isinstance(version, bool)
         or version != 1
         or envelope.get("platform") != "linux/amd64"
