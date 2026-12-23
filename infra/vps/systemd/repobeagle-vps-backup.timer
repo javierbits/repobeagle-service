@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily RepoBeagle VPS encrypted backup
+
+[Timer]
+OnCalendar=*-*-* 03:17:00 UTC
+RandomizedDelaySec=5min
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
