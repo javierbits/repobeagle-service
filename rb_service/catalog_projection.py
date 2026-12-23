@@ -887,6 +887,42 @@ def _existing_import(conn: Connection, snapshot_digest: str) -> dict[str, Any] |
     ).fetchone()
 
 
+GENERATION_TABLES = (
+    "catalog_repositories",
+    "catalog_revisions",
+    "catalog_assessments",
+    "catalog_withdrawals",
+    "catalog_pipeline",
+)
+
+
+def _prune_generations(conn: Connection, *, keep: int = 5) -> list[int]:
+    """Delete old retired generations while keeping the active and recent rollback set."""
+    keep = max(1, int(keep))
+    state = _get_state(conn)
+    active = int(state["active_generation"]) if state else None
+    rows = conn.execute(
+        "SELECT generation,status FROM catalog_generations ORDER BY generation DESC"
+    ).fetchall()
+    keep_ids = {active} if active is not None else set()
+    for row in rows:
+        if len(keep_ids) >= keep:
+            break
+        if row["status"] in ("active", "retired"):
+            keep_ids.add(int(row["generation"]))
+    deleted: list[int] = []
+    for row in rows:
+        generation = int(row["generation"])
+        if generation in keep_ids or row["status"] not in ("retired", "failed"):
+            continue
+        for table in GENERATION_TABLES:
+            conn.execute(f"DELETE FROM {table} WHERE generation=%s", (generation,))
+        conn.execute("DELETE FROM catalog_imports WHERE generation=%s", (generation,))
+        conn.execute("DELETE FROM catalog_generations WHERE generation=%s", (generation,))
+        deleted.append(generation)
+    return deleted
+
+
 def _activate(
     conn: Connection,
     generation: int,
@@ -1009,6 +1045,7 @@ def project(
         with conn.transaction():
             counts = _reconcile(conn, generation, source)
             activation = _activate(conn, generation, digest, counts, now_iso)
+            pruned = _prune_generations(conn)
     except Exception as exc:
         try:
             conn.rollback()
@@ -1038,6 +1075,7 @@ def project(
         "manifest_digest": activation["manifest_digest"],
         "snapshot_digest": digest,
         "counts": counts,
+        "pruned_generations": pruned,
         "skipped": source["skipped"],
     }
 
