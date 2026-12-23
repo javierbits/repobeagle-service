@@ -255,6 +255,36 @@ def _acquire_writer_lock(data: Path, timeout: float = 120) -> Any:
             time.sleep(0.5)
 
 
+def migration_needed(data: Path, release_dir: Path) -> dict[str, Any]:
+    code = (
+        "import json,sqlite3,sys; "
+        "from rb_service.db import LATEST_SCHEMA_VERSION; "
+        "conn=sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True); "
+        "row=conn.execute(\"SELECT value FROM meta WHERE key='schema_version'\").fetchone(); "
+        "print(json.dumps({'current': int(row[0]) if row and str(row[0]).isdigit() else None, "
+        "'latest': LATEST_SCHEMA_VERSION}, sort_keys=True))"
+    )
+    result = _run(
+        [sys.executable, "-c", code, str(data / "state.sqlite3")],
+        cwd=release_dir,
+        timeout=60,
+        extra_env={"PYTHONPATH": str(release_dir.resolve())},
+    )
+    try:
+        doc = json.loads(result.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError) as exc:
+        raise DeployError("schema check returned invalid output") from exc
+    if (
+        not isinstance(doc, dict)
+        or not isinstance(doc.get("current"), int)
+        or not isinstance(doc.get("latest"), int)
+    ):
+        return {"required": True}
+    if doc["current"] > doc["latest"]:
+        raise DeployError("database schema is newer than the release")
+    return {"required": doc["current"] < doc["latest"], "schema_version": doc["current"]}
+
+
 def run_migration(data: Path, release_dir: Path) -> dict[str, Any]:
     code = (
         "import json,sys; from rb_service.migrate import migrate; "
@@ -361,6 +391,34 @@ def deploy_main(
     staged_id, digest = stage_release(source_dir, data, commit, release)
     release_dir = data / "releases" / staged_id
     previous_release = deploy.current_release_id(data)
+    schema = migration_needed(data, release_dir)
+    if not schema.get("required"):
+        migration = {"current": True, "schema_version": schema.get("schema_version")}
+        try:
+            _switch_release(data, staged_id, digest, release_dir)
+            _record_deploy(
+                data,
+                {
+                    "schema": "contabo-autodeploy",
+                    "schema_version": 1,
+                    "release_id": staged_id,
+                    "commit": commit,
+                    "previous_release": previous_release,
+                    "deployed_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "migration": migration,
+                },
+            )
+        except Exception:
+            shutil.rmtree(release_dir, ignore_errors=True)
+            raise
+        _restart_api()
+        return {
+            "status": "deployed",
+            "commit": commit,
+            "release_id": staged_id,
+            "previous_release": previous_release,
+            "migration": migration,
+        }
     states = capture_timer_states()
     lock = None
     switched = False

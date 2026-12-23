@@ -111,6 +111,11 @@ class AutoDeployTests(unittest.TestCase):
         with (
             mock.patch.object(autodeploy, "fetch_main", return_value=COMMIT2),
             mock.patch.object(autodeploy, "stage_release", side_effect=stage),
+            mock.patch.object(
+                autodeploy,
+                "migration_needed",
+                return_value={"required": True, "schema_version": 3},
+            ),
             mock.patch.object(autodeploy, "capture_timer_states", return_value=states),
             mock.patch.object(
                 autodeploy, "stop_timers", side_effect=lambda _states: events.append("stop")
@@ -160,6 +165,11 @@ class AutoDeployTests(unittest.TestCase):
         with (
             mock.patch.object(autodeploy, "fetch_main", return_value=COMMIT2),
             mock.patch.object(autodeploy, "stage_release", return_value=("new", "f" * 64)),
+            mock.patch.object(
+                autodeploy,
+                "migration_needed",
+                return_value={"required": True, "schema_version": 3},
+            ),
             mock.patch.object(autodeploy, "capture_timer_states", return_value=states),
             mock.patch.object(autodeploy, "stop_timers"),
             mock.patch.object(autodeploy, "wait_services_inactive"),
@@ -179,6 +189,46 @@ class AutoDeployTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.data / "current"), "releases/old")
         self.assertFalse((self.data / "releases" / "new").exists())
         restore.assert_called_once_with(states)
+
+    def test_deploy_main_switches_without_stopping_timers_when_schema_current(self):
+        self.make_release("old", COMMIT)
+        events = []
+
+        def stage(source, data, commit, release_id):
+            events.append("stage")
+            return release_id, "f" * 64
+
+        with (
+            mock.patch.object(autodeploy, "fetch_main", return_value=COMMIT2),
+            mock.patch.object(autodeploy, "stage_release", side_effect=stage),
+            mock.patch.object(
+                autodeploy,
+                "migration_needed",
+                return_value={"required": False, "schema_version": 4},
+            ),
+            mock.patch.object(
+                autodeploy,
+                "_switch_release",
+                side_effect=lambda *_args: events.append("switch"),
+            ),
+            mock.patch.object(
+                autodeploy,
+                "_record_deploy",
+                side_effect=lambda *_args: events.append("record"),
+            ),
+            mock.patch.object(autodeploy, "_restart_api", side_effect=lambda: events.append("api")),
+            mock.patch.object(
+                autodeploy,
+                "capture_timer_states",
+                side_effect=AssertionError("timers must not be stopped"),
+            ),
+        ):
+            result = autodeploy.deploy_main(
+                data_dir=self.data, source_dir=self.source, release_id="new"
+            )
+        self.assertEqual(result["status"], "deployed")
+        self.assertEqual(result["migration"], {"current": True, "schema_version": 4})
+        self.assertEqual(events, ["stage", "switch", "record", "api"])
 
     def test_unit_files_are_private_and_bounded(self):
         root = Path(__file__).resolve().parent.parent
