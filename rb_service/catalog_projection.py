@@ -996,6 +996,8 @@ def project(
     if existing is not None and existing["status"] == "complete":
         state = _get_state(conn)
         counts = json.loads(existing["counts_json"] or "{}")
+        with conn.transaction():
+            pruned = _prune_generations(conn)
         return {
             "ok": True,
             "reused": True,
@@ -1004,6 +1006,7 @@ def project(
             "cache_epoch": int(state["cache_epoch"]) if state else None,
             "snapshot_digest": digest,
             "counts": counts,
+            "pruned_generations": pruned,
             "skipped": source["skipped"],
         }
     if existing is not None and existing["status"] == "staging":
