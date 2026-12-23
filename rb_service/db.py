@@ -1670,8 +1670,9 @@ class State:
                 lease_generation=lease_generation+1 WHERE rowid IN
             (SELECT rowid FROM queue WHERE spec=? AND failure IS NULL
               AND (lease IS NULL OR expires<=?) AND (available_at IS NULL OR available_at<=?)
-              ORDER BY priority DESC,enqueued_at,rowid LIMIT ?) RETURNING *""",
-                (now, until, self.spec, now, now, limit),
+              ORDER BY (priority + MIN(100, MAX(0, (strftime('%s', ?) - strftime('%s', enqueued_at)) / 60))) DESC,
+                       enqueued_at,rowid LIMIT ?) RETURNING *""",
+                (now, until, self.spec, now, now, now, limit),
             ).fetchall()
             return [dict(r) for r in rows]
 
