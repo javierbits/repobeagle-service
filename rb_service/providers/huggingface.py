@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..tokens import hf_token
 from .base import (
     BUDGET_EXCEEDED,
     Budget,
@@ -48,8 +49,18 @@ class HuggingFaceAdapter(ProviderAdapter):
     api_origin = ORIGIN
     api_prefix = API_PREFIX
 
-    def __init__(self, transport: HttpTransport | None = None):
+    def __init__(
+        self,
+        transport: HttpTransport | None = None,
+        token: str | None = None,
+    ):
         super().__init__(transport or HttpTransport())
+        self._token = token if token is not None else hf_token()
+
+    def _auth_headers(self) -> dict[str, str] | None:
+        if not self._token:
+            return None
+        return {"Authorization": f"Bearer {self._token}"}
 
     # -- helpers --------------------------------------------------------
     @staticmethod
@@ -60,10 +71,7 @@ class HuggingFaceAdapter(ProviderAdapter):
 
     @staticmethod
     def _tree_prefix(ref: RepoRef, sha: str) -> str:
-        return (
-            f"{API_PREFIX}/{quote_component(ref.owner)}/"
-            f"{quote_component(ref.name)}/tree/{sha}"
-        )
+        return f"{API_PREFIX}/{quote_component(ref.owner)}/{quote_component(ref.name)}/tree/{sha}"
 
     @staticmethod
     def _listing_url(limit: int) -> str:
@@ -73,9 +81,7 @@ class HuggingFaceAdapter(ProviderAdapter):
         )
 
     # -- listing --------------------------------------------------------
-    def list_changes(
-        self, cursor: str | None, budget: Budget, *, limit: int = 500
-    ) -> ChangePage:
+    def list_changes(self, cursor: str | None, budget: Budget, *, limit: int = 500) -> ChangePage:
         limit = max(1, min(int(limit), 500))
         url = cursor or self._listing_url(limit)
         try:
@@ -88,6 +94,7 @@ class HuggingFaceAdapter(ProviderAdapter):
                 prefix=LISTING_PREFIX,
                 budget=budget,
                 key="hf:list",
+                headers=self._auth_headers(),
             )
         except ProviderError as exc:
             return ChangePage(
@@ -190,6 +197,7 @@ class HuggingFaceAdapter(ProviderAdapter):
                 prefix=API_PREFIX,
                 budget=budget,
                 key=f"hf:model:{ref.canonical_key}",
+                headers=self._auth_headers(),
             )
             data = response.json()
         except ProviderError as exc:
@@ -296,6 +304,7 @@ class HuggingFaceAdapter(ProviderAdapter):
                 prefix=prefix,
                 budget=budget,
                 key=f"hf:tree:{ref.canonical_key}:{sha}",
+                headers=self._auth_headers(),
             )
             data = response.json()
         except ProviderError as exc:
@@ -339,8 +348,10 @@ class HuggingFaceAdapter(ProviderAdapter):
                 continue
             oid = item.get("oid")
             git_oid = None
-            if isinstance(oid, str) and len(oid) in (40, 64) and all(
-                c in "0123456789abcdef" for c in oid.lower()
+            if (
+                isinstance(oid, str)
+                and len(oid) in (40, 64)
+                and all(c in "0123456789abcdef" for c in oid.lower())
             ):
                 git_oid = oid.lower()
             else:

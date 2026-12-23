@@ -53,6 +53,22 @@ under `~repobeagle/.config/repobeagle/` mode 0600:
 - `history-monitor.dsn`: raw `history_importer` DSN for monitoring
 - `mysql-backup.cnf`: `[client]` with `backup_reader`, `ssl-mode=VERIFY_CA`
 
+Install the Hugging Face token used by the previous host as a regular mode-0600
+file at `/home/repobeagle/.cache/huggingface/token` (or point
+`RB_HF_TOKEN_FILE` at another private path). Transfer it over an encrypted
+operator channel, never argv, logs or Git. All Hub API roles read this file and
+isolated workers receive it through `--env-file`:
+
+```sh
+install -d -m700 /home/repobeagle/.cache/huggingface
+# Write the token from the existing host without printing it:
+# ssh faraday 'cat ~/.cache/huggingface/token' | \
+#   ssh contabo 'umask 077; cat > /home/repobeagle/.cache/huggingface/token'
+test -s /home/repobeagle/.cache/huggingface/token &&
+  test ! -L /home/repobeagle/.cache/huggingface/token &&
+  test "$(stat -c '%a' /home/repobeagle/.cache/huggingface/token)" = 600
+```
+
 Apply public migrations with `catalog_migrator`:
 
 ```sh

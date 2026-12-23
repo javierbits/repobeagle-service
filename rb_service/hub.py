@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import time
 import urllib.error
@@ -11,6 +10,8 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from typing import Any
+
+from .tokens import hf_token
 
 API = "https://huggingface.co/api"
 USER_AGENT = "repobeagle-service/0.1"
@@ -30,7 +31,7 @@ class HubResponseError(HubError):
 
 
 def token_from_env(token: str | None = None) -> str | None:
-    return token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    return hf_token(token)
 
 
 def parse_next_link(link_header: str | None) -> str | None:
@@ -50,6 +51,8 @@ def _get(
 ):
     if not url.startswith(API + "/models?") and not url.startswith(API + "/models/"):
         raise HubError("unexpected Hub URL")
+    if token is None:
+        token = token_from_env()
     headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
     if token:
         headers["Authorization"] = f"Bearer {token}"
