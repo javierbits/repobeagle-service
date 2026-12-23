@@ -6,10 +6,10 @@ After=network-online.target mysql.service
 Type=oneshot
 WorkingDirectory=%h/.local/share/repobeagle-service/current
 ExecStart=/usr/bin/env -i HOME=%h PATH=/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 /usr/bin/python3 -m ops.vps_backup create --config %h/.config/repobeagle/vps-backup.json
-TimeoutStartSec=60min
+TimeoutStartSec=120min
 UMask=0077
 NoNewPrivileges=true
 Nice=15
-MemoryMax=1G
-CPUQuota=100%
+MemoryMax=4G
+CPUQuota=150%
 TasksMax=64

@@ -263,6 +263,8 @@ def classify_failure(exc: BaseException) -> tuple[str, bool]:
     if isinstance(exc, subprocess.TimeoutExpired):
         return "timeout", True
     text = str(exc).casefold()
+    if isinstance(exc, ValueError) and ("oversized" in text or "worker failed" in text):
+        return "containment", False
     if isinstance(exc, ScanError):
         if "timed out" in text or "timeout" in text:
             return "timeout", True

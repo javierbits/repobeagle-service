@@ -203,6 +203,8 @@ def process_queue(
                     failed += 1
                     attempts = int(row.get("attempts") or 0) + 1
                     attempt_limit = max_attempts if item.get("retryable", True) else 1
+                    if item.get("retry_class") == "timeout":
+                        attempt_limit = min(attempt_limit, 2)
                     state.retry(
                         row,
                         attempt_limit,

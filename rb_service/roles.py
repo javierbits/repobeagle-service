@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import time
@@ -304,6 +305,42 @@ def role_staging(
     try:
         synced = publisher.sync(state)
         promoted: dict[str, Any] = {"promoted": 0, "failed_count": 0}
+        freshness = None
+        if (
+            promote_key
+            and promote_pub
+            and Path(promote_key).is_file()
+            and Path(promote_pub).is_file()
+        ):
+            from .release import CosignSigner
+
+            signer = CosignSigner(promote_key, promote_pub)
+            moment = time.time()
+            issued = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment))
+            expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(moment + 7 * 86400))
+            authority = os.environ.get("RB_RELEASE_AUTHORITY") or "repobeagle-vps"
+            doc = {
+                "schema": "catalog-manifest",
+                "schema_version": 1,
+                "generation": int(moment),
+                "issued_at": issued,
+                "expires_at": expires,
+                "authority": authority,
+                "signed_manifest": True,
+            }
+            data = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            bundle = signer.sign(data)
+            if not signer.verify(data, bundle):
+                raise ValueError("catalog manifest signing verification failed")
+            publisher._write(f"manifests/{digest}.json", data)
+            publisher._write(f"manifests/{digest}.sigstore.json", bundle)
+            freshness = {
+                "as_of": issued,
+                "expires_at": expires,
+                "signed_manifest": f"manifests/{digest}.json",
+                "authority": authority,
+            }
         if modes.get("promote_enabled") and promote_key and promote_pub:
             from .promote import promote_current
 
@@ -316,13 +353,14 @@ def role_staging(
                 expiry_days=expiry_days,
                 limit=promote_limit,
             )
-        rendered = publisher.render(full=full)
+        rendered = publisher.render(full=full, freshness=freshness)
         pipeline = write_pipeline(state, out)
         return {
             "synced": synced,
             "rendered": rendered,
             "pipeline": pipeline["counts"],
             "signed": bool(promoted.get("promoted")),
+            "catalog_signed": bool(freshness),
             "promoted": bool(promoted.get("promoted")),
             "promotion": promoted,
         }
@@ -451,8 +489,15 @@ def role_health(
             if isinstance(alert_state, (str, Path))
             else (root_path / "alerts.json" if root_path is not None else None),
         )
+        sink = None
+        webhook = os.environ.get("RB_ALERT_WEBHOOK_URL")
+        webhook_file = os.environ.get("RB_ALERT_WEBHOOK_URL_FILE")
+        if not webhook and webhook_file and Path(webhook_file).is_file():
+            webhook = Path(webhook_file).read_text(encoding="utf-8").strip()
+        if webhook:
+            sink = alerts_mod.webhook_sink(webhook)
         try:
-            alert_summary = manager.process(found, now=now_epoch, config=alert_config, sink=None)
+            alert_summary = manager.process(found, now=now_epoch, config=alert_config, sink=sink)
         finally:
             manager.close()
         status["components"]["alerts"] = {
