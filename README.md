@@ -11,7 +11,7 @@
 
 **Does the last scan still cover the commit you’re about to download?** RepoBeagle Service tracks changes to code and model repositories on GitHub, Hugging Face and ModelScope. It runs the [RepoBeagle CLI](https://github.com/javierbits/repobeagle) against exact revisions and keeps the evidence behind each verdict.
 
-[Live catalog](https://repobeagle.com/) · [Contabo deployment](docs/contabo-deployment.md) · [Contabo runbook](docs/contabo-runbook.md) · [Operations](docs/operations.md) · [Read API](docs/read-api.md) · [Release trust](docs/release-trust.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
+[Live catalog](https://repobeagle.com/) · [VPS deployment](docs/vps-deployment.md) · [VPS runbook](docs/vps-runbook.md) · [Operations](docs/operations.md) · [Read API](docs/read-api.md) · [Release trust](docs/release-trust.md) · [Local pilot](#local-pilot) · [Safety and limits](#safety-and-limits)
 
 ## What happens when a repository changes?
 
@@ -27,7 +27,7 @@ Suppose a model author uploads new weights after a scan. The previous report sta
 
 ## Local pilot
 
-The original pilot below follows the Hugging Face Hub and builds a private preview. For the current multi-provider scheduler, isolated workers, signed history, deployment and recovery procedures, follow the [Contabo deployment guide](docs/contabo-deployment.md) and [Contabo runbook](docs/contabo-runbook.md).
+The original pilot below follows the Hugging Face Hub and builds a private preview. For the current multi-provider scheduler, isolated workers, signed history, deployment and recovery procedures, follow the [VPS deployment guide](docs/vps-deployment.md) and [VPS runbook](docs/vps-runbook.md).
 
 > [!WARNING]
 > The pilot’s `public/` directory contains raw reports. Keep it outside any web root. The examples use `--no-docker` and run scanners directly on the host.
