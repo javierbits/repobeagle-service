@@ -37,6 +37,11 @@ class QueueAgingTests(unittest.TestCase):
                     ("2026-12-23T00:00:00Z", "old/model"),
                 )
                 state.enqueue("new/model", B, priority=50)
+                state.enqueue("medium/model", "c" * 40, priority=40)
+                state.conn.execute(
+                    "UPDATE queue SET enqueued_at=? WHERE repo=?",
+                    ("2026-12-23T01:00:00Z", "medium/model"),
+                )
                 row = state.claim(1, now="2026-12-23T10:00:00Z")[0]
                 self.assertEqual(row["repo"], "old/model")
             finally:

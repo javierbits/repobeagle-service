@@ -21,11 +21,7 @@ def measure(db, spec, max_age, now=None):
     now = now or utcnow()
 
     def age(when):
-        return (
-            max(0, int((parse_ts(now) - parse_ts(when)).total_seconds()))
-            if when
-            else None
-        )
+        return max(0, int((parse_ts(now) - parse_ts(when)).total_seconds())) if when else None
 
     def scalar(sql, *args):
         return db.execute(sql, args).fetchone()[0]
@@ -33,10 +29,11 @@ def measure(db, spec, max_age, now=None):
     def metadata(key):
         return scalar("SELECT max(value) FROM meta WHERE key=?", key)
 
-    queued, failed, expired, oldest = db.execute(
+    queued, failed, containment_failed, expired, oldest = db.execute(
         """
         SELECT count(*) FILTER(WHERE failure IS NULL),
-            count(*) FILTER(WHERE failure IS NOT NULL),
+            count(*) FILTER(WHERE failure IS NOT NULL AND COALESCE(retry_class,'')!='containment'),
+            count(*) FILTER(WHERE failure IS NOT NULL AND COALESCE(retry_class,'')='containment'),
             count(*) FILTER(WHERE lease IS NOT NULL AND expires<=?),
             min(enqueued_at) FILTER(WHERE failure IS NULL)
         FROM queue WHERE spec=?""",
@@ -63,6 +60,7 @@ def measure(db, spec, max_age, now=None):
         "spec": spec,
         "queued": queued,
         "failed": failed,
+        "containment_failed": containment_failed,
         "expired_leases": expired,
         "oldest_queue_seconds": waiting,
         "last_scan": latest,
@@ -72,9 +70,7 @@ def measure(db, spec, max_age, now=None):
         "unavailable": scalar(
             "SELECT count(*) FROM meta WHERE key LIKE 'unavailable:%' AND value!=''"
         ),
-        "partial_attempts": scalar(
-            "SELECT count(*) FROM scans WHERE spec=? AND complete=0", spec
-        ),
+        "partial_attempts": scalar("SELECT count(*) FROM scans WHERE spec=? AND complete=0", spec),
     }
 
 
@@ -97,12 +93,8 @@ def _observer_component(path: str | Path | None, now: str) -> dict[str, Any]:
         conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
         conn.execute("PRAGMA query_only=ON")
         try:
-            progress = conn.execute(
-                "SELECT started, watermark FROM progress WHERE id=1"
-            ).fetchone()
-            last = conn.execute(
-                "SELECT max(at) FROM passes"
-            ).fetchone()[0]
+            progress = conn.execute("SELECT started, watermark FROM progress WHERE id=1").fetchone()
+            last = conn.execute("SELECT max(at) FROM passes").fetchone()[0]
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -354,9 +346,7 @@ def _signed_component(
     }
 
 
-def _image_component(
-    image: str | None, inspector: Any = None
-) -> dict[str, Any]:
+def _image_component(image: str | None, inspector: Any = None) -> dict[str, Any]:
     if not image:
         return {"ok": None, "status": "not_configured"}
     if inspector is not None:
@@ -436,9 +426,7 @@ def components(
         checkpoints = {}
     curated_latest = None
     try:
-        curated_latest = conn.execute(
-            "SELECT max(last_seen) FROM curated_members"
-        ).fetchone()[0]
+        curated_latest = conn.execute("SELECT max(last_seen) FROM curated_members").fetchone()[0]
         if curated_latest:
             discovery_times.append(curated_latest)
     except sqlite3.Error:
@@ -476,7 +464,16 @@ def components(
     ready = queued - delayed
     failed = int(
         conn.execute(
-            "SELECT count(*) FROM queue WHERE spec=? AND failure IS NOT NULL", (spec,)
+            "SELECT count(*) FROM queue WHERE spec=? AND failure IS NOT NULL "
+            "AND COALESCE(retry_class,'')!='containment'",
+            (spec,),
+        ).fetchone()[0]
+    )
+    containment_failed = int(
+        conn.execute(
+            "SELECT count(*) FROM queue WHERE spec=? AND failure IS NOT NULL "
+            "AND COALESCE(retry_class,'')='containment'",
+            (spec,),
         ).fetchone()[0]
     )
     expired = int(
@@ -489,17 +486,14 @@ def components(
         "SELECT min(enqueued_at) FROM queue WHERE spec=? AND failure IS NULL", (spec,)
     ).fetchone()[0]
     oldest_age = _age(now_iso, oldest_row)
-    queue_ok = (
-        failed == 0
-        and expired == 0
-        and (oldest_age is None or oldest_age <= goal_queue_age)
-    )
+    queue_ok = failed == 0 and expired == 0 and (oldest_age is None or oldest_age <= goal_queue_age)
     queue = {
         "ok": queue_ok,
         "ready": ready,
         "delayed": delayed,
         "queued": queued,
         "failed": failed,
+        "containment_failed": containment_failed,
         "expired_leases": expired,
         "oldest_queue_seconds": oldest_age,
         "no_work": queued == 0,
@@ -519,9 +513,7 @@ def components(
     # Stale observations: latest observed repo timestamp.
     latest_observed = None
     try:
-        latest_observed = conn.execute(
-            "SELECT max(updated_at) FROM repos"
-        ).fetchone()[0]
+        latest_observed = conn.execute("SELECT max(updated_at) FROM repos").fetchone()[0]
     except sqlite3.Error:
         pass
     observation_age = _age(now_iso, latest_observed)
