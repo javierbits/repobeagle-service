@@ -1623,12 +1623,12 @@ class WriterFenceTests(unittest.TestCase):
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()
-        # Shared role locks block exclusive backup/upgrade.
+        # Shared role locks permit a read-only backup; exclusive maintenance still blocks it.
         lock = (data / "writer.lock").open("a+")
         fcntl.flock(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         try:
-            with self.assertRaisesRegex(RuntimeError, "writer is busy"):
-                backup_mod.backup(data, dest, reserve_gib=0)
+            result = backup_mod.backup(data, dest, reserve_gib=0)
+            self.assertTrue(Path(result["backup"]).is_dir())
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
             lock.close()

@@ -6,6 +6,7 @@ import argparse
 import json
 import sqlite3
 import time
+import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -199,7 +200,9 @@ def evaluate_alerts(
         )
 
     # Expired current evidence / signed generation.
-    signed = comp.get("signed_generation") if isinstance(comp.get("signed_generation"), dict) else {}
+    signed = (
+        comp.get("signed_generation") if isinstance(comp.get("signed_generation"), dict) else {}
+    )
     if signed.get("status") == "expired" or status.get("expired_evidence"):
         add(
             "evidence_expired",
@@ -233,6 +236,30 @@ def evaluate_alerts(
             details={"reason": signing.get("reason")},
         )
     return alerts
+
+
+def webhook_sink(url: str, *, timeout: float = 10.0):
+    """Deliver alert JSON to an operator webhook (Slack/Discord-compatible)."""
+    if not isinstance(url, str) or not url.startswith(("https://", "http://")):
+        raise ValueError("alert webhook must be an http(s) URL")
+
+    def sink(alert: dict[str, Any], event: str) -> bool:
+        text = f"[{alert.get('severity', 'warning')}] {alert.get('rule', 'alert')} ({event}): {alert.get('message', '')}"
+        payload = json.dumps(
+            {"event": event, "text": text, "content": text, **alert},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        request = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "repobeagle-alerts/1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return 200 <= int(response.status) < 300
+
+    return sink
 
 
 class AlertManager:
@@ -275,10 +302,7 @@ class AlertManager:
         now = now if now is not None else time.time()
         now_iso = _iso(now)
         current = {a["dedupe_key"]: a for a in alerts}
-        existing = {
-            r["dedupe_key"]: dict(r)
-            for r in self.db.execute("SELECT * FROM alert_state")
-        }
+        existing = {r["dedupe_key"]: dict(r) for r in self.db.execute("SELECT * FROM alert_state")}
         delivered: list[dict[str, Any]] = []
         with self.db:
             for key, alert in current.items():
@@ -344,14 +368,10 @@ class AlertManager:
                     delivered.append({"dedupe_key": key, "event": "resolved", "ok": ok})
         active = [
             dict(r)
-            for r in self.db.execute(
-                "SELECT * FROM alert_state WHERE active=1 ORDER BY dedupe_key"
-            )
+            for r in self.db.execute("SELECT * FROM alert_state WHERE active=1 ORDER BY dedupe_key")
         ]
         failed_deliveries = int(
-            self.db.execute(
-                "SELECT count(*) FROM alert_deliveries WHERE ok=0"
-            ).fetchone()[0]
+            self.db.execute("SELECT count(*) FROM alert_deliveries WHERE ok=0").fetchone()[0]
         )
         last_delivery = self.db.execute(
             "SELECT max(delivered_at) FROM alert_deliveries WHERE ok=1"
@@ -360,7 +380,8 @@ class AlertManager:
             "active": active,
             "delivered": delivered,
             "promote_blocked": any(
-                a.get("severity") == "critical" and a.get("rule") in ("verifier_failure", "signing_failure")
+                a.get("severity") == "critical"
+                and a.get("rule") in ("verifier_failure", "signing_failure")
                 for a in alerts
             ),
             "delivery_failures": failed_deliveries,

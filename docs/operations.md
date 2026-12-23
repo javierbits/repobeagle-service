@@ -182,9 +182,10 @@ stored. Run `python3 -m rb_service.metrics --db metrics.sqlite3 --format markdow
 ## Backup, restore rehearsal and GC
 
 - Role units and `run_role` hold a shared `writer.lock` around the role lock;
-  backup and upgrade take the same file exclusively. Upgrade passes
-  `--lock-held` to `ops.backup` while it owns the exclusive lock, avoiding
-  self-deadlock; direct backup still acquires the lock itself. Upgrade also
+  backup takes it shared (SQLite backup API plus atomic published files), while
+  upgrade/rollback take it exclusively. Upgrade passes `--lock-held` to
+  `ops.backup` while it owns the exclusive lock, avoiding self-deadlock; direct
+  backup still acquires the lock itself. Upgrade also
   exports `PYTHONDONTWRITEBYTECODE=1` so migration cannot add `__pycache__`
   files to an immutable release directory. Staging sync projects repository
   visibility: private repositories become withdrawn in the catalog and cannot

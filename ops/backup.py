@@ -177,7 +177,10 @@ def backup(
     lock_handle = lock_path.open("a+") if data_dir.is_dir() and not lock_held else None
     if lock_handle is not None:
         try:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Backup is read-only: SQLite uses the backup API and published
+            # files are replaced atomically. A shared lock permits normal
+            # role writers while still excluding upgrade/rollback maintenance.
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             lock_handle.close()
             raise RuntimeError("writer is busy") from exc
