@@ -133,8 +133,13 @@ def deployed_commit(data_dir: str | Path) -> str | None:
         release_id = deploy.current_release_id(data)
         if release_id is None:
             return None
-        manifest = deploy.verify_release(data / "releases" / release_id)
+        manifest_path = data / "releases" / release_id / "release.json"
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("schema") != "service-release":
         return None
     commit = manifest.get("commit")
     return commit if isinstance(commit, str) and COMMIT_RE.fullmatch(commit) else None

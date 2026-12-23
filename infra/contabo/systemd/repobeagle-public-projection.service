@@ -5,6 +5,7 @@ After=network-online.target mysql.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/.local/share/repobeagle-service/current
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
 EnvironmentFile=%h/.config/repobeagle/publisher.env
 ExecStart=/usr/bin/flock -s %h/.local/share/repobeagle-service/writer.lock /home/repobeagle/.local/share/repobeagle-service/venv/bin/python -m rb_service.catalog_projection --publisher-db %h/.local/share/repobeagle-service/vault/publisher.sqlite3 --site %h/.local/share/repobeagle-service/site
 TimeoutStartSec=15min

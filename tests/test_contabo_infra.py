@@ -62,6 +62,7 @@ class ContaboInfraTests(unittest.TestCase):
         units = INFRA / "systemd"
         api = (units / "repobeagle-api.service").read_text()
         self.assertIn("EnvironmentFile=%h/.config/repobeagle/api.env", api)
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", api)
         self.assertIn("venv/bin/python -m api", api)
         self.assertNotIn("RB_ORACLE_MYSQL_DSN=", api)
         scan = (units / "repobeagle-scan.service").read_text()
@@ -92,6 +93,7 @@ class ContaboInfraTests(unittest.TestCase):
         projection = (units / "repobeagle-public-projection.service").read_text()
         self.assertIn("rb_service.catalog_projection", projection)
         self.assertIn("EnvironmentFile=%h/.config/repobeagle/publisher.env", projection)
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", projection)
         self.assertIn("flock -s", projection)
         self.assertNotIn("RB_ORACLE_MYSQL_DSN=", projection)
 

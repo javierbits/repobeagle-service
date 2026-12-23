@@ -78,14 +78,18 @@ class AutoDeployTests(unittest.TestCase):
         self.assertEqual(autodeploy.fetch_main(self.source, remote=str(origin)), second)
         self.assertEqual((self.source / "file.txt").read_text(), "two\n")
 
-    def test_deployed_commit_requires_verified_managed_release(self):
+    def test_deployed_commit_requires_managed_manifest(self):
         unmanaged = self.data / "releases" / "manual"
         unmanaged.mkdir(parents=True)
         current = self.data / "current"
         current.symlink_to("releases/manual")
         self.assertIsNone(autodeploy.deployed_commit(self.data))
         current.unlink()
-        self.make_release("managed", COMMIT)
+        managed = self.make_release("managed", COMMIT)
+        self.assertEqual(autodeploy.deployed_commit(self.data), COMMIT)
+        cache = managed / "rb_service" / "__pycache__"
+        cache.mkdir(parents=True)
+        (cache / "__init__.cpython-312.pyc").write_bytes(b"cache")
         self.assertEqual(autodeploy.deployed_commit(self.data), COMMIT)
 
     def test_deploy_main_noop_when_commit_matches(self):
