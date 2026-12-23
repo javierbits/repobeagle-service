@@ -35,9 +35,10 @@ def measure(db, spec, max_age, now=None):
             count(*) FILTER(WHERE failure IS NOT NULL AND COALESCE(retry_class,'')!='containment'),
             count(*) FILTER(WHERE failure IS NOT NULL AND COALESCE(retry_class,'')='containment'),
             count(*) FILTER(WHERE lease IS NOT NULL AND expires<=?),
-            min(enqueued_at) FILTER(WHERE failure IS NULL)
+            min(enqueued_at) FILTER(WHERE failure IS NULL AND lease IS NULL
+                AND (available_at IS NULL OR available_at<=?))
         FROM queue WHERE spec=?""",
-        (now, spec),
+        (now, now, spec),
     ).fetchone()
     latest = scalar("SELECT max(scanned_at) FROM scans WHERE spec=?", spec)
     reconcile = metadata("last_reconcile:" + spec)
@@ -483,7 +484,9 @@ def components(
         ).fetchone()[0]
     )
     oldest_row = conn.execute(
-        "SELECT min(enqueued_at) FROM queue WHERE spec=? AND failure IS NULL", (spec,)
+        "SELECT min(enqueued_at) FROM queue WHERE spec=? AND failure IS NULL "
+        "AND lease IS NULL AND (available_at IS NULL OR available_at<=?)",
+        (spec, now_iso),
     ).fetchone()[0]
     oldest_age = _age(now_iso, oldest_row)
     queue_ok = failed == 0 and expired == 0 and (oldest_age is None or oldest_age <= goal_queue_age)
