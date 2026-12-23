@@ -66,7 +66,7 @@ class VPSInfraTests(unittest.TestCase):
         self.assertIn("venv/bin/python -m api", api)
         self.assertNotIn("RB_ORACLE_MYSQL_DSN=", api)
         scan = (units / "repobeagle-scan.service").read_text()
-        self.assertIn("--workers 2", scan)
+        self.assertIn("--workers 3", scan)
         self.assertIn("--limit 12", scan)
         self.assertNotIn("--limit 60", scan)
         scan_timer = (ROOT / "ops" / "repobeagle-scan.timer").read_text()
