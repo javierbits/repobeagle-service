@@ -170,6 +170,25 @@ class OracleProjectionTests(unittest.TestCase):
         )
         self.assertNotIn("ENGINE=InnoDB", translated)
 
+    def test_old_retired_generations_are_pruned(self):
+        self.fixture.add(REPO, A)
+        for index in range(8):
+            result = cp.project(
+                self.fixture.publisher_db,
+                self.fixture.site,
+                self.conn,
+                snapshot_digest=f"{index + 1:064x}",
+            )
+        self.assertEqual(result["active_generation"], 8)
+        self.assertEqual(self.counts("catalog_generations"), 5)
+        self.assertEqual(self.counts("catalog_repositories"), 5)
+        generations = {
+            int(row["generation"])
+            for row in self.conn.execute("SELECT generation FROM catalog_generations").fetchall()
+        }
+        self.assertEqual(generations, {4, 5, 6, 7, 8})
+        self.assertEqual(result["pruned_generations"], [3])
+
     def test_imports_only_verified_public_derivatives_and_allowlists(self):
         self.fixture.add(REPO, A)
         self.fixture.add(REPO, A, raw_doc(REPO, A, verdict="RED", outcome="BLOCK"), select=False)
