@@ -75,6 +75,7 @@ def _env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
 def _run(
     cmd: list[str],
     *,
+    cwd: str | Path | None = None,
     timeout: float = 300,
     check: bool = True,
     extra_env: dict[str, str] | None = None,
@@ -82,6 +83,7 @@ def _run(
     try:
         result = subprocess.run(
             cmd,
+            cwd=cwd,
             env=_env(extra=extra_env),
             capture_output=True,
             text=True,
@@ -176,6 +178,7 @@ def stage_release(
                 "--commit",
                 commit,
             ],
+            cwd=source_dir,
             extra_env={"PYTHONPATH": str(Path(source_dir).resolve())},
         )
         manifest = (staging / "release.json").read_bytes()
@@ -259,6 +262,7 @@ def run_migration(data: Path, release_dir: Path) -> dict[str, Any]:
     )
     result = _run(
         [sys.executable, "-c", code, str(data / "state.sqlite3")],
+        cwd=release_dir,
         timeout=600,
         extra_env={"PYTHONPATH": str(release_dir.resolve())},
     )
@@ -301,6 +305,7 @@ def _switch_release(data: Path, release_id: str, digest: str, release_dir: Path)
             "--expected-manifest-digest",
             digest,
         ],
+        cwd=release_dir,
         extra_env={"PYTHONPATH": str(release_dir.resolve())},
     )
 

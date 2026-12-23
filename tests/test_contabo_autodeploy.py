@@ -193,6 +193,32 @@ class AutoDeployTests(unittest.TestCase):
         self.assertIn("OnUnitInactiveSec=1min", timer)
         self.assertIn("Persistent=true", timer)
 
+    def test_stage_release_runs_deploy_code_from_source_checkout(self):
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(kwargs.get("cwd"))
+            staging = Path(cmd[5])
+            (staging / "release.json").write_text(
+                json.dumps(
+                    {
+                        "schema": "service-release",
+                        "schema_version": 1,
+                        "commit": COMMIT,
+                        "created_at": "2026-12-23T00:00:00Z",
+                        "files": {},
+                    }
+                )
+            )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(autodeploy, "_run", side_effect=fake_run):
+            release_id, digest = autodeploy.stage_release(self.source, self.data, COMMIT, "r1")
+        self.assertEqual(release_id, "r1")
+        self.assertEqual(len(digest), 64)
+        self.assertEqual(seen, [self.source])
+        self.assertTrue((self.data / "releases" / "r1" / "release.json").is_file())
+
     def test_release_stage_requires_clean_git_checkout(self):
         # Existing deploy coverage protects the staging contract used here.
         root = Path(__file__).resolve().parent.parent
