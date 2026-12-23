@@ -99,10 +99,19 @@ python3 -m venv /home/repobeagle/.local/share/repobeagle-service/venv
 
 Install the role units needed on Contabo (discovery, admission, staging,
 health, scan timer) plus the Contabo units from `infra/contabo/systemd/`
-(API, single-worker scan override, encrypted backup, monitor, public sync) in
-`~repobeagle/.config/systemd/user/`. Do not install or enable the Cloudflare
-Pages deploy/live units or the finite observer timer. Use the Contabo
-single-worker scan unit.
+(API, single-worker scan override, encrypted backup, monitor, public sync,
+auto-deploy) in `~repobeagle/.config/systemd/user/`. Do not install or enable
+the Cloudflare Pages deploy/live units or the finite observer timer. Use the
+Contabo single-worker scan unit.
+
+Enable `repobeagle-autodeploy.timer` so merges to the public `main` branch are
+staged as immutable releases, migrated, switched atomically, and followed by an
+API restart and timer recovery. The timer fetches
+`https://github.com/javierbits/repobeagle-service.git` without credentials into
+`~/.local/share/repobeagle-service-deploy/src`; it never copies uncommitted
+files, waits for active passes instead of interrupting them, and preserves the
+platform-specific `spec.json` in the data directory. Run it once manually with
+`--dry-run` to inspect the pending commit before enabling the timer.
 
 Copy the existing evidence signing key/public key from the existing service
 host into `~repobeagle/.config/repobeagle/` over SSH, never via logs. Generate
