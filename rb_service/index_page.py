@@ -324,6 +324,29 @@ h2 { font-size: 1rem; letter-spacing: .08em; text-transform: uppercase; }
   box-shadow: 0 0 0 1px rgba(255, 79, 216, .06), 0 18px 50px rgba(0, 0, 0, .35); }
 .install-btn { border-radius: var(--radius); }
 .logo { border-radius: var(--radius); }
+header .actions { gap: .55rem; flex-wrap: wrap; }
+.donate-btn { display: inline-flex; align-items: center; gap: .45rem; padding: .55rem .95rem;
+  border-radius: var(--radius); font-weight: 650; font-size: .88rem; color: #ff8ae6;
+  text-decoration: none; background: rgba(255, 79, 216, .1);
+  border: 1px solid rgba(255, 79, 216, .55); box-shadow: 0 0 16px rgba(255, 79, 216, .12); }
+.donate-btn:hover { text-decoration: none; color: #04080d; background: #ff4fd8;
+  border-color: #ff4fd8; box-shadow: 0 0 22px rgba(255, 79, 216, .4); }
+.donate-btn svg { width: 16px; height: 16px; flex: none; }
+.support { max-width: 72rem; margin: 1rem auto 0; padding: 0 1.25rem; }
+.support .panel { display: flex; align-items: center; justify-content: space-between; gap: 1rem 1.5rem;
+  flex-wrap: wrap; padding: 1rem 1.25rem; border-radius: var(--radius);
+  border: 1px solid rgba(255, 79, 216, .3);
+  background: linear-gradient(100deg, rgba(255, 79, 216, .09), rgba(5, 9, 13, .82) 58%);
+  box-shadow: 0 0 0 1px rgba(34, 230, 216, .05), 0 18px 50px rgba(0, 0, 0, .3); }
+.support-copy { flex: 1 1 34rem; min-width: 0; }
+.support h2 { margin: 0; font-size: .95rem; color: #ffb3f0; }
+.support p { margin: .35rem 0 0; color: var(--muted); font-size: .82rem; }
+.support-btn { flex: none; display: inline-flex; align-items: center; gap: .45rem; padding: .6rem 1.05rem;
+  border-radius: var(--radius); font-weight: 700; font-size: .82rem; color: #061018; text-decoration: none;
+  background: linear-gradient(135deg, #ff4fd8, #ff9be9); border: 1px solid rgba(255, 79, 216, .8);
+  box-shadow: 0 0 18px rgba(255, 79, 216, .28); }
+.support-btn:hover { text-decoration: none; filter: brightness(1.06); }
+.support-btn svg { width: 16px; height: 16px; flex: none; }
 .install h2 { color: #eaf7f7; }
 .install p { color: var(--muted); font-size: .82rem; }
 .cmd { background: #04080d; border: 1px solid rgba(34, 230, 216, .24);
@@ -379,9 +402,13 @@ footer .links a:hover { color: #22e6d8; }
   header { width: auto; margin: 1rem .6rem 0; padding: .85rem; flex-wrap: wrap;
     align-items: flex-start; gap: .75rem; }
   header > div:not(.actions) { min-width: 0; flex: 1 1 12rem; }
-  header .actions { margin-left: 0; width: 100%; }
+  header .actions { margin-left: 0; width: 100%; gap: .5rem; }
   .install-btn { width: 100%; justify-content: center; }
+  .donate-btn { width: 100%; justify-content: center; }
   .install { padding: 0 .6rem; }
+  .support { padding: 0 .6rem; }
+  .support .panel { padding: .85rem .9rem; }
+  .support-btn { width: 100%; justify-content: center; }
   .install .panel { padding: .9rem; }
   main { padding: 0 .6rem; }
   footer { padding: 0 .6rem; }
@@ -397,6 +424,7 @@ footer .links a:hover { color: #22e6d8; }
 <div><h1>RepoBeagle</h1><p class="tag">Bad code has a scent.</p><p class="tag-quote">Don't clone what you haven't sniffed.</p></div>
 <div class="actions">
 <a class="install-btn" href="#install"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v11"/><path d="M7.5 9.5 12 14l4.5-4.5"/><path d="M4 20h16"/></svg>Install RepoBeagle</a>
+<a class="donate-btn" href="https://ko-fi.com/javierbits" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20.3s-7.4-4.5-7.4-10A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.4 2.7c0 5.5-7.4 10-7.4 10z"/></svg>Donate</a>
 </div>
 </header>
 <section class="install" id="install" aria-labelledby="install-h">
@@ -413,6 +441,15 @@ footer .links a:hover { color: #22e6d8; }
 <button type="button" class="copy" onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').textContent);this.textContent='COPIED'">COPY</button>
 </div>
 <p class="alt">No Docker? From the checkout run <code>pipx install .</code> and add <code>--no-docker</code> to every scan.</p>
+</div>
+</section>
+<section class="support" id="support" aria-labelledby="support-h">
+<div class="panel">
+<div class="support-copy">
+<h2 id="support-h">RepoBeagle runs on donations</h2>
+<p>No ads, no tracking, no data sales: the scanner, the live catalog and the scanning pipeline stay free and independent thanks to the community that uses them. If RepoBeagle helped you dodge a shady repository or model file, any contribution helps a lot and keeps the service running and improving for everyone.</p>
+</div>
+<a class="support-btn" href="https://ko-fi.com/javierbits" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 9.4h11.6a1.4 1.4 0 0 1 1.4 1.4v5.1a2.9 2.9 0 0 1-2.9 2.9H7.7a1.5 1.5 0 0 1-1.5-1.5V9.4z"/><path d="M5.4 21.2h13.2"/><path d="M9.6 6.4c.4-1.4-.1-2.6-1.2-3.3"/><path d="M12.6 5.7c.8-2 .3-3.6-1.2-4.6"/></svg>Support on Ko-fi</a>
 </div>
 </section>
 <main>
@@ -491,7 +528,7 @@ GREEN is evidence, not proof.
 <a href="v1/index.json">Index JSON</a>
 <a href="v1/pipeline.json">Pipeline JSON</a>
 <a href="llms.txt">llms.txt (for agents)</a>
-<a href="https://ko-fi.com/javierbits" rel="noopener">support me</a>
+<a href="https://ko-fi.com/javierbits" target="_blank" rel="noopener">Donate on Ko-fi</a>
 </nav>
 </footer>
 <script>
