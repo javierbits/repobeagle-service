@@ -205,7 +205,11 @@ def llms_txt(counts: dict[str, Any], as_of: str) -> bytes:
         "",
         "- [RepoBeagle CLI](https://github.com/javierbits/repobeagle): standalone",
         "  offline scanner; install with",
-        "  `git clone https://github.com/javierbits/repobeagle && cd repobeagle && ./install.sh`.",
+        "  `curl -fsSL https://github.com/javierbits/repobeagle/raw/HEAD/install.sh | bash`",
+        "  and read its skill at",
+        "  https://github.com/javierbits/repobeagle/blob/main/skill/SKILL.md.",
+        '  Agent setup prompt: "Set up RepoBeagle from',
+        '  https://github.com/javierbits/repobeagle and read its skill."',
         "- [RepoBeagle Service](https://github.com/javierbits/repobeagle-service):",
         "  source for the service that generates this catalog.",
     ]
