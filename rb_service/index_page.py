@@ -70,6 +70,16 @@ header .actions { margin-left: auto; display: flex; align-items: center; }
   color: #19d7c8; font: inherit; font-size: .78rem; font-weight: 650; letter-spacing: .06em;
   padding: 0 .95rem; cursor: pointer; }
 .cmd .copy:hover { background: rgba(25, 215, 200, .12); }
+.cmd[hidden] { display: none; }
+.install-tabs { display: flex; gap: 1.1rem; margin-top: .9rem;
+  border-bottom: 1px solid var(--border); }
+.install-tabs .tab { border: 0; background: transparent; color: var(--muted);
+  font: inherit; font-size: .72rem; font-weight: 700; letter-spacing: .1em;
+  padding: .4rem .05rem .45rem; cursor: pointer; border-bottom: 2px solid transparent;
+  margin-bottom: -1px; }
+.install-tabs .tab:hover { color: var(--fg); }
+.install-tabs .tab[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+.install-tabs + .cmd { margin-top: .65rem; }
 .install .alt { font-size: .82rem; }
 .install .alt code { color: var(--fg); background: var(--bg); border: 1px solid var(--border);
   border-radius: 6px; padding: .1rem .35rem; font-size: .95em; }
@@ -436,13 +446,45 @@ footer .links a:hover { color: #22e6d8; }
 </div>
 <a class="docs" href="https://github.com/javierbits/repobeagle#install">full instructions</a>
 </div>
-<div class="cmd">
-<code id="install-cmd">git clone https://github.com/javierbits/repobeagle &amp;&amp; cd repobeagle &amp;&amp; ./install.sh</code>
+<div class="install-tabs" role="tablist" aria-label="Install RepoBeagle">
+<button type="button" class="tab" id="install-tab-agent" role="tab" aria-selected="true" aria-controls="install-agent">AGENT</button>
+<button type="button" class="tab" id="install-tab-terminal" role="tab" aria-selected="false" aria-controls="install-terminal" tabindex="-1">TERMINAL</button>
+</div>
+<div class="cmd" id="install-agent" role="tabpanel" aria-labelledby="install-tab-agent">
+<code id="install-agent-cmd">Set up RepoBeagle from https://github.com/javierbits/repobeagle and read its skill.</code>
+<button type="button" class="copy" onclick="navigator.clipboard.writeText(document.getElementById('install-agent-cmd').textContent);this.textContent='COPIED'">COPY</button>
+</div>
+<div class="cmd" id="install-terminal" role="tabpanel" aria-labelledby="install-tab-terminal" hidden>
+<code id="install-cmd">curl -fsSL https://github.com/javierbits/repobeagle/raw/HEAD/install.sh | bash</code>
 <button type="button" class="copy" onclick="navigator.clipboard.writeText(document.getElementById('install-cmd').textContent);this.textContent='COPIED'">COPY</button>
 </div>
-<p class="alt">No Docker? From the checkout run <code>pipx install .</code> and add <code>--no-docker</code> to every scan.</p>
+<p class="alt">No Docker? The installer falls back to host tools automatically; light mode is <code>pipx install git+https://github.com/javierbits/repobeagle</code> with <code>--no-docker</code> on every scan.</p>
 </div>
 </section>
+<script>
+(function () {
+  const tabs = Array.from(document.querySelectorAll('.install-tabs [role="tab"]'));
+  const select = id => {
+    for (const tab of tabs) {
+      const on = tab.id === id;
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')).hidden = !on;
+    }
+  };
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => select(tab.id));
+    tab.addEventListener('keydown', e => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      const step = e.key === 'ArrowRight' ? 1 : -1;
+      const next = tabs[(tabs.indexOf(tab) + step + tabs.length) % tabs.length];
+      next.focus();
+      select(next.id);
+    });
+  }
+})();
+</script>
 <section class="support" id="support" aria-labelledby="support-h">
 <div class="panel">
 <div class="support-copy">
