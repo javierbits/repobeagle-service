@@ -97,8 +97,8 @@ python3 -m venv /home/repobeagle/.local/share/repobeagle-service/venv
   -r /home/repobeagle/.local/share/repobeagle-service/api-app/api/requirements.txt
 ```
 
-Install the role units needed on VPS (discovery, admission, staging,
-health, scan timer) plus the VPS units from `infra/vps/systemd/`
+Install the role units needed on VPS (discovery, staging, health, scan timer)
+plus the VPS units from `infra/vps/systemd/`
 (API, parallel scan override, encrypted backup, monitor, public sync,
 auto-deploy) in `~repobeagle/.config/systemd/user/`. Do not install or enable
 the Cloudflare Pages deploy/live units or the finite observer timer. Use the

@@ -425,13 +425,6 @@ def components(
                 discovery_times.append(row["updated_at"])
     except sqlite3.Error:
         checkpoints = {}
-    curated_latest = None
-    try:
-        curated_latest = conn.execute("SELECT max(last_seen) FROM curated_members").fetchone()[0]
-        if curated_latest:
-            discovery_times.append(curated_latest)
-    except sqlite3.Error:
-        curated_latest = None
     discovery_age = _age(now, max(discovery_times)) if discovery_times else None
     discovery_ok = discovery_age is not None and discovery_age <= max_age
     discovery = {
@@ -439,7 +432,6 @@ def components(
         "age_seconds": discovery_age,
         "last_reconcile": base["last_reconcile"],
         "last_poll": base["last_poll"],
-        "last_curated_reconcile": curated_latest,
         "providers": providers,
         "checkpoints": checkpoints,
         "no_work": base["queued"] == 0,

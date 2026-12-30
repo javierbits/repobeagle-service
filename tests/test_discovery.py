@@ -8,7 +8,6 @@ from rb_service.providers.base import (
     Budget,
     ChangePage,
     ChangeRecord,
-    ProviderError,
     RepoRef,
     utc_iso,
 )
@@ -136,27 +135,6 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(changed["status"], "completed")
         self.assertEqual(changed["candidates"], 2)
         self.assertEqual(len(self.state.list_discovery_candidates(limit=10)), 4)
-
-    def test_admission_prefers_new_candidates_before_due_deferred_work(self):
-        first = self.state.add_candidate(
-            provider="huggingface",
-            host="huggingface.co",
-            repo="owner/deferred",
-            sha=A,
-            source="catalog",
-            observed_at=utc_iso(NOW),
-        )
-        second = self.state.add_candidate(
-            provider="huggingface",
-            host="huggingface.co",
-            repo="owner/new",
-            sha=B,
-            source="catalog",
-            observed_at=utc_iso(NOW),
-        )
-        self.state.mark_candidate_state(first, "deferred", deferred_until=utc_iso(NOW - 1))
-        rows = self.state.list_admission_candidates(now=utc_iso(NOW), limit=10)
-        self.assertEqual([row["id"] for row in rows], [second, first])
 
     def test_initial_recent_window_stops_before_full_catalog_backfill(self):
         pages = {
@@ -408,7 +386,7 @@ class DiscoveryTests(unittest.TestCase):
         )
         self.assertFalse(stale)
 
-    def test_private_visibility_recorded_for_admission_to_hold(self):
+    def test_enqueue_recent_skips_private_and_records_visibility(self):
         pages = {
             None: ChangePage(
                 records=[record(sha=A, modified=NOW - 10, visibility="private")],
@@ -417,21 +395,63 @@ class DiscoveryTests(unittest.TestCase):
         }
         result = discovery.run_sweep(self.state, FakeAdapter(pages), "huggingface", now=NOW)
         self.assertEqual(result["candidates"], 1)
-        rows = self.state.list_discovery_candidates()
-        self.assertEqual(rows[0]["visibility"], "private")
-        from rb_service.admission import AdmissionView, decide
+        enqueued = discovery.enqueue_recent(self.state, spec="legacy", action="download", now=NOW)
+        self.assertEqual(enqueued["enqueued"], 0)
+        self.assertEqual(enqueued["non_public"], 1)
+        self.assertEqual(self.state.queue_size(), 0)
+        repo = self.state.repository("owner/model")
+        self.assertEqual(repo["visibility"], "private")
 
-        decision = decide(
-            {
-                "repo": rows[0]["repo"],
-                "sha": rows[0]["sha"],
-                "spec": "legacy",
-                "action": "download",
-                "visibility": rows[0]["visibility"],
-            },
-            AdmissionView(),
+    def test_enqueue_recent_enqueues_public_once_and_respects_queue_cap(self):
+        pages = {
+            None: ChangePage(
+                records=[
+                    record("owner/one", sha=A, modified=NOW - 10),
+                    record("owner/two", sha=B, modified=NOW - 20),
+                ],
+                next_cursor=None,
+            )
+        }
+        discovery.run_sweep(self.state, FakeAdapter(pages), "huggingface", now=NOW)
+        first = discovery.enqueue_recent(
+            self.state, spec="legacy", action="download", now=NOW, max_queue_jobs=1
         )
-        self.assertEqual(decision["decision"], "hold")
+        self.assertEqual(first["enqueued"], 1)
+        self.assertEqual(first["queue_full"], 1)
+        self.assertEqual(self.state.queue_size(), 1)
+        second = discovery.enqueue_recent(
+            self.state, spec="legacy", action="download", now=NOW, max_queue_jobs=10
+        )
+        self.assertEqual(second["enqueued"], 1)
+        self.assertEqual(self.state.queue_size(), 2)
+        third = discovery.enqueue_recent(
+            self.state, spec="legacy", action="download", now=NOW, max_queue_jobs=10
+        )
+        self.assertEqual(third["enqueued"], 0)
+        self.assertEqual(self.state.queue_size(), 2)
+
+    def test_enqueue_recent_keeps_newest_revision_and_supersedes_older(self):
+        pages = {
+            None: ChangePage(
+                records=[
+                    record("owner/model", sha=B, modified=NOW - 10),
+                    record("owner/model", sha=A, modified=NOW - 100),
+                ],
+                next_cursor=None,
+            )
+        }
+        discovery.run_sweep(self.state, FakeAdapter(pages), "huggingface", now=NOW)
+        result = discovery.enqueue_recent(
+            self.state, spec="legacy", action="download", now=NOW, max_queue_jobs=10
+        )
+        self.assertEqual(result["enqueued"], 1)
+        self.assertEqual(result["stale"], 1)
+        row = self.state.conn.execute("SELECT sha FROM queue").fetchone()
+        self.assertEqual(row["sha"], B)
+        repo = self.state.repository("owner/model")
+        self.assertEqual(repo["latest_observed_sha"], B)
+        remaining = self.state.list_recent_candidates()
+        self.assertEqual(remaining, [])
 
 
 if __name__ == "__main__":

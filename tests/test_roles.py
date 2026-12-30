@@ -1,12 +1,11 @@
 import hashlib
 import hmac
 import json
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from rb_service import admission, manual, modes, roles, webhook
+from rb_service import manual, modes, roles, webhook
 from rb_service.db import State
 from rb_service.providers.base import ChangePage, ChangeRecord, RepoRef, utc_iso
 
@@ -20,7 +19,6 @@ class ModeTests(unittest.TestCase):
     def test_defaults_disable_outward_actions_and_validate_file(self):
         default = modes.load_modes()
         self.assertTrue(default["observe_only"])
-        self.assertTrue(default["admission_dry_run"])
         for flag in modes.OUTWARD_FLAGS:
             self.assertFalse(default[flag])
         self.assertEqual(modes.mode_digest(default), modes.mode_digest(dict(default)))
@@ -33,8 +31,6 @@ class ModeTests(unittest.TestCase):
         enabled = modes.effective_modes(
             {
                 "observe_only": False,
-                "admission_dry_run": False,
-                "admission_enabled": True,
                 "scan_enabled": True,
             }
         )
@@ -94,60 +90,6 @@ class RoleTests(unittest.TestCase):
             now=utc_iso(NOW),
         )
 
-    def test_admission_role_defaults_to_dry_run_then_applies_when_enabled(self):
-        self.seed_candidate()
-        resolver = lambda repo: {"sha": A, "visibility": "public"}
-        dry = roles.role_admission(self.state, action="load", resolver=resolver, now=NOW)
-        self.assertTrue(dry["dry_run"])
-        self.assertEqual(dry["processed"], 1)
-        self.assertEqual(dry["enqueued"], 0)
-        self.assertEqual(dry["decisions"], {"enqueue": 1})
-        self.assertEqual(self.state.queue_size(), 0)
-        self.assertEqual(self.state.admission_decisions(), [])
-
-        enabled = modes.effective_modes(
-            {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
-        )
-        applied = roles.role_admission(
-            self.state, action="load", resolver=resolver, modes=enabled, now=NOW
-        )
-        self.assertFalse(applied["dry_run"])
-        self.assertEqual(applied["enqueued"], 1)
-        self.assertEqual(self.state.queue_size(), 1)
-        self.assertEqual(len(self.state.admission_decisions()), 1)
-        self.assertEqual(self.state.list_discovery_candidates(), [])
-
-    def test_admission_skips_resolver_when_queue_capacity_is_full(self):
-        self.seed_candidate()
-        self.state.enqueue("owner/other", B, reason="test")
-        called = []
-
-        def resolver(repo):
-            called.append(repo)
-            return {"sha": A, "visibility": "public"}
-
-        enabled = modes.effective_modes(
-            {"observe_only": False, "admission_enabled": True, "admission_dry_run": False}
-        )
-        result = roles.role_admission(
-            self.state,
-            action="load",
-            resolver=resolver,
-            modes=enabled,
-            now=NOW,
-            config=admission.AdmissionConfig(
-                max_queue_jobs=1,
-                curated_reserve_slots=0,
-                max_provider_share=1.0,
-            ),
-        )
-        self.assertEqual(result["processed"], 1)
-        self.assertEqual(result["decisions"], {"defer": 1})
-        self.assertEqual(called, [])
-        deferred = self.state.list_discovery_candidates(state="deferred")
-        self.assertEqual(len(deferred), 1)
-        self.assertIsNotNone(deferred[0]["deferred_until"])
-
     def test_worker_and_staging_roles_are_gated(self):
         default = modes.load_modes()
         called = []
@@ -197,69 +139,16 @@ class RoleTests(unittest.TestCase):
         self.assertFalse(staged["promoted"])
         self.assertTrue((self.root / "site" / "manifest.json").is_file())
 
-    def test_discovery_role_bootstraps_curated_lists_from_data_dir(self):
-        tools = self.root / "tools"
-        tools.mkdir()
-        (tools / "index-repos.txt").write_text("owner/repo\n")
-        (tools / "index-huggingface.txt").write_text("")
-        (tools / "index-modelscope.txt").write_text("")
-        (self.root / "curated.commit").write_text("abc1234\n")
-
-        class Adapter:
-            provider = "huggingface"
-            adapter_version = "fake-v1"
-
-            def list_changes(self, cursor, budget, *, limit=500):
-                return ChangePage(records=[], next_cursor=None)
-
-        first = roles.run_role(
-            "discovery",
-            self.root,
-            adapter=Adapter(),
-            now=NOW,
-            curated_lookup=lambda repo: A,
-        )
-        self.assertEqual(first["curated_import"]["source_commit"], "abc1234")
-        self.assertEqual(first["curated_import"]["added"], ["owner@github.com/repo"])
-        second = roles.run_role(
-            "discovery",
-            self.root,
-            adapter=Adapter(),
-            now=NOW + 10,
-            curated_lookup=lambda repo: A,
-        )
-        self.assertEqual(second["curated_import"]["skipped"], "unchanged")
-        # A transient Git/provider failure must not abort the recent sweep.
-        tools2 = self.root / "tools2"
-        tools2.mkdir()
-        (tools2 / "index-repos.txt").write_text("owner/other\n")
-        (tools2 / "index-huggingface.txt").write_text("")
-        (tools2 / "index-modelscope.txt").write_text("")
-        failed = roles.role_discovery(
-            self.state,
-            adapter=Adapter(),
-            now=NOW + 20,
-            curated_folder=tools2,
-            curated_commit="def5678",
-            curated_lookup=lambda repo: (_ for _ in ()).throw(
-                subprocess.TimeoutExpired(["git"], 1)
-            ),
-        )
-        self.assertEqual(failed["curated_reconcile"]["transient"], 1)
-        self.assertEqual(failed["recent"]["status"], "completed")
-
     def test_worker_requires_spec_and_discovery_unit_bootstraps(self):
         repo = Path(__file__).resolve().parent.parent
         discovery = (repo / "ops" / "repobeagle-discovery.service").read_text()
-        self.assertIn("--curated-folder", discovery)
+        self.assertIn("--max-queue-jobs", discovery)
         modes_path = self.root / "modes.json"
         modes_path.write_text(
             json.dumps(
                 {
                     "observe_only": False,
                     "scan_enabled": True,
-                    "admission_dry_run": True,
-                    "admission_enabled": False,
                     "publish_enabled": False,
                     "webhook_enabled": False,
                     "notify_enabled": False,
@@ -310,7 +199,7 @@ class RoleTests(unittest.TestCase):
             )
         self.assertEqual(called, [])
 
-    def test_discovery_role_emits_candidates_and_health_reads(self):
+    def test_discovery_role_enqueues_public_recent_and_health_reads(self):
         class Adapter:
             provider = "huggingface"
             adapter_version = "fake-v1"
@@ -329,14 +218,18 @@ class RoleTests(unittest.TestCase):
                     next_cursor=None,
                 )
 
-        result = roles.role_discovery(self.state, adapter=Adapter(), now=NOW, catalog_pages=1)
-        self.assertEqual(result["recent"]["status"], "completed")
-        self.assertEqual(result["catalog"]["status"], "completed")
-        self.assertEqual(
-            {row["source"] for row in self.state.list_discovery_candidates(limit=10)},
-            {"recent", "catalog"},
+        result = roles.role_discovery(
+            self.state,
+            adapter=Adapter(),
+            now=NOW,
+            spec="legacy",
+            action="load",
+            enqueue=True,
         )
-        self.assertEqual(self.state.queue_size(), 0)
+        self.assertEqual(result["recent"]["status"], "completed")
+        self.assertEqual(result["enqueue"]["enqueued"], 1)
+        self.assertEqual(self.state.queue_size(), 1)
+        self.assertEqual(self.state.list_discovery_candidates(limit=10), [])
         health = roles.role_health(self.state, spec="legacy", max_age=1500, now=utc_iso(NOW))
         self.assertIn("ok", health)
         self.assertNotIn("discovery_stale", health["reasons"])
