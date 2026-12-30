@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import time
 import uuid
 from datetime import UTC, datetime
@@ -16,8 +15,6 @@ from .providers.base import (
     INVALID,
     NOT_FOUND,
     RATE_LIMITED,
-    TIMEOUT,
-    TRANSIENT,
     WITHDRAWN,
 )
 
@@ -473,36 +470,73 @@ def run_sweep(
     }
 
 
-def candidates_to_events(
+def enqueue_recent(
     state: State,
     *,
-    limit: int = 100,
     spec: str,
-    action: str,
-    now: str | None = None,
-) -> list[dict[str, Any]]:
-    """Read due candidate rows without enqueuing anything."""
-    out = []
-    for row in state.list_admission_candidates(now=now, limit=limit):
-        source = row.get("source") or (
-            "curated" if str(row.get("sweep_id") or "").startswith("curated:") else "recent"
+    action: str | None,
+    now: float | None = None,
+    limit: int = 200,
+    max_queue_jobs: int = 100,
+) -> dict[str, Any]:
+    """Enqueue new public recent-feed revisions directly; no admission layer."""
+    now = now if now is not None else time.time()
+    now_iso = _iso(now)
+    if not action:
+        return {"processed": 0, "enqueued": 0, "skipped": 0, "reason": "missing_action"}
+    pending_jobs = int(
+        state.conn.execute("SELECT COUNT(*) FROM queue WHERE failure IS NULL").fetchone()[0]
+    )
+    rows = state.list_recent_candidates(limit=limit)
+    counts = {
+        "processed": 0,
+        "enqueued": 0,
+        "skipped": 0,
+        "reused": 0,
+        "non_public": 0,
+        "queue_full": 0,
+    }
+    for row in rows:
+        if pending_jobs >= max(1, int(max_queue_jobs)):
+            counts["queue_full"] += 1
+            break
+        repo = str(row["repo"])
+        sha = str(row["sha"])
+        visibility = str(row.get("visibility") or "unknown")
+        state.record_observation(
+            repo,
+            sha,
+            last_modified=row.get("modified_at"),
+            visibility=visibility,
+            source="discovery",
+            observed_at=now_iso,
         )
-        out.append(
-            {
-                "repo": row["repo"],
-                "sha": row["sha"],
-                "provider": row["provider"],
-                "visibility": row["visibility"],
-                "observed_at": row["first_observed"],
-                "spec": spec,
-                "action": action,
-                "curated": source == "curated",
-                "source": source,
-                "event_key": row["event_key"],
-                "candidate_id": row["id"],
-            }
+        counts["processed"] += 1
+        if visibility != "public":
+            counts["non_public"] += 1
+            state.mark_candidate_state(int(row["id"]), "processed")
+            continue
+        if state.has_eligible_scan(repo, sha, require_complete=True) or not state.should_enqueue(
+            repo, sha
+        ):
+            counts["reused"] += 1
+            state.mark_candidate_state(int(row["id"]), "processed")
+            continue
+        inserted = state.enqueue(
+            repo,
+            sha,
+            priority=50,
+            reason="hf_recent",
+            spec=spec,
         )
-    return out
+        if inserted:
+            counts["enqueued"] += 1
+            pending_jobs += 1
+        else:
+            counts["skipped"] += 1
+        state.mark_candidate_state(int(row["id"]), "processed")
+    counts["remaining"] = max(0, len(rows) - counts["processed"])
+    return counts
 
 
 if __name__ == "__main__":

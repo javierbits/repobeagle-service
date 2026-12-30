@@ -1,7 +1,5 @@
 {
   "observe_only": true,
-  "admission_dry_run": true,
-  "admission_enabled": false,
   "scan_enabled": false,
   "publish_enabled": false,
   "promote_enabled": false,

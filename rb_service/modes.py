@@ -9,8 +9,6 @@ from typing import Any
 
 DEFAULT_MODES = {
     "observe_only": True,
-    "admission_dry_run": True,
-    "admission_enabled": False,
     "scan_enabled": False,
     "publish_enabled": False,
     "promote_enabled": False,
@@ -21,7 +19,6 @@ DEFAULT_MODES = {
 }
 
 OUTWARD_FLAGS = (
-    "admission_enabled",
     "scan_enabled",
     "publish_enabled",
     "promote_enabled",
@@ -38,7 +35,6 @@ def effective_modes(modes: dict[str, bool]) -> dict[str, bool]:
     if result["observe_only"]:
         for flag in OUTWARD_FLAGS:
             result[flag] = False
-        result["admission_dry_run"] = True
     return result
 
 
@@ -72,8 +68,6 @@ def role_enabled(role: str, modes: dict[str, bool]) -> bool:
     modes = effective_modes(modes)
     if role in ("discovery", "health"):
         return True
-    if role == "admission":
-        return True  # dry-run is always safe; apply requires admission_enabled
     if role == "worker":
         return modes["scan_enabled"]
     if role == "staging":

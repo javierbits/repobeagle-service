@@ -27,10 +27,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 units=$HOME/.config/systemd/user
-service_units=(repobeagle-discovery.service repobeagle-admission.service \
+service_units=(repobeagle-discovery.service \
   repobeagle-scan.service repobeagle-staging.service repobeagle-deploy.service \
   repobeagle-live.service repobeagle-health.service repobeagle-pilot.service)
-timer_units=(repobeagle-discovery.timer repobeagle-admission.timer \
+timer_units=(repobeagle-discovery.timer \
   repobeagle-scan.timer repobeagle-staging.timer repobeagle-deploy.timer \
   repobeagle-live.timer repobeagle-health.timer repobeagle-pilot.timer)
 timers_stopped=0
@@ -484,7 +484,7 @@ start_timers() {
   if has_systemctl; then
     systemctl --user daemon-reload
     if ! systemctl --user enable --now repobeagle-discovery.timer \
-      repobeagle-admission.timer repobeagle-health.timer; then
+      repobeagle-health.timer; then
       echo "failed to start service timers" >&2
       return 1
     fi

@@ -409,6 +409,10 @@ def apply_operations_schema(conn: sqlite3.Connection) -> None:
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
     conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_discovery_candidates_pending "
+        "ON discovery_candidates(source, state, id)"
+    )
+    conn.execute(
         "INSERT INTO meta(key,value) VALUES('schema_version',?) "
         "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         ("4",),
@@ -1871,137 +1875,7 @@ class State:
             )
             return scan_id
 
-    # -- admission / discovery / curated / manual / webhook ---------------
-    def apply_admission(
-        self,
-        *,
-        repo: str,
-        sha: str,
-        spec: str,
-        action: str | None,
-        decision: str,
-        reason: str | None,
-        priority: int,
-        earliest_eligible: str | None,
-        estimated_cost: float | None,
-        provider: str | None,
-        observed_at: str | None,
-        event_key: str | None = None,
-        now: str | None = None,
-        _in_transaction: bool = False,
-    ) -> dict[str, Any]:
-        identity(repo)
-        revision(sha)
-        now = now or utcnow()
-
-        def apply() -> dict[str, Any]:
-            rep = self._ensure_repository_locked(repo, now=now)
-            existing = (
-                self.conn.execute(
-                    "SELECT * FROM admission_decisions WHERE event_key=?",
-                    (event_key,),
-                ).fetchone()
-                if event_key
-                else None
-            )
-            previous_decision = existing["decision"] if existing is not None else None
-            if existing is None:
-                cur = self.conn.execute(
-                    "INSERT INTO admission_decisions(repo_id,repo,sha,spec,action,"
-                    "decision,reason,priority,earliest_eligible,estimated_cost,provider,"
-                    "observed_at,created_at,event_key) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        rep["id"],
-                        repo,
-                        sha,
-                        spec,
-                        action,
-                        decision,
-                        reason,
-                        int(priority),
-                        earliest_eligible,
-                        estimated_cost,
-                        provider,
-                        observed_at,
-                        now,
-                        event_key,
-                    ),
-                )
-                decision_id = int(cur.lastrowid)
-                changed = True
-            else:
-                decision_id = int(existing["id"])
-                changed = previous_decision != decision
-                if (
-                    changed
-                    or existing["reason"] != reason
-                    or existing["earliest_eligible"] != earliest_eligible
-                ):
-                    self.conn.execute(
-                        "UPDATE admission_decisions SET decision=?,reason=?,priority=?,"
-                        "earliest_eligible=?,estimated_cost=?,observed_at=? WHERE id=?",
-                        (
-                            decision,
-                            reason,
-                            int(priority),
-                            earliest_eligible,
-                            estimated_cost,
-                            observed_at,
-                            decision_id,
-                        ),
-                    )
-            enqueued = False
-            if decision in ("enqueue", "repair") and changed:
-                generation = int(rep["head_generation"] or 0)
-                inserted = (
-                    self.conn.execute(
-                        "INSERT OR IGNORE INTO queue(repo,sha,enqueued_at,spec,priority,reason,"
-                        "estimated_cost,request_generation) VALUES(?,?,?,?,?,?,?,?)",
-                        (
-                            repo,
-                            sha,
-                            now,
-                            spec,
-                            int(priority),
-                            reason,
-                            estimated_cost,
-                            generation,
-                        ),
-                    ).rowcount
-                    > 0
-                )
-                if inserted:
-                    enqueued = True
-                    self._outbox_locked(
-                        f"enqueue:{rep['id']}:{sha}:{spec}:{generation}",
-                        "job_enqueued",
-                        {
-                            "repo_id": rep["id"],
-                            "repo": repo,
-                            "sha": sha,
-                            "spec": spec,
-                            "priority": int(priority),
-                            "reason": reason,
-                            "request_generation": generation,
-                            "enqueued_at": now,
-                        },
-                        now,
-                    )
-            return {"decision_id": decision_id, "enqueued": enqueued}
-
-        if _in_transaction:
-            return apply()
-        with self._lock, self.conn:
-            return apply()
-
-    def admission_decisions(self, limit: int = 100) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self.conn.execute(
-                "SELECT * FROM admission_decisions ORDER BY id DESC LIMIT ?",
-                (int(limit),),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
+    # -- discovery / manual / webhook ------------------------------------
     def get_discovery_checkpoint(self, provider: str, stream: str) -> dict[str, Any] | None:
         with self._lock:
             row = self.conn.execute(
@@ -2223,24 +2097,17 @@ class State:
     ) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM discovery_candidates WHERE state=? "
-                "ORDER BY CASE WHEN source='curated' THEN 0 ELSE 1 END, id LIMIT ?",
+                "SELECT * FROM discovery_candidates WHERE state=? ORDER BY id LIMIT ?",
                 (state, int(limit)),
             ).fetchall()
             return [dict(r) for r in rows]
 
-    def list_admission_candidates(
-        self, *, now: str | None = None, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        now = now or utcnow()
+    def list_recent_candidates(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             rows = self.conn.execute(
-                "SELECT * FROM discovery_candidates WHERE state='candidate' "
-                "OR (state='deferred' AND (deferred_until IS NULL OR deferred_until<=?)) "
-                "ORDER BY CASE source WHEN 'curated' THEN 0 WHEN 'recent' THEN 1 "
-                "WHEN 'catalog' THEN 2 ELSE 3 END, "
-                "CASE WHEN state='candidate' THEN 0 ELSE 1 END, id LIMIT ?",
-                (now, int(limit)),
+                "SELECT * FROM discovery_candidates WHERE source='recent' AND state='candidate' "
+                "ORDER BY id DESC LIMIT ?",
+                (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
 
@@ -2252,178 +2119,6 @@ class State:
                 "UPDATE discovery_candidates SET state=?,deferred_until=? WHERE id=?",
                 (state, deferred_until, int(candidate_id)),
             )
-
-    def add_candidate(
-        self,
-        *,
-        provider: str,
-        host: str,
-        repo: str,
-        sha: str,
-        source: str,
-        visibility: str = "public",
-        observed_at: str | None = None,
-        sweep_id: str | None = None,
-        event_key: str | None = None,
-    ) -> int:
-        identity(repo)
-        revision(sha)
-        now = observed_at or utcnow()
-        sweep_id = sweep_id or f"curated:{source}"
-        row_identity = hashlib.sha256(
-            f"{repo}\x00{sha}\x00{source}\x00{now}".encode("utf-8")
-        ).hexdigest()[:32]
-        event_key = (
-            event_key
-            or hashlib.sha256(
-                f"{provider}\x00{repo}\x00{sha}\x00{sweep_id}\x00{now}\x00{row_identity}".encode(
-                    "utf-8"
-                )
-            ).hexdigest()
-        )
-        with self._lock, self.conn:
-            cur = self.conn.execute(
-                "INSERT OR IGNORE INTO discovery_candidates(provider,host,repo,sha,"
-                "modified_at,created_at,visibility,future,first_observed,sweep_id,"
-                "cursor_digest,row_identity,event_key,state,source) "
-                "VALUES(?,?,?,?,NULL,NULL,?,0,?,?,?,?,?,?,?)",
-                (
-                    provider,
-                    host,
-                    repo,
-                    sha,
-                    visibility,
-                    now,
-                    sweep_id,
-                    "curated",
-                    row_identity,
-                    event_key,
-                    "candidate",
-                    source,
-                ),
-            )
-            return int(cur.lastrowid) if cur.rowcount else 0
-
-    def apply_curated_import(
-        self,
-        sources: list[dict[str, Any]],
-        proposed: dict[str, str],
-        *,
-        now: str | None = None,
-    ) -> dict[str, Any]:
-        now = now or utcnow()
-        with self._lock, self.conn:
-            for source in sources:
-                self.conn.execute(
-                    "INSERT INTO curated_sources(name,path,source_commit,"
-                    "digest,imported_at,active) VALUES(?,?,?,?,?,1) "
-                    "ON CONFLICT(name,source_commit,digest) DO UPDATE SET "
-                    "path=excluded.path,imported_at=excluded.imported_at,active=1",
-                    (
-                        source["name"],
-                        source["path"],
-                        source.get("source_commit"),
-                        source["digest"],
-                        now,
-                    ),
-                )
-                self.conn.execute(
-                    "UPDATE curated_sources SET active=0 WHERE name=? AND "
-                    "(source_commit IS NOT ? OR digest!=?)",
-                    (
-                        source["name"],
-                        source.get("source_commit"),
-                        source["digest"],
-                    ),
-                )
-            existing = {
-                r["repo"]: dict(r) for r in self.conn.execute("SELECT * FROM curated_members")
-            }
-            added = sorted(set(proposed) - set(existing))
-            removed = sorted(
-                repo
-                for repo, row in existing.items()
-                if row["state"] == "active" and repo not in proposed
-            )
-            reinstated = sorted(
-                repo
-                for repo, row in existing.items()
-                if row["state"] != "active" and repo in proposed
-            )
-            for repo in added:
-                self.conn.execute(
-                    "INSERT INTO curated_members(repo,source,state,first_seen,last_seen,"
-                    "next_due,removed_at,reason) VALUES(?,?,?,?,?,?,NULL,?)",
-                    (repo, proposed[repo], "active", now, now, now, "imported"),
-                )
-            for repo in reinstated:
-                self.conn.execute(
-                    "UPDATE curated_members SET source=?,state='active',last_seen=?,"
-                    "next_due=?,removed_at=NULL,reason=? WHERE repo=?",
-                    (proposed[repo], now, now, "reinstated", repo),
-                )
-            for repo in proposed:
-                if repo in existing and repo not in reinstated:
-                    # Preserve next_due so reordering/adding sources cannot skip.
-                    self.conn.execute(
-                        "UPDATE curated_members SET source=?,last_seen=? WHERE repo=?",
-                        (proposed[repo], now, repo),
-                    )
-            for repo in removed:
-                self.conn.execute(
-                    "UPDATE curated_members SET state='review_removed',removed_at=?,"
-                    "next_due=NULL,reason=? WHERE repo=?",
-                    (now, "removed_from_curated_lists", repo),
-                )
-            self._outbox_locked(
-                f"curated:{now}:{len(added)}:{len(removed)}:{len(proposed)}",
-                "curated_membership_changed",
-                {
-                    "added": added,
-                    "removed": removed,
-                    "reinstated": reinstated,
-                    "active": len(proposed),
-                    "observed_at": now,
-                },
-                now,
-            )
-            return {
-                "added": added,
-                "removed": removed,
-                "reinstated": reinstated,
-                "unchanged": len(set(proposed) & set(existing)) - len(reinstated),
-                "active": len(proposed),
-            }
-
-    def due_curated_members(
-        self, now: str | None = None, limit: int | None = None
-    ) -> list[dict[str, Any]]:
-        now = now or utcnow()
-        sql = (
-            "SELECT * FROM curated_members WHERE state='active' AND "
-            "(next_due IS NULL OR next_due<=?) ORDER BY next_due, repo"
-        )
-        args: list[Any] = [now]
-        if limit is not None:
-            sql += " LIMIT ?"
-            args.append(int(limit))
-        with self._lock:
-            return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
-
-    def mark_curated_checked(self, repo: str, next_due: str, *, now: str | None = None) -> None:
-        now = now or utcnow()
-        with self._lock, self.conn:
-            self.conn.execute(
-                "UPDATE curated_members SET last_seen=?,next_due=? WHERE repo=?",
-                (now, next_due, repo),
-            )
-
-    def curated_members(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return [
-                dict(r)
-                for r in self.conn.execute("SELECT * FROM curated_members ORDER BY repo").fetchall()
-            ]
 
     def record_manual_request(
         self,

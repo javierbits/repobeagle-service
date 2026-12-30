@@ -33,7 +33,6 @@ RELEASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 TIMER_UNITS = (
     "repobeagle-discovery.timer",
-    "repobeagle-admission.timer",
     "repobeagle-scan.timer",
     "repobeagle-staging.timer",
     "repobeagle-health.timer",
