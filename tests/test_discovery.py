@@ -430,6 +430,29 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(third["enqueued"], 0)
         self.assertEqual(self.state.queue_size(), 2)
 
+    def test_enqueue_recent_keeps_newest_revision_and_supersedes_older(self):
+        pages = {
+            None: ChangePage(
+                records=[
+                    record("owner/model", sha=B, modified=NOW - 10),
+                    record("owner/model", sha=A, modified=NOW - 100),
+                ],
+                next_cursor=None,
+            )
+        }
+        discovery.run_sweep(self.state, FakeAdapter(pages), "huggingface", now=NOW)
+        result = discovery.enqueue_recent(
+            self.state, spec="legacy", action="download", now=NOW, max_queue_jobs=10
+        )
+        self.assertEqual(result["enqueued"], 1)
+        self.assertEqual(result["stale"], 1)
+        row = self.state.conn.execute("SELECT sha FROM queue").fetchone()
+        self.assertEqual(row["sha"], B)
+        repo = self.state.repository("owner/model")
+        self.assertEqual(repo["latest_observed_sha"], B)
+        remaining = self.state.list_recent_candidates()
+        self.assertEqual(remaining, [])
+
 
 if __name__ == "__main__":
     unittest.main()

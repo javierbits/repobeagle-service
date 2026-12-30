@@ -494,6 +494,7 @@ def enqueue_recent(
         "skipped": 0,
         "reused": 0,
         "non_public": 0,
+        "stale": 0,
         "queue_full": 0,
     }
     for row in rows:
@@ -503,6 +504,12 @@ def enqueue_recent(
         repo = str(row["repo"])
         sha = str(row["sha"])
         visibility = str(row.get("visibility") or "unknown")
+        modified_at = row.get("modified_at")
+        candidate_id = int(row["id"])
+        if state.has_newer_recent_candidate(repo, modified_at, candidate_id):
+            counts["stale"] += 1
+            state.mark_candidate_state(candidate_id, "processed")
+            continue
         state.record_observation(
             repo,
             sha,
@@ -514,13 +521,15 @@ def enqueue_recent(
         counts["processed"] += 1
         if visibility != "public":
             counts["non_public"] += 1
-            state.mark_candidate_state(int(row["id"]), "processed")
+            state.mark_candidate_state(candidate_id, "processed")
+            state.supersede_older_recent(repo, modified_at, candidate_id)
             continue
         if state.has_eligible_scan(repo, sha, require_complete=True) or not state.should_enqueue(
             repo, sha
         ):
             counts["reused"] += 1
-            state.mark_candidate_state(int(row["id"]), "processed")
+            state.mark_candidate_state(candidate_id, "processed")
+            state.supersede_older_recent(repo, modified_at, candidate_id)
             continue
         inserted = state.enqueue(
             repo,
@@ -534,7 +543,8 @@ def enqueue_recent(
             pending_jobs += 1
         else:
             counts["skipped"] += 1
-        state.mark_candidate_state(int(row["id"]), "processed")
+        state.mark_candidate_state(candidate_id, "processed")
+        state.supersede_older_recent(repo, modified_at, candidate_id)
     counts["remaining"] = max(0, len(rows) - counts["processed"])
     return counts
 

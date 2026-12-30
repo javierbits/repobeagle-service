@@ -410,7 +410,11 @@ def apply_operations_schema(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_discovery_candidates_pending "
-        "ON discovery_candidates(source, state, id)"
+        "ON discovery_candidates(source, state, modified_at DESC, id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_discovery_candidates_recent_repo "
+        "ON discovery_candidates(source, repo, modified_at, id)"
     )
     conn.execute(
         "INSERT INTO meta(key,value) VALUES('schema_version',?) "
@@ -2106,10 +2110,32 @@ class State:
         with self._lock:
             rows = self.conn.execute(
                 "SELECT * FROM discovery_candidates WHERE source='recent' AND state='candidate' "
-                "ORDER BY id DESC LIMIT ?",
+                "ORDER BY modified_at DESC, id DESC LIMIT ?",
                 (int(limit),),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def has_newer_recent_candidate(
+        self, repo: str, modified_at: str | None, candidate_id: int
+    ) -> bool:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT 1 FROM discovery_candidates WHERE source='recent' AND repo=? "
+                "AND (COALESCE(modified_at,'') > COALESCE(?, '') "
+                "OR (COALESCE(modified_at,'') = COALESCE(?, '') AND id > ?)) LIMIT 1",
+                (repo, modified_at, modified_at, int(candidate_id)),
+            ).fetchone()
+            return row is not None
+
+    def supersede_older_recent(self, repo: str, modified_at: str | None, candidate_id: int) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE discovery_candidates SET state='processed' "
+                "WHERE source='recent' AND state='candidate' AND repo=? "
+                "AND (COALESCE(modified_at,'') < COALESCE(?, '') "
+                "OR (COALESCE(modified_at,'') = COALESCE(?, '') AND id < ?))",
+                (repo, modified_at, modified_at, int(candidate_id)),
+            )
 
     def mark_candidate_state(
         self, candidate_id: int, state: str, *, deferred_until: str | None = None
